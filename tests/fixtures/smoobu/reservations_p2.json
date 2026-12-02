@@ -1,0 +1,60 @@
+{
+  "page_count": 2,
+  "page_size": 100,
+  "total_items": 4,
+  "page": 2,
+  "bookings": [
+    {
+      "id": 880003,
+      "reference-id": "HMSYNTH003",
+      "type": "reservation",
+      "arrival": "2027-05-20",
+      "departure": "2027-05-23",
+      "created-at": "2026-12-01 09:30",
+      "modifiedAt": "2026-12-02 10:00:00",
+      "apartment": {
+        "id": 7007,
+        "name": "Apartment"
+      },
+      "channel": {
+        "id": 13,
+        "name": "Airbnb"
+      },
+      "guest-name": "Carla Fictional",
+      "email": "guest@example.invalid",
+      "adults": 4,
+      "children": 0,
+      "price": 450.5,
+      "price-paid": "Yes",
+      "is-blocked-booking": false,
+      "guestId": 1,
+      "language": "en"
+    },
+    {
+      "id": 880004,
+      "reference-id": null,
+      "type": "reservation",
+      "arrival": "2027-06-01",
+      "departure": "2027-06-03",
+      "created-at": "2026-12-01 09:30",
+      "modifiedAt": "2026-12-02 10:00:00",
+      "apartment": {
+        "id": 7007,
+        "name": "Apartment"
+      },
+      "channel": {
+        "id": 13,
+        "name": "Airbnb"
+      },
+      "guest-name": "",
+      "email": "guest@example.invalid",
+      "adults": 0,
+      "children": 0,
+      "price": 0,
+      "price-paid": "Yes",
+      "is-blocked-booking": true,
+      "guestId": 1,
+      "language": "en"
+    }
+  ]
+}

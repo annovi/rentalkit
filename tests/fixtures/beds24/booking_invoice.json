@@ -1,0 +1,81 @@
+{
+  "success": true,
+  "type": "booking",
+  "count": 1,
+  "pages": {
+    "nextPageExists": false,
+    "nextPageLink": null
+  },
+  "data": [
+    {
+      "id": 5550001,
+      "propertyId": 1001,
+      "roomId": 2002,
+      "unitId": 1,
+      "status": "confirmed",
+      "subStatus": "none",
+      "arrival": "2027-03-10",
+      "departure": "2027-03-14",
+      "numAdult": 2,
+      "numChild": 1,
+      "title": "",
+      "firstName": "Ada",
+      "lastName": "Example",
+      "email": "guest@example.invalid",
+      "country": "",
+      "country2": "de",
+      "price": 620,
+      "deposit": 0,
+      "tax": 0,
+      "commission": 0,
+      "channel": "airbnb",
+      "apiSource": "Airbnb.com",
+      "apiSourceId": 46,
+      "apiReference": "HMSYNTH001",
+      "reference": "",
+      "bookingTime": "2026-12-01T09:30:00Z",
+      "modifiedTime": "2026-12-02T10:00:00Z",
+      "invoiceItems": [
+        {
+          "id": 1,
+          "type": "charge",
+          "bookingId": 5550001,
+          "description": "Accommodation 4 nights",
+          "qty": 1,
+          "amount": 500,
+          "lineTotal": 500,
+          "vatRate": 0
+        },
+        {
+          "id": 2,
+          "type": "charge",
+          "bookingId": 5550001,
+          "description": "Cleaning fee",
+          "qty": 1,
+          "amount": 120,
+          "lineTotal": 120,
+          "vatRate": 0
+        },
+        {
+          "id": 3,
+          "type": "charge",
+          "bookingId": 5550001,
+          "description": "Airbnb host service fee",
+          "qty": 1,
+          "amount": -18.6,
+          "lineTotal": -18.6,
+          "vatRate": 0
+        },
+        {
+          "id": 4,
+          "type": "payment",
+          "bookingId": 5550001,
+          "description": "Airbnb expected payout",
+          "qty": 1,
+          "amount": 601.4,
+          "lineTotal": 601.4
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Overview · rentalkit{% endblock %}
+{% block content %}
+<h1>Overview <span class="muted">· {{ today }} at the property</span></h1>
+{% for warning in warnings %}<p class="flash warn">{{ warning }}</p>{% endfor %}
+<div class="tiles">
+  <div class="tile"><div class="n">{{ in_house | length }}</div><div class="l">stays in house today</div></div>
+  <div class="tile"><div class="n">{{ unread | length }}</div><div class="l">threads with unread messages</div></div>
+  <div class="tile"><div class="n">{{ documents }}</div><div class="l">documents stored</div></div>
+  <div class="tile"><div class="n">{{ missed | length }}</div><div class="l">attachments missed</div></div>
+</div>
+<div class="panel">
+  <form class="row" method="post" action="/sync">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit">Sync now</button>
+    <span class="muted">Last sync: {{ last_sync or "never" }}</span>
+  </form>
+</div>
+{% if missed %}
+<p class="flash warn">{{ missed | length }} attachment(s) could not be downloaded because the link had expired
+(message ids: {% for m in missed %}{{ m.message_id }}{{ ", " if not loop.last }}{% endfor %}).</p>
+{% endif %}
+<div class="grid">
+  <div class="panel">
+    <h2>Next arrivals</h2>
+    <table>
+      <thead><tr><th>Arrival</th><th>Guest</th><th class="num">Nights</th><th class="num">Guests</th></tr></thead>
+      <tbody>
+      {% for r in upcoming %}
+      <tr><td>{{ r.arrival }}</td><td><a href="/messages/{{ r.key }}">{{ r.guest_name or r.key }}</a></td><td class="num">{{ r.nights }}</td><td class="num">{{ r.guests }}</td></tr>
+      {% else %}<tr><td colspan="4" class="muted">No upcoming arrivals in the cache.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="panel">
+    <h2>Unread messages</h2>
+    <table>
+      <tbody>
+      {% for t in unread %}
+      <tr><td><a href="/messages/{{ t.res_key }}">{{ t.reservation.guest_name if t.reservation else t.res_key }}</a></td>
+          <td class="wrap">{{ t.preview }}</td><td class="muted">{{ t.last.sent_at | stamp }}</td></tr>
+      {% else %}<tr><td class="muted">Nothing unread.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

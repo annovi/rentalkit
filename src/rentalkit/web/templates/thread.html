@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}{{ reservation.guest_name or reservation.key }} · rentalkit{% endblock %}
+{% block content %}
+<h1>{{ reservation.guest_name or reservation.key }}</h1>
+<p class="muted">{{ reservation.key }} · {{ reservation.arrival }} → {{ reservation.departure }} ·
+{{ reservation.nights }} night(s) · {{ reservation.guests }} guest(s) ·
+<span class="badge {{ reservation.status.value }}">{{ reservation.status.value }}</span></p>
+
+{% if documents %}
+<div class="panel">
+  <h2>Documents received</h2>
+  <div class="thumbs">
+  {% for d in documents %}
+    <a href="/documents/{{ d.id }}/view" target="_blank" rel="noopener">
+      {% if d.mime_type.startswith("image/") and d.ext in ("jpg", "png", "gif", "webp") %}<img src="/documents/{{ d.id }}/view" alt="document {{ d.id }}">{% endif %}
+      document {{ d.id }} ({{ d.ext }})
+    </a>
+  {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+<div class="panel">
+  {% for m in thread %}
+  <div class="msg {{ m.sender.value }}">
+    <div class="meta">{{ m.sender.value }} · {{ m.sent_at | stamp }}</div>
+    <div class="body">{{ m.body }}</div>
+  </div>
+  {% else %}
+  <p class="muted">No messages cached for this reservation.</p>
+  {% endfor %}
+  {% if unread %}
+  <form method="post" action="/messages/{{ reservation.key }}/read">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="plain" type="submit">Mark {{ unread }} message(s) read</button>
+  </form>
+  {% endif %}
+</div>
+
+{% if preview %}
+<div class="panel">
+  <h2>Preview: nothing has been sent yet</h2>
+  <pre class="preview">{{ preview }}</pre>
+  <form class="row" method="post" action="/messages/{{ reservation.key }}/send">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="body" value="{{ preview }}">
+    <button type="submit">Send this message to the guest</button>
+    <a href="/messages/{{ reservation.key }}">Discard</a>
+  </form>
+</div>
+{% endif %}
+
+<div class="panel">
+  <h2>Reply</h2>
+  {% if not caps.send_messages %}
+  <p class="flash warn">Sending messages is not supported by {{ backend_name }}.</p>
+  {% else %}
+  <form method="post" action="/messages/{{ reservation.key }}/preview">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label for="text">Free text (plain text; Airbnb does not accept HTML)</label>
+    <textarea id="text" name="text">{{ preview or "" }}</textarea>
+    <div class="row">
+      <div>
+        <label for="template">or a template</label>
+        <select id="template" name="template">
+          <option value="">(none)</option>
+          {% for name in template_names %}<option value="{{ name }}">{{ name }}</option>{% endfor %}
+        </select>
+      </div>
+      <button type="submit">Preview</button>
+    </div>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

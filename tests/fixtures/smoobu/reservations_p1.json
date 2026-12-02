@@ -1,0 +1,60 @@
+{
+  "page_count": 2,
+  "page_size": 100,
+  "total_items": 4,
+  "page": 1,
+  "bookings": [
+    {
+      "id": 880001,
+      "reference-id": "HMSYNTH001",
+      "type": "reservation",
+      "arrival": "2027-03-10",
+      "departure": "2027-03-14",
+      "created-at": "2026-12-01 09:30",
+      "modifiedAt": "2026-12-02 10:00:00",
+      "apartment": {
+        "id": 7007,
+        "name": "Apartment"
+      },
+      "channel": {
+        "id": 13,
+        "name": "Airbnb"
+      },
+      "guest-name": "Ada Example",
+      "email": "guest@example.invalid",
+      "adults": 2,
+      "children": 1,
+      "price": 620,
+      "price-paid": "Yes",
+      "is-blocked-booking": false,
+      "guestId": 1,
+      "language": "en"
+    },
+    {
+      "id": 880002,
+      "reference-id": "HMSYNTH002",
+      "type": "cancellation",
+      "arrival": "2027-04-01",
+      "departure": "2027-04-05",
+      "created-at": "2026-12-01 09:30",
+      "modifiedAt": "2026-12-02 10:00:00",
+      "apartment": {
+        "id": 7007,
+        "name": "Apartment"
+      },
+      "channel": {
+        "id": 13,
+        "name": "Airbnb"
+      },
+      "guest-name": "Bob Sample",
+      "email": "guest@example.invalid",
+      "adults": 2,
+      "children": 0,
+      "price": 480,
+      "price-paid": "Yes",
+      "is-blocked-booking": false,
+      "guestId": 1,
+      "language": "en"
+    }
+  ]
+}

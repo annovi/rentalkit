@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Report {{ year }} · rentalkit{% endblock %}
+{% block content %}
+<h1>Guests per month, {{ year }}</h1>
+<div class="panel">
+  <form class="row" method="get" action="/report">
+    <div><label for="year">Year</label><input id="year" type="number" name="year" value="{{ year }}" min="2015" max="2100"></div>
+    <div><label><input type="checkbox" name="by_country" value="true" {{ "checked" if by_country }}> by guest country</label></div>
+    <button type="submit">Show</button>
+  </form>
+</div>
+<div class="panel scroll">
+<table>
+  <thead><tr><th>Month</th><th class="num">Bookings</th><th class="num">Arrivals</th><th class="num">Nights</th><th class="num">Guest-nights</th><th class="num">Occupancy %</th>
+  {% if by_country %}{% for c in report.countries %}<th class="num">Arr. {{ c }}</th><th class="num">G-n. {{ c }}</th>{% endfor %}{% endif %}</tr></thead>
+  <tbody>
+  {% for row in report.months + [report.total] %}
+  <tr class="{{ 'total' if row.label == 'total' else ('dim' if not row.nights and not row.bookings else '') }}">
+    <td>{{ row.label }}</td><td class="num">{{ row.bookings }}</td><td class="num">{{ row.arrivals }}</td>
+    <td class="num">{{ row.nights }}</td><td class="num">{{ row.guest_nights }}</td><td class="num">{{ row.occupancy_pct }}</td>
+    {% if by_country %}{% for c in report.countries %}{% set s = row.by_country.get(c) %}
+    <td class="num">{{ s.arrivals if s else 0 }}</td><td class="num">{{ s.guest_nights if s else 0 }}</td>{% endfor %}{% endif %}
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="muted">Confirmed reservations only. Bookings and arrivals go to the month of the arrival date;
+nights and guest-nights are split night by night, so a stay across two months is divided.
+Guests are adults plus children; infants are not counted. Months use the property's timezone.</p>
+{% endblock %}

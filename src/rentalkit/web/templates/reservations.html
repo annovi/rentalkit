@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Reservations · rentalkit{% endblock %}
+{% block content %}
+<h1>Reservations</h1>
+<div class="panel">
+  <form class="row" method="get" action="/reservations">
+    <div><label for="start">Arrival from</label><input id="start" type="date" name="start" value="{{ start }}"></div>
+    <div><label for="end">Arrival to</label><input id="end" type="date" name="end" value="{{ end }}"></div>
+    <div><label><input type="checkbox" name="show_all" value="true" {{ "checked" if show_all }}> include cancelled and blocked</label></div>
+    <button type="submit">Show</button>
+  </form>
+</div>
+<div class="panel">
+  <p class="muted">{{ rows | length }} reservation(s). Guests are adults plus children; infants are not counted.</p>
+  {% include "_reservations_table.html" %}
+</div>
+{% endblock %}

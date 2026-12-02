@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Price changes · rentalkit{% endblock %}
+{% block content %}
+<h1>Price changes: nothing has been written yet</h1>
+{% for warning in plan.warnings %}<p class="flash warn">{{ warning }}</p>{% endfor %}
+<div class="panel scroll">
+<table>
+  <thead><tr><th>From</th><th>To</th><th class="num">Nights</th><th class="num">Old price</th><th class="num">New price</th><th class="num">Change</th><th class="num">Old min stay</th><th class="num">New min stay</th></tr></thead>
+  <tbody>
+  {% for row in plan.rows %}
+  <tr class="{{ '' if row.changed else 'dim' }}">
+    <td>{{ row.start }}</td><td>{{ row.end }}</td><td class="num">{{ row.dates }}</td>
+    <td class="num">{{ row.old_price | money }}</td><td class="num">{{ row.new_price | money }}</td>
+    <td class="num">{% if not row.changed %}same{% elif row.change_pct is not none %}{{ "%+.1f" | format(row.change_pct | float) }}%{% endif %}</td>
+    <td class="num">{{ row.old_min_stay if row.old_min_stay is not none else "" }}</td>
+    <td class="num">{{ row.new_min_stay if row.new_min_stay is not none else "unchanged" }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<div class="panel">
+  <p><strong>{{ plan.dates_changed }} of {{ plan.dates_total }} date(s) would change</strong> on {{ backend_name }}.</p>
+  {% if plan.dates_changed %}
+  <form class="row" method="post" action="/prices/apply">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="token" value="{{ token }}">
+    <div><label for="confirm">Type <code>apply</code> to write these prices</label>
+    <input id="confirm" type="text" name="confirm" autocomplete="off" required></div>
+    <button class="danger" type="submit">Write to {{ backend_name }}</button>
+    <a href="/prices">Cancel</a>
+  </form>
+  <p class="muted">After writing, every date is read back and checked, and an audit record is stored.</p>
+  {% else %}
+  <p><a href="/prices">Back</a></p>
+  {% endif %}
+</div>
+{% endblock %}

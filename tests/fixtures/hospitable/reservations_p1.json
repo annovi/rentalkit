@@ -1,0 +1,99 @@
+{
+  "data": [
+    {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "code": "HMSYNTH001",
+      "platform": "airbnb",
+      "platform_id": "HMSYNTH001",
+      "booking_date": "2026-12-01T09:30:00Z",
+      "arrival_date": "2027-03-10T15:00:00+01:00",
+      "departure_date": "2027-03-14T10:00:00+01:00",
+      "nights": 0,
+      "reservation_status": {
+        "current": {
+          "category": "accepted",
+          "sub_category": null
+        }
+      },
+      "guests": {
+        "total": 3,
+        "adult_count": 2,
+        "child_count": 1,
+        "infant_count": 0,
+        "pet_count": 0
+      },
+      "guest": {
+        "first_name": "Ada",
+        "last_name": "Example",
+        "language": "en"
+      },
+      "financials": {
+        "currency": "EUR",
+        "guest": {
+          "total_price": {
+            "amount": 62000,
+            "formatted": "x"
+          }
+        },
+        "host": {
+          "revenue": {
+            "amount": 60140,
+            "formatted": "x"
+          }
+        }
+      }
+    },
+    {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "code": "HMSYNTH002",
+      "platform": "airbnb",
+      "platform_id": "HMSYNTH002",
+      "booking_date": "2026-12-01T09:30:00Z",
+      "arrival_date": "2027-04-01T15:00:00+01:00",
+      "departure_date": "2027-04-05T10:00:00+01:00",
+      "nights": 0,
+      "reservation_status": {
+        "current": {
+          "category": "cancelled",
+          "sub_category": null
+        }
+      },
+      "guests": {
+        "total": 2,
+        "adult_count": 2,
+        "child_count": 0,
+        "infant_count": 0,
+        "pet_count": 0
+      },
+      "guest": {
+        "first_name": "Bob",
+        "last_name": "Sample",
+        "language": "en"
+      },
+      "financials": {
+        "currency": "EUR",
+        "guest": {
+          "total_price": {
+            "amount": 48000,
+            "formatted": "x"
+          }
+        },
+        "host": {
+          "revenue": {
+            "amount": 46140,
+            "formatted": "x"
+          }
+        }
+      }
+    }
+  ],
+  "links": {
+    "next": "https://public.api.hospitable.com/v2/x?page=2"
+  },
+  "meta": {
+    "current_page": 1,
+    "last_page": 2,
+    "per_page": 100,
+    "total": 3
+  }
+}

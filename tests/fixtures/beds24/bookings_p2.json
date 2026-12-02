@@ -1,0 +1,57 @@
+{
+  "success": true,
+  "type": "booking",
+  "count": 2,
+  "pages": {
+    "nextPageExists": false,
+    "nextPageLink": null
+  },
+  "data": [
+    {
+      "id": 5550003,
+      "propertyId": 1001,
+      "roomId": 2002,
+      "unitId": 1,
+      "status": "new",
+      "subStatus": "none",
+      "arrival": "2027-05-20",
+      "departure": "2027-05-23",
+      "numAdult": 4,
+      "numChild": 0,
+      "title": "",
+      "firstName": "Carla",
+      "lastName": "Fictional",
+      "email": "guest@example.invalid",
+      "country": "",
+      "country2": "ES",
+      "price": 450.5,
+      "deposit": 0,
+      "tax": 0,
+      "commission": 0,
+      "channel": "airbnb",
+      "apiSource": "Airbnb.com",
+      "apiSourceId": 46,
+      "apiReference": "HMSYNTH003",
+      "reference": "",
+      "bookingTime": "2026-12-01T09:30:00Z",
+      "modifiedTime": "2026-12-02T10:00:00Z"
+    },
+    {
+      "id": 5550004,
+      "propertyId": 1001,
+      "roomId": 2002,
+      "status": "black",
+      "arrival": "2027-06-01",
+      "departure": "2027-06-03",
+      "numAdult": 0,
+      "numChild": 0,
+      "title": "",
+      "firstName": "",
+      "lastName": "",
+      "price": 0,
+      "channel": "",
+      "apiReference": "",
+      "bookingTime": "2026-12-01T09:30:00Z"
+    }
+  ]
+}

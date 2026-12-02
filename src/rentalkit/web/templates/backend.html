@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Backend · rentalkit{% endblock %}
+{% block content %}
+<h1>Active backend: {{ backend_name }}</h1>
+<div class="panel scroll">
+<table>
+  <thead><tr><th>Capability</th><th>Supported</th><th>Note</th></tr></thead>
+  <tbody>
+  {% for name in ["set_prices", "set_min_stay", "read_messages", "send_messages", "mark_read", "attachments", "invoices", "guest_country"] %}
+  {% set on = caps | attr(name) %}
+  <tr><td>{{ name }}</td><td><span class="badge {{ 'yes' if on else 'no' }}">{{ "yes" if on else "no" }}</span></td><td class="wrap">{{ caps.notes.get(name, "") }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% for key in ["general", "auth"] %}{% if key in caps.notes %}<p class="muted">{{ key }}: {{ caps.notes[key] }}</p>{% endif %}{% endfor %}
+</div>
+<div class="panel">
+  <h2>Credentials</h2>
+  {% if status %}
+  <p><span class="badge {{ 'yes' if status.ok else 'no' }}">{{ "valid" if status.ok else "not valid" }}</span> {{ status.detail }}</p>
+  {% if status.scopes %}<p class="muted">Scopes: {{ status.scopes | join(", ") }}</p>{% endif %}
+  {% if status.rate_limit and status.rate_limit.remaining is not none %}
+  <p class="muted">Rate limit left: {{ status.rate_limit.remaining }}{% if status.rate_limit.limit %} of {{ status.rate_limit.limit }}{% endif %} {{ status.rate_limit.window }}</p>
+  {% endif %}
+  {% else %}
+  <p><a href="/backend?check=true">Check the credentials now</a> (one API call).</p>
+  {% endif %}
+  <p class="muted">Credentials are entered only on the command line with <code>rentalkit auth setup</code>, never in this page.
+  The backend is chosen in the config file.</p>
+</div>
+{% endblock %}

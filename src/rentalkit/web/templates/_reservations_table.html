@@ -1,0 +1,20 @@
+<div class="scroll">
+<table>
+  <thead><tr><th>Code</th><th>Status</th><th>Arrival</th><th>Departure</th><th class="num">Nights</th><th class="num">Guests</th><th>Guest</th><th>Country</th><th class="num">Total</th><th></th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr>
+    <td>{{ r.airbnb_code or r.backend_id }}</td>
+    <td><span class="badge {{ r.status.value }}">{{ r.status.value }}</span></td>
+    <td>{{ r.arrival }}</td><td>{{ r.departure }}</td>
+    <td class="num">{{ r.nights }}</td><td class="num">{{ r.guests }}</td>
+    <td>{{ r.guest_name }}</td><td>{{ r.guest_country or "" }}</td>
+    <td class="num">{{ r.total_price | money }}</td>
+    <td><a href="/messages/{{ r.key }}">messages</a></td>
+  </tr>
+  {% else %}
+  <tr><td colspan="10" class="muted">Nothing here. Run a sync from the overview.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>

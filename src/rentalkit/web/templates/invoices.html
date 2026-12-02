@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Invoices · rentalkit{% endblock %}
+{% block content %}
+<h1>Invoice export</h1>
+{% if not caps.invoices %}
+<p class="flash warn">Reading invoice data is not supported by {{ backend_name }}.</p>
+{% else %}
+<div class="panel">
+  <form class="row" method="get" action="/invoices/export">
+    <div><label for="start">From</label><input id="start" type="date" name="start" value="{{ start }}" required></div>
+    <div><label for="end">To</label><input id="end" type="date" name="end" value="{{ end }}" required></div>
+    <div><label for="by">Filter on</label><select id="by" name="by"><option value="arrival">arrival date</option><option value="departure">departure date</option></select></div>
+    <div><label for="fmt">Format</label><select id="fmt" name="fmt"><option value="csv">CSV</option><option value="json">JSON</option></select></div>
+    <button type="submit">Download</button>
+  </form>
+  <p class="muted">One row per invoice line of each confirmed reservation, then a total row per reservation.
+  The data is fetched from {{ backend_name }} when you press Download.</p>
+</div>
+{% endif %}
+{% endblock %}

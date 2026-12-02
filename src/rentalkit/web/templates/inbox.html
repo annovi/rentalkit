@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Messages · rentalkit{% endblock %}
+{% block content %}
+<h1>Messages</h1>
+<p><a href="/messages">All threads</a> · <a href="/messages?unread=true">Unread only</a></p>
+<div class="panel scroll">
+<table>
+  <thead><tr><th>Guest</th><th>Stay</th><th>Last message</th><th></th><th>Preview</th></tr></thead>
+  <tbody>
+  {% for t in threads %}
+  <tr>
+    <td><a href="/messages/{{ t.res_key }}">{{ t.reservation.guest_name if t.reservation and t.reservation.guest_name else t.res_key }}</a></td>
+    <td>{% if t.reservation %}{{ t.reservation.arrival }} → {{ t.reservation.departure }}{% endif %}</td>
+    <td class="muted">{{ t.last.sent_at | stamp }} · {{ t.last.sender.value }}</td>
+    <td>{% if t.unread %}<span class="badge unread">{{ t.unread }} unread</span>{% endif %}</td>
+    <td class="wrap">{{ t.preview }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="5" class="muted">{{ "Nothing unread." if unread_only else "No threads yet. Run a sync from the overview." }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endblock %}

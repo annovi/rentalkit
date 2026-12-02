@@ -1,0 +1,31 @@
+# rentalkit on a NAS: web interface on port 8765 and the full sync every 20 minutes.
+# Run from this folder:  docker compose up -d --build
+services:
+  rentalkit:
+    build:
+      context: ../..
+      args:
+        PYTHON_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"
+    image: rentalkit:local
+    container_name: rentalkit
+    restart: unless-stopped
+    # The user that owns ./data and can read ./master.key (see README, "NAS").
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      # LAN / Tailscale only. Never forward this port on the router.
+      - "${RENTALKIT_BIND:-0.0.0.0}:8765:8765"
+    volumes:
+      - ./data:/data
+    secrets:
+      - rentalkit_master_key
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+secrets:
+  rentalkit_master_key:
+    file: ./master.key

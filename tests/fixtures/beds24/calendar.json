@@ -1,0 +1,33 @@
+{
+  "success": true,
+  "type": "calendar",
+  "count": 1,
+  "pages": {
+    "nextPageExists": false,
+    "nextPageLink": null
+  },
+  "data": [
+    {
+      "propertyId": 1001,
+      "roomId": 2002,
+      "calendar": [
+        {
+          "from": "2027-01-01",
+          "to": "2027-01-05",
+          "numAvail": 1,
+          "minStay": 2,
+          "price1": 150,
+          "price2": 999
+        },
+        {
+          "from": "2027-01-06",
+          "to": "2027-01-07",
+          "numAvail": 0,
+          "minStay": 3,
+          "price1": 180.0,
+          "price2": 999
+        }
+      ]
+    }
+  ]
+}

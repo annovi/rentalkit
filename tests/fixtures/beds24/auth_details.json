@@ -1,0 +1,17 @@
+{
+  "validToken": true,
+  "token": {
+    "ownerId": 1,
+    "expiresIn": 80000,
+    "scopes": [
+      "all:bookings",
+      "all:bookings-personal",
+      "all:bookings-financial",
+      "all:inventory",
+      "read:properties"
+    ]
+  },
+  "diagnostics": {
+    "requestIp": "192.0.2.1"
+  }
+}

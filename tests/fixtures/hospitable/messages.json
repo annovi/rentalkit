@@ -1,0 +1,42 @@
+{
+  "data": [
+    {
+      "platform": "airbnb",
+      "reservation_id": "11111111-1111-4111-8111-111111111111",
+      "body": "Hello, we arrive at 15:00",
+      "sender_type": "guest",
+      "created_at": "2027-03-01T10:00:00Z",
+      "attachments": []
+    },
+    {
+      "platform": "airbnb",
+      "reservation_id": "11111111-1111-4111-8111-111111111111",
+      "body": "Great, see you then",
+      "sender_type": "host",
+      "created_at": "2027-03-01T10:05:00Z",
+      "attachments": []
+    },
+    {
+      "platform": "airbnb",
+      "reservation_id": "11111111-1111-4111-8111-111111111111",
+      "body": "Here is my ID",
+      "sender_type": "guest",
+      "created_at": "2027-03-01T10:07:00Z",
+      "attachments": [
+        {
+          "type": "image",
+          "url": "https://files.example.invalid/synthetic/id.png"
+        }
+      ]
+    }
+  ],
+  "links": {
+    "next": null
+  },
+  "meta": {
+    "current_page": 1,
+    "last_page": 1,
+    "per_page": 100,
+    "total": 3
+  }
+}

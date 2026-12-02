@@ -1,0 +1,93 @@
+{
+  "data": {
+    "listing_id": "x",
+    "start_date": "2027-01-01",
+    "end_date": "2027-01-07",
+    "days": [
+      {
+        "date": "2027-01-01",
+        "price": {
+          "amount": 15000,
+          "currency": "EUR"
+        },
+        "min_stay": 2,
+        "status": {
+          "available": true,
+          "reason": "AVAILABLE"
+        }
+      },
+      {
+        "date": "2027-01-02",
+        "price": {
+          "amount": 15000,
+          "currency": "EUR"
+        },
+        "min_stay": 2,
+        "status": {
+          "available": true,
+          "reason": "AVAILABLE"
+        }
+      },
+      {
+        "date": "2027-01-03",
+        "price": {
+          "amount": 15000,
+          "currency": "EUR"
+        },
+        "min_stay": 2,
+        "status": {
+          "available": true,
+          "reason": "AVAILABLE"
+        }
+      },
+      {
+        "date": "2027-01-04",
+        "price": {
+          "amount": 15000,
+          "currency": "EUR"
+        },
+        "min_stay": 2,
+        "status": {
+          "available": true,
+          "reason": "AVAILABLE"
+        }
+      },
+      {
+        "date": "2027-01-05",
+        "price": {
+          "amount": 15000,
+          "currency": "EUR"
+        },
+        "min_stay": 2,
+        "status": {
+          "available": true,
+          "reason": "AVAILABLE"
+        }
+      },
+      {
+        "date": "2027-01-06",
+        "price": {
+          "amount": 18000,
+          "currency": "EUR"
+        },
+        "min_stay": 3,
+        "status": {
+          "available": false,
+          "reason": "RESERVED"
+        }
+      },
+      {
+        "date": "2027-01-07",
+        "price": {
+          "amount": 18000,
+          "currency": "EUR"
+        },
+        "min_stay": 3,
+        "status": {
+          "available": false,
+          "reason": "RESERVED"
+        }
+      }
+    ]
+  }
+}

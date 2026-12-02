@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>{% block title %}rentalkit{% endblock %}</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+{% if user %}
+<header class="top">
+  <a class="brand" href="/">rentalkit</a>
+  <nav>
+    {% for href, label in [("/", "Overview"), ("/reservations", "Reservations"), ("/messages", "Messages"), ("/report", "Report"), ("/prices", "Prices"), ("/documents", "Documents"), ("/invoices", "Invoices"), ("/backend", "Backend")] %}
+    <a href="{{ href }}" class="{{ 'on' if (path == href or (href != '/' and path.startswith(href))) else '' }}">{{ label }}</a>
+    {% endfor %}
+  </nav>
+  <span class="who">{{ backend_name }}</span>
+  <form class="inline" method="post" action="/logout">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="plain" type="submit">Log out</button>
+  </form>
+</header>
+{% endif %}
+<main>
+{% for item in flashes %}<p class="flash {{ item.kind }}">{{ item.text }}</p>{% endfor %}
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

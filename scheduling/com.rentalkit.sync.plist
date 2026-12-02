@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Runs `rentalkit sync --all` every 20 minutes on macOS.
+
+  1. Replace /Users/YOU/dev/rentalkit (twice) and /Users/YOU/.local/bin/uv with your paths.
+  2. cp scheduling/com.rentalkit.sync.plist ~/Library/LaunchAgents/
+  3. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rentalkit.sync.plist
+  Stop it:  launchctl bootout gui/$(id -u)/com.rentalkit.sync
+
+  The log holds counts and ids only. The job does not run while the Mac sleeps, so
+  attachments whose links expire in the meantime are missed: use an always-on host
+  (see deploy/nas) if that matters.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.rentalkit.sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOU/.local/bin/uv</string>
+    <string>run</string>
+    <string>--project</string>
+    <string>/Users/YOU/dev/rentalkit</string>
+    <string>rentalkit</string>
+    <string>sync</string>
+    <string>--all</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>1200</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/Users/YOU/Library/Logs/rentalkit-sync.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOU/Library/Logs/rentalkit-sync.log</string>
+</dict>
+</plist>

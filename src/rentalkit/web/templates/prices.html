@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Prices · rentalkit{% endblock %}
+{% block content %}
+<h1>Prices</h1>
+<div class="grid">
+<div class="panel">
+  <h2>Update from a CSV file</h2>
+  {% if not caps.set_prices %}
+  <p class="flash warn">Writing prices is not supported by {{ backend_name }}.</p>
+  {% else %}
+  <form method="post" action="/prices/preview" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label for="csv_file">CSV with the header <code>start_date,end_date,price,min_stay</code></label>
+    <p><input id="csv_file" type="file" name="csv_file" accept=".csv,text/csv" required></p>
+    <button type="submit">Show what would change</button>
+  </form>
+  <p class="muted">Nothing is written at this step. End dates are inclusive. Prices must be
+  between {{ guards.min_price }} and {{ guards.max_price }} per night.
+  {% if not caps.set_min_stay %}{{ backend_name }} cannot write min stay, so that column is skipped.{% endif %}</p>
+  {% endif %}
+</div>
+<div class="panel">
+  <h2>Live calendar</h2>
+  <form class="row" method="get" action="/prices">
+    <div><label for="start">From</label><input id="start" type="date" name="start" value="{{ start or '' }}" required></div>
+    <div><label for="end">To</label><input id="end" type="date" name="end" value="{{ end or '' }}" required></div>
+    <button class="plain" type="submit">Read from {{ backend_name }}</button>
+  </form>
+</div>
+</div>
+{% if calendar is not none %}
+<div class="panel scroll">
+<table>
+  <thead><tr><th>Date</th><th class="num">Price</th><th class="num">Min stay</th><th>Available</th></tr></thead>
+  <tbody>
+  {% for d in calendar %}
+  <tr><td>{{ d.day }}</td><td class="num">{{ d.price | money }}</td><td class="num">{{ d.min_stay if d.min_stay is not none else "" }}</td>
+      <td>{% if d.available is not none %}<span class="badge {{ 'yes' if d.available else 'no' }}">{{ "yes" if d.available else "no" }}</span>{% endif %}</td></tr>
+  {% else %}<tr><td colspan="4" class="muted">The backend returned no calendar for this span.</td></tr>{% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+{% endblock %}

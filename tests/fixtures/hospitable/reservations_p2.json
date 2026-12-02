@@ -1,0 +1,56 @@
+{
+  "data": [
+    {
+      "id": "33333333-3333-4333-8333-333333333333",
+      "code": "HMSYNTH003",
+      "platform": "airbnb",
+      "platform_id": "HMSYNTH003",
+      "booking_date": "2026-12-01T09:30:00Z",
+      "arrival_date": "2027-05-20T15:00:00+01:00",
+      "departure_date": "2027-05-23T10:00:00+01:00",
+      "nights": 0,
+      "reservation_status": {
+        "current": {
+          "category": "accepted",
+          "sub_category": null
+        }
+      },
+      "guests": {
+        "total": 4,
+        "adult_count": 4,
+        "child_count": 0,
+        "infant_count": 0,
+        "pet_count": 0
+      },
+      "guest": {
+        "first_name": "Carla",
+        "last_name": "Fictional",
+        "language": "en"
+      },
+      "financials": {
+        "currency": "EUR",
+        "guest": {
+          "total_price": {
+            "amount": 45050,
+            "formatted": "x"
+          }
+        },
+        "host": {
+          "revenue": {
+            "amount": 43190,
+            "formatted": "x"
+          }
+        }
+      }
+    }
+  ],
+  "links": {
+    "next": null
+  },
+  "meta": {
+    "current_page": 2,
+    "last_page": 2,
+    "per_page": 100,
+    "total": 3
+  }
+}

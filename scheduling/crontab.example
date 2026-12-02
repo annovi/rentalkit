@@ -1,0 +1,3 @@
+# Runs `rentalkit sync --all` every 20 minutes (Linux, or any host with cron).
+# Install with:  crontab -e   and paste the line, with your own paths.
+*/20 * * * * cd /home/YOU/rentalkit && /home/YOU/.local/bin/uv run rentalkit sync --all >> /home/YOU/rentalkit-sync.log 2>&1

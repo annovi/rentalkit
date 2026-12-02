@@ -1,0 +1,29 @@
+{
+  "page_count": 1,
+  "page_size": 100,
+  "total_items": 4,
+  "page": 1,
+  "messages": [
+    {
+      "id": 301,
+      "subject": "",
+      "message": "Hello, we arrive at 15:00",
+      "messageHtml": "",
+      "type": 1
+    },
+    {
+      "id": 302,
+      "subject": "",
+      "message": "Great, see you then",
+      "messageHtml": "",
+      "type": 2
+    },
+    {
+      "id": 303,
+      "subject": "",
+      "message": "Here is my ID",
+      "messageHtml": "",
+      "type": 1
+    }
+  ]
+}

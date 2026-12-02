@@ -1,0 +1,25 @@
+{
+  "success": true,
+  "type": "property",
+  "count": 1,
+  "pages": {
+    "nextPageExists": false,
+    "nextPageLink": null
+  },
+  "data": [
+    {
+      "id": 1001,
+      "name": "Synthetic House",
+      "currency": "EUR",
+      "country": "ES",
+      "roomTypes": [
+        {
+          "id": 2002,
+          "propertyId": 1001,
+          "name": "Apartment",
+          "qty": 1
+        }
+      ]
+    }
+  ]
+}

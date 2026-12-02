@@ -1,0 +1,47 @@
+{
+  "success": true,
+  "type": "message",
+  "count": 3,
+  "pages": {
+    "nextPageExists": false,
+    "nextPageLink": null
+  },
+  "data": [
+    {
+      "id": 9001,
+      "bookingId": 5550001,
+      "roomId": 2002,
+      "propertyId": 1001,
+      "time": "2027-03-01T10:00:00Z",
+      "read": true,
+      "message": "Hello, we arrive at 15:00",
+      "source": "guest",
+      "attachment": null,
+      "attachmentName": null,
+      "attachmentMimeType": null
+    },
+    {
+      "id": 9002,
+      "bookingId": 5550001,
+      "roomId": 2002,
+      "propertyId": 1001,
+      "time": "2027-03-01T10:05:00Z",
+      "read": true,
+      "message": "Great, see you then",
+      "source": "host"
+    },
+    {
+      "id": 9003,
+      "bookingId": 5550001,
+      "roomId": 2002,
+      "propertyId": 1001,
+      "time": "2027-03-01T10:07:00Z",
+      "read": false,
+      "message": "Here is my ID",
+      "source": "guest",
+      "attachment": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+      "attachmentName": "id.png",
+      "attachmentMimeType": "image/png"
+    }
+  ]
+}
