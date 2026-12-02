@@ -7,7 +7,9 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from .countries import to_alpha3
 
 
 class ReservationStatus(StrEnum):
@@ -29,6 +31,13 @@ class InvoiceKind(StrEnum):
     host_fee = "host_fee"
     tax = "tax"
     payout = "payout"
+    other = "other"
+
+
+class DocumentType(StrEnum):
+    passport = "passport"
+    id_card = "id_card"
+    driving_licence = "driving_licence"
     other = "other"
 
 
@@ -147,3 +156,67 @@ class CalendarDay(BaseModel):
     price: Decimal | None = None
     min_stay: int | None = None
     available: bool | None = None
+
+
+class Guest(BaseModel):
+    """One person staying. Personal data: stored encrypted, never logged."""
+
+    surname: str = Field(default="", repr=False)
+    given_names: str = Field(default="", repr=False)
+    sex: str = ""  # "M", "F" or ""
+    birth_date: date | None = Field(default=None, repr=False)
+    birth_country: str = ""  # ISO 3166-1 alpha-3
+    birth_place: str = Field(default="", repr=False)  # town
+    nationality: str = ""  # ISO 3166-1 alpha-3
+    # Sub-national code (province, state...) for residents of the property's own country.
+    residence_region: str = ""
+    document_type: str = ""  # a DocumentType value, or ""
+    document_number: str = Field(default="", repr=False)
+    document_country: str = ""  # issuing state, ISO 3166-1 alpha-3
+    document_place: str = Field(default="", repr=False)  # issuing town, where one is asked for
+    document_expiry: date | None = None
+
+    @field_validator("surname", "given_names", "birth_place", "document_place",
+                     "document_number", mode="before")
+    @classmethod
+    def _text(cls, value: Any) -> str:
+        return " ".join(str(value or "").split())
+
+    @field_validator("birth_date", "document_expiry", mode="before")
+    @classmethod
+    def _blank_date(cls, value: Any) -> Any:
+        return None if value == "" else value
+
+    @field_validator("sex", mode="before")
+    @classmethod
+    def _sex(cls, value: Any) -> str:
+        text = str(value or "").strip().upper()
+        if text not in ("", "M", "F"):
+            raise ValueError("sex must be M, F or empty")
+        return text
+
+    @field_validator("birth_country", "nationality", "document_country", mode="before")
+    @classmethod
+    def _country(cls, value: Any) -> str:
+        return to_alpha3(str(value or ""))
+
+    @field_validator("residence_region", mode="before")
+    @classmethod
+    def _region(cls, value: Any) -> str:
+        return str(value or "").strip().upper()
+
+    @field_validator("document_type", mode="before")
+    @classmethod
+    def _document_type(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        return DocumentType(text).value if text else ""
+
+    @property
+    def anonymous(self) -> bool:
+        """True when no identifying field is left (only what statistics need)."""
+        return not (self.surname or self.given_names or self.birth_date
+                    or self.document_number)
+
+    def statistics_only(self) -> Guest:
+        """A copy that keeps only the fields a head count by origin needs."""
+        return Guest(nationality=self.nationality, residence_region=self.residence_region)

@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Exports · rentalkit{% endblock %}
+{% block content %}
+<h1>Export files</h1>
+<p class="muted">Files for authorities and other outside systems, built from the guest register by the
+profiles in {{ exports_dir }}. Nothing is sent anywhere: you download the file and upload it yourself.</p>
+{% for problem in broken %}<p class="flash error">{{ problem }}</p>{% endfor %}
+{% if profiles %}
+<div class="panel">
+  <form class="row" method="post" action="/exports/preview">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div><label for="profile">Profile</label>
+      <select id="profile" name="profile">
+        {% for p in profiles %}<option value="{{ p.name }}">{{ p.name }}</option>{% endfor %}
+      </select></div>
+    <div><label for="month">Arrivals of the month</label><input id="month" type="month" name="month" value="{{ month }}"></div>
+    <div><label for="day">or of one day</label><input id="day" type="date" name="day" value=""></div>
+    <div><label><input type="checkbox" name="replace" value="true"> correction (replace what was sent before)</label>
+         <label><input type="checkbox" name="group" value="true"> the party is a group, not a family</label></div>
+    <button type="submit">Check</button>
+  </form>
+  <p class="muted">A day, when given, wins over the month. Today at the property is {{ today }}.</p>
+</div>
+<div class="panel scroll">
+<table>
+  <thead><tr><th>Profile</th><th>One record per</th><th>Format</th><th>Usually covers</th><th>Description</th></tr></thead>
+  <tbody>
+  {% for p in profiles %}
+  <tr><td>{{ p.name }}</td><td>{{ "group of guests with one origin" if p.records == "origin" else "guest (personal data)" }}</td>
+      <td>{{ p.format }}</td><td>a {{ p.period }}</td><td class="wrap">{{ p.description }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="flash warn">No export profile found in {{ exports_dir }}. A profile is a small text file that describes one file format: see the README, "Exports".</p>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,121 @@
+# Example profile: one fixed-width line per guest, the kind of file a guest registration
+# portal accepts. Every code in it and in its tables is invented: replace them with the
+# ones your authority publishes.
+#
+#   rentalkit export run register-example --date 2027-03-10
+#
+# This file contains personal data. It is written readable by you only; delete it once it
+# is uploaded. A stay is left out until every guest is registered and checked by you.
+
+description = "Example: guest registration, one fixed-width line per guest (personal data)"
+records = "guest"
+format = "fixed"
+period = "day"
+encoding = "ascii"
+line_ending = "\r\n"
+final_line_ending = false     # no line break after the last line
+filename = "guests_{period}.txt"
+
+[[fields]]
+name = "role"                 # single | family_head | family_member | group_head | group_member
+value = "role"
+width = 2
+map = { single = "SG", family_head = "FH", family_member = "FM", group_head = "GH", group_member = "GM" }
+
+[[fields]]
+name = "arrival"
+value = "arrival"
+width = 10
+date_format = "%d/%m/%Y"
+
+[[fields]]
+name = "nights"
+value = "nights"
+width = 2
+max = 30
+zero_pad = true
+
+[[fields]]
+name = "surname"
+value = "surname"
+width = 30
+upper = true
+ascii = true
+truncate = true
+
+[[fields]]
+name = "given_names"
+value = "given_names"
+width = 20
+upper = true
+ascii = true
+truncate = true
+
+[[fields]]
+name = "sex"
+value = "sex"
+width = 1
+map = { M = "1", F = "2" }
+
+[[fields]]
+name = "birth_date"
+value = "birth_date"
+width = 10
+date_format = "%d/%m/%Y"
+
+[[fields]]
+name = "birth_town"           # a town code, only for people born in the home country
+value = "birth_place"
+width = 6
+table = "towns"
+when = "domestic_birth"
+else = { text = " ", width = 6 }
+
+[[fields]]
+name = "birth_country"
+value = "birth_country"
+width = 4
+table = "countries"
+
+[[fields]]
+name = "nationality"
+value = "nationality"
+width = 4
+table = "countries"
+
+# The document is asked of the lead guest only: blank for the others.
+[[fields]]
+name = "document_type"
+value = "document_type"
+width = 3
+map = { passport = "PAS", id_card = "IDC", driving_licence = "DRV" }
+when = "lead"
+else = { text = " ", width = 3 }
+
+[[fields]]
+name = "document_number"
+value = "document_number"
+width = 15
+upper = true
+when = "lead"
+else = { text = " ", width = 15 }
+
+[[fields]]
+name = "document_country"
+value = "document_country"
+width = 4
+table = "countries"
+when = "lead"
+else = { text = " ", width = 4 }
+
+[tables.countries]
+file = "countries-example.csv"
+keys = ["{iso3}"]
+value = "code"
+
+[tables.towns]
+file = "towns-example.csv"
+delimiter = ";"
+keys = ["{name}", "{name} {district}"]   # "Springfield" or, when ambiguous, "Springfield NO"
+value = "code"
+prefer_empty = "valid_until"             # a town that still exists wins over a former one

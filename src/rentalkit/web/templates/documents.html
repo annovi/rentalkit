@@ -16,12 +16,13 @@ Retention: {{ (retention ~ " day(s)") if retention else "no automatic purge" }}.
   <thead><tr><th>Id</th><th>Reservation</th><th>Type</th><th class="num">Size</th><th>Downloaded (UTC)</th><th>Message</th><th></th></tr></thead>
   <tbody>
   {% for d in docs %}
-  <tr><td>{{ d.id }}</td><td><a href="/messages/{{ d.res_key }}">{{ d.res_key }}</a></td><td>{{ d.ext }}</td>
+  <tr><td>{{ d.id }}</td><td><a href="/guests/{{ d.res_key }}">{{ d.res_key }}</a></td><td>{{ d.ext }}</td>
       <td class="num">{{ "%.0f" | format(d.size / 1024) }} kB</td><td>{{ d.downloaded_at.strftime("%Y-%m-%d %H:%M") }}</td>
       <td>{{ d.message_id }}</td><td><a href="/documents/{{ d.id }}/view" target="_blank" rel="noopener">open</a></td></tr>
   {% else %}<tr><td colspan="7" class="muted">No documents stored yet.</td></tr>{% endfor %}
   </tbody>
 </table>
 </div>
-<p class="muted">Deleting old documents is done from the command line: <code>rentalkit docs purge --older-than DAYS --apply</code>.</p>
+<p class="muted">To add a document by hand, or to see what was read from one, open the guest register of its reservation (<a href="/guests">Guests</a>).
+Deleting old documents is done from the command line: <code>rentalkit docs purge --older-than DAYS --apply</code>.</p>
 {% endblock %}

@@ -2,7 +2,8 @@
 
 Every table carries a `backend` column. `res_key` is the Airbnb confirmation code when
 there is one, so data survives a backend switch. Document *contents* are never stored
-here; only their hash, size and encrypted path.
+here; only their hash, size and encrypted path. Guest records are stored as an encrypted
+blob: this file never holds a guest's identity data in clear text.
 """
 
 from __future__ import annotations
@@ -92,6 +93,34 @@ CREATE TABLE IF NOT EXISTS documents (
     downloaded_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS guests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    res_key TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    person TEXT,
+    document_sha TEXT,
+    data TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS guests_key ON guests (res_key);
+
+CREATE TABLE IF NOT EXISTS document_scans (
+    sha256 TEXT PRIMARY KEY,
+    res_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    scanned_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_vectors (
+    text_sha TEXT NOT NULL,
+    model TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (text_sha, model)
+);
+
 CREATE TABLE IF NOT EXISTS invoice_lines (
     backend TEXT NOT NULL,
     backend_id TEXT NOT NULL,
@@ -170,6 +199,19 @@ class DocumentRow:
     idx: int
     res_key: str
     downloaded_at: datetime
+
+
+@dataclass(frozen=True)
+class GuestRow:
+    id: int
+    res_key: str
+    position: int
+    source: str  # "scan" (read from a document) or "manual"
+    confirmed: bool
+    person: str | None  # keyed fingerprint: the same person is added only once
+    document_sha: str | None
+    data: str  # encrypted JSON of a Guest
+    updated_at: datetime
 
 
 class Store:
@@ -334,8 +376,13 @@ class Store:
 
     # -------------------------------------------------------------------- messages
 
-    def upsert_messages(self, reservation: Reservation, messages: Iterable[Message]) -> int:
-        """Store messages and register their attachments. Returns how many are new."""
+    def upsert_messages(
+        self, reservation: Reservation, messages: Iterable[Message], *, attachments: bool = True
+    ) -> int:
+        """Store messages and register their attachments. Returns how many are new.
+
+        With attachments=False only the text is kept: nothing is queued for download.
+        """
         now = _now()
         new = 0
         for m in messages:
@@ -368,7 +415,7 @@ class Store:
                     now,
                 ),
             )
-            for a in m.attachments:
+            for a in m.attachments if attachments else []:
                 self._db.execute(
                     """
                     INSERT OR IGNORE INTO attachments
@@ -444,6 +491,43 @@ class Store:
         cur = self._db.execute(
             "UPDATE messages SET local_read = 1 WHERE res_key = ? AND local_read = 0", (res_key,)
         )
+        self._db.commit()
+        return cur.rowcount
+
+    def messages_version(self) -> str:
+        """Changes whenever a message is added or updated: a key for anything cached."""
+        row = self._db.execute(
+            "SELECT COUNT(*) AS n, COALESCE(MAX(synced_at), '') AS last FROM messages"
+        ).fetchone()
+        return f"{row['n']}:{row['last']}"
+
+    # ------------------------------------------------------------ knowledge vectors
+
+    def knowledge_vectors(self, model: str) -> dict[str, bytes]:
+        """Stored text vectors of one embeddings model, by the hash of the text."""
+        rows = self._db.execute(
+            "SELECT text_sha, vector FROM knowledge_vectors WHERE model = ?", (model,)
+        ).fetchall()
+        return {row["text_sha"]: row["vector"] for row in rows}
+
+    def knowledge_vector_count(self, model: str) -> int:
+        row = self._db.execute(
+            "SELECT COUNT(*) AS n FROM knowledge_vectors WHERE model = ?", (model,)
+        ).fetchone()
+        return int(row["n"])
+
+    def save_knowledge_vectors(self, model: str, vectors: dict[str, bytes]) -> None:
+        now = _now()
+        self._db.executemany(
+            "INSERT OR REPLACE INTO knowledge_vectors (text_sha, model, vector, created_at) "
+            "VALUES (?,?,?,?)",
+            [(sha, model, blob, now) for sha, blob in vectors.items()],
+        )
+        self._db.commit()
+
+    def drop_knowledge_vectors(self, keep_model: str = "") -> int:
+        """Forget vectors of every model but `keep_model` (all of them when it is empty)."""
+        cur = self._db.execute("DELETE FROM knowledge_vectors WHERE model != ?", (keep_model,))
         self._db.commit()
         return cur.rowcount
 
@@ -554,6 +638,115 @@ class Store:
             (_now(), doc_id),
         )
         self._db.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+        self._db.commit()
+
+    # ---------------------------------------------------------------------- guests
+
+    @staticmethod
+    def _guest(row: sqlite3.Row) -> GuestRow:
+        return GuestRow(
+            id=row["id"],
+            res_key=row["res_key"],
+            position=row["position"],
+            source=row["source"],
+            confirmed=bool(row["confirmed"]),
+            person=row["person"],
+            document_sha=row["document_sha"],
+            data=row["data"],
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    def add_guest(
+        self,
+        res_key: str,
+        *,
+        data: str,
+        source: str,
+        confirmed: bool = False,
+        person: str | None = None,
+        document_sha: str | None = None,
+    ) -> int:
+        last = self._db.execute(
+            "SELECT MAX(position) AS top FROM guests WHERE res_key = ?", (res_key,)
+        ).fetchone()["top"]
+        cur = self._db.execute(
+            """
+            INSERT INTO guests (res_key, position, source, confirmed, person, document_sha, data,
+                updated_at)
+            VALUES (?,?,?,?,?,?,?,?)
+            """,
+            (res_key, 0 if last is None else last + 1, source, int(confirmed), person,
+             document_sha, data, _now()),
+        )
+        self._db.commit()
+        return int(cur.lastrowid or 0)
+
+    def update_guest(
+        self, guest_id: int, *, data: str, confirmed: bool, clear_links: bool = False
+    ) -> None:
+        """Replace a guest's data. `clear_links` also forgets which document it came from."""
+        self._db.execute(
+            "UPDATE guests SET data = ?, confirmed = ?, updated_at = ? WHERE id = ?",
+            (data, int(confirmed), _now(), guest_id),
+        )
+        if clear_links:
+            self._db.execute(
+                "UPDATE guests SET person = NULL, document_sha = NULL WHERE id = ?", (guest_id,)
+            )
+        self._db.commit()
+
+    def guest(self, guest_id: int) -> GuestRow | None:
+        row = self._db.execute("SELECT * FROM guests WHERE id = ?", (guest_id,)).fetchone()
+        return self._guest(row) if row else None
+
+    def guests(self, res_key: str | None = None) -> list[GuestRow]:
+        """Guests in their order within each reservation; the first one is the lead guest."""
+        if res_key:
+            rows = self._db.execute(
+                "SELECT * FROM guests WHERE res_key = ? ORDER BY position, id", (res_key,)
+            ).fetchall()
+        else:
+            rows = self._db.execute(
+                "SELECT * FROM guests ORDER BY res_key, position, id"
+            ).fetchall()
+        return [self._guest(row) for row in rows]
+
+    def delete_guest(self, guest_id: int) -> None:
+        self._db.execute("DELETE FROM guests WHERE id = ?", (guest_id,))
+        self._db.commit()
+
+    def make_lead_guest(self, guest_id: int) -> None:
+        row = self.guest(guest_id)
+        if row is None:
+            return
+        first = self._db.execute(
+            "SELECT MIN(position) AS low FROM guests WHERE res_key = ?", (row.res_key,)
+        ).fetchone()["low"]
+        self._db.execute("UPDATE guests SET position = ? WHERE id = ?", (first - 1, guest_id))
+        self._db.commit()
+
+    def confirm_guests(self, res_key: str) -> int:
+        cur = self._db.execute(
+            "UPDATE guests SET confirmed = 1, updated_at = ? WHERE res_key = ? AND confirmed = 0",
+            (_now(), res_key),
+        )
+        self._db.commit()
+        return cur.rowcount
+
+    def document_scan(self, sha256: str) -> str | None:
+        """How the last read of this document ended, or None when it was never read."""
+        row = self._db.execute(
+            "SELECT status FROM document_scans WHERE sha256 = ?", (sha256,)
+        ).fetchone()
+        return row["status"] if row else None
+
+    def set_document_scan(self, sha256: str, res_key: str, status: str) -> None:
+        self._db.execute(
+            "INSERT INTO document_scans (sha256, res_key, status, scanned_at) VALUES (?,?,?,?) "
+            "ON CONFLICT (sha256) DO UPDATE SET res_key = excluded.res_key, "
+            "status = excluded.status, scanned_at = excluded.scanned_at",
+            (sha256, res_key, status, _now()),
+        )
         self._db.commit()
 
     # -------------------------------------------------------------------- invoices

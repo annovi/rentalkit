@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Knowledge · rentalkit{% endblock %}
+{% block content %}
+<h1>Knowledge base</h1>
+<p class="muted">{{ total }} guest question(s) you answered, taken from the conversations stored here.
+Search is by {{ "meaning (" ~ embeddings_model ~ ", on your own server) and keywords" if by_meaning else "keywords" }}.
+To add a year of past conversations: <code>rentalkit kb build --history 365</code>.</p>
+<div class="panel">
+  <form class="row" method="get" action="/knowledge">
+    <div class="grow"><label for="q">A question, as a guest would write it</label><input id="q" type="search" name="q" value="{{ q }}"></div>
+    <button type="submit">Search</button>
+  </form>
+</div>
+{% if q %}
+<div class="panel">
+  <h2>Answers to similar questions</h2>
+  {% for match in matches %}
+  <div class="past">
+    <div class="meta">{{ match.entry.asked_at | stamp }} · <a href="/messages/{{ match.entry.res_key }}">{{ match.entry.res_key }}</a> · matched by {{ match.how }}</div>
+    <div class="asked">{{ match.entry.question }}</div>
+    <div class="answered">{{ match.entry.answer }}</div>
+  </div>
+  {% else %}
+  <p class="muted">Nothing similar was asked before.</p>
+  {% endfor %}
+</div>
+{% endif %}
+<div class="panel">
+  <h2>What guests ask most</h2>
+  {% for topic in topics %}
+  <div class="past">
+    <div class="meta">asked {{ topic.count }} times</div>
+    <div class="asked">{{ topic.question }}</div>
+    <div class="answered">{{ topic.answer }}</div>
+  </div>
+  {% else %}
+  <p class="muted">No question was asked more than once in the stored conversations yet.</p>
+  {% endfor %}
+</div>
+<div class="panel">
+  <h2>Reply suggestions</h2>
+  <p>House information file: {{ house_info }} {% if house_info_found %}<span class="badge yes">found</span>{% else %}<span class="badge no">missing</span>{% endif %}</p>
+  <p class="muted">Write there what a guest may be told: check-in and check-out times, parking, heating, rubbish, house rules,
+  and when the door code may be given out. The questions above show what to cover.
+  {% if assistant_on %}A suggested reply uses that file and your answers to similar questions. It is only ever a draft in the reply box: you send it.
+  Conversation text goes to {{ destination }}.{% else %}The reply assistant is off. See the README, "Reply assistant".{% endif %}</p>
+</div>
+{% endblock %}

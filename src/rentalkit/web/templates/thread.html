@@ -4,7 +4,8 @@
 <h1>{{ reservation.guest_name or reservation.key }}</h1>
 <p class="muted">{{ reservation.key }} · {{ reservation.arrival }} → {{ reservation.departure }} ·
 {{ reservation.nights }} night(s) · {{ reservation.guests }} guest(s) ·
-<span class="badge {{ reservation.status.value }}">{{ reservation.status.value }}</span></p>
+<span class="badge {{ reservation.status.value }}">{{ reservation.status.value }}</span> ·
+<a href="/guests/{{ reservation.key }}">guest register: {{ registered }} of {{ reservation.guests }}</a></p>
 
 {% if documents %}
 <div class="panel">
@@ -50,15 +51,40 @@
 </div>
 {% endif %}
 
+{% if matches %}
 <div class="panel">
+  <h2>Similar questions you answered before</h2>
+  <p class="muted">Written for other guests: check names, dates and codes before you reuse one.</p>
+  {% for match in matches[:3] %}
+  <div class="past">
+    <div class="meta">{{ match.entry.asked_at | stamp }} · <a href="/messages/{{ match.entry.res_key }}">{{ match.entry.res_key }}</a></div>
+    <div class="asked">{{ match.entry.question }}</div>
+    <div class="answered">{{ match.entry.answer }}</div>
+    <a href="/messages/{{ reservation.key }}?use={{ match.entry.id }}#reply">Put this answer in the reply box</a>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+<div class="panel" id="reply">
   <h2>Reply</h2>
+  {% if draft %}
+  <p class="flash ok">Suggested by {{ draft.provider }} ({{ draft.model }}), using
+  {{ "your house information and " if draft.house_info }}{{ draft.examples }} past answer(s).
+  <strong>Nothing has been sent.</strong> Read it, change what is wrong, then press Preview.</p>
+  {% if draft.open_points %}<p class="flash warn">{{ draft.open_points }} note(s) marked {{ draft_mark }}: …] need your answer. A message cannot be sent while one is left in it.</p>{% endif %}
+  {% if not draft.house_info %}<p class="flash warn">There is no house information file yet, so the model only had your past answers to go by. See the Knowledge page.</p>{% endif %}
+  {% endif %}
+  {% if reused %}<p class="flash ok">A past answer was put in the box. It was written for another guest: adapt it, then press Preview.</p>{% endif %}
+  {% if unfinished %}<p class="flash warn">Replace every {{ draft_mark }}: …] note first: nothing can be previewed or sent while one is left.</p>{% endif %}
   {% if not caps.send_messages %}
-  <p class="flash warn">Sending messages is not supported by {{ backend_name }}.</p>
-  {% else %}
+  <p class="flash warn">Sending messages is not supported by {{ backend_name }}: copy your reply into the booking platform yourself.</p>
+  {% endif %}
   <form method="post" action="/messages/{{ reservation.key }}/preview">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label for="text">Free text (plain text; Airbnb does not accept HTML)</label>
-    <textarea id="text" name="text">{{ preview or "" }}</textarea>
+    <textarea id="text" name="text">{{ box or "" }}</textarea>
+    {% if caps.send_messages %}
     <div class="row">
       <div>
         <label for="template">or a template</label>
@@ -69,6 +95,13 @@
       </div>
       <button type="submit">Preview</button>
     </div>
+    {% endif %}
+  </form>
+  {% if assistant_on and question %}
+  <form class="row suggest" method="post" action="/messages/{{ reservation.key }}/suggest">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="plain" type="submit">Suggest a reply</button>
+    <span class="muted">Asks {{ assistant_provider }}{{ " (" ~ assistant_model ~ ")" if assistant_model }} for a draft and puts it in the box above. It can take half a minute. It never sends anything. The conversation goes to {{ assistant_destination }}.</span>
   </form>
   {% endif %}
 </div>

@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Export {{ result.profile.name }} · rentalkit{% endblock %}
+{% block content %}
+<h1>{{ result.profile.name }} <span class="muted">· {{ result.period }}</span></h1>
+<div class="panel">
+  <p>{{ result.records }} record(s) for {{ result.included | length }} reservation(s){% if result.included %}: {{ result.included | join(", ") }}{% endif %}.</p>
+  {% if result.assumed %}<p class="flash warn">The origin of {{ result.assumed }} person(s) was assumed from the rest of their party or from the booking.</p>{% endif %}
+  {% if result.problems %}
+  <p class="flash warn">{{ result.problems | length }} reservation(s) are not ready and would be left out:</p>
+  <table>
+    <thead><tr><th>Reservation</th><th>What is missing</th></tr></thead>
+    <tbody>
+    {% for key, problem in result.problems %}
+    <tr><td><a href="/guests/{{ key }}">{{ key }}</a></td><td class="wrap">{{ problem }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% if result.included %}
+<div class="panel">
+  <form class="row" method="post" action="/exports/download">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="profile" value="{{ result.profile.name }}">
+    <input type="hidden" name="month" value="{{ month }}">
+    <input type="hidden" name="day" value="{{ day }}">
+    {% if replace %}<input type="hidden" name="replace" value="true">{% endif %}
+    {% if group %}<input type="hidden" name="group" value="true">{% endif %}
+    {% if result.problems %}<label><input type="checkbox" name="partial" value="true" required> write the file without the reservations listed above</label>{% endif %}
+    <button type="submit">Download {{ result.filename }}</button>
+    <a href="/exports">Back</a>
+  </form>
+  {% if result.profile.records == "guest" %}<p class="muted">This file holds personal data. Delete it from your downloads once it is uploaded.</p>{% endif %}
+</div>
+{% else %}
+<p class="flash warn">Nothing to export for {{ result.period }}.</p>
+<p><a href="/exports">Back</a></p>
+{% endif %}
+{% endblock %}

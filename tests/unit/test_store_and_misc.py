@@ -3,6 +3,7 @@ from __future__ import annotations
 import stat
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -190,6 +191,17 @@ def test_default_paths_are_expanded_even_when_missing_from_the_file(tmp_path) ->
     for value in (cfg.docs_dir, cfg.db_path, cfg.templates_dir):
         assert value.is_absolute() and "~" not in str(value)
     assert Config().templates_dir.is_absolute()
+
+
+def test_the_container_example_is_a_valid_config() -> None:
+    """The file people copy for the always-on host must load, with everything under /data."""
+    example = Path(__file__).resolve().parents[2] / "deploy" / "nas" / "config.toml.example"
+    cfg = load_config(example)
+    for value in (cfg.docs_dir, cfg.db_path, cfg.templates_dir, cfg.exports_dir,
+                  cfg.assistant.house_info):
+        assert str(value).startswith("/data/"), "what the owner keeps is on the mounted folder"
+    assert str(cfg.ocr_data_dir) == "/opt/rentalkit/tessdata", "the model built into the image"
+    assert cfg.assistant.provider == "off" and cfg.retention_days == 0 and cfg.home_country == ""
 
 
 def test_bad_config_is_reported_without_a_stack_trace(tmp_path) -> None:

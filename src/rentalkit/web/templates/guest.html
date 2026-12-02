@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+{% macro fields(g, prefix) %}
+  <div class="fields">
+    <div><label for="{{ prefix }}surname">Surname</label><input id="{{ prefix }}surname" name="surname" value="{{ g.surname if g else '' }}" autocomplete="off"></div>
+    <div><label for="{{ prefix }}given">Given names</label><input id="{{ prefix }}given" name="given_names" value="{{ g.given_names if g else '' }}" autocomplete="off"></div>
+    <div><label for="{{ prefix }}sex">Sex</label>
+      <select id="{{ prefix }}sex" name="sex">
+        {% for value, label in [("", "?"), ("M", "M"), ("F", "F")] %}<option value="{{ value }}" {{ "selected" if g and g.sex == value }}>{{ label }}</option>{% endfor %}
+      </select></div>
+    <div><label for="{{ prefix }}birth">Date of birth</label><input id="{{ prefix }}birth" type="date" name="birth_date" value="{{ g.birth_date if g and g.birth_date else '' }}"></div>
+    <div><label for="{{ prefix }}bplace">Place of birth (town)</label><input id="{{ prefix }}bplace" name="birth_place" value="{{ g.birth_place if g else '' }}" autocomplete="off"></div>
+    <div><label for="{{ prefix }}bcountry">Country of birth</label><input id="{{ prefix }}bcountry" name="birth_country" list="countries" value="{{ g.birth_country if g else '' }}" size="6" autocomplete="off"></div>
+    <div><label for="{{ prefix }}nat">Nationality</label><input id="{{ prefix }}nat" name="nationality" list="countries" value="{{ g.nationality if g else '' }}" size="6" autocomplete="off"></div>
+    <div><label for="{{ prefix }}region">Residence region{{ " (" ~ home_country ~ " only)" if home_country }}</label><input id="{{ prefix }}region" name="residence_region" value="{{ g.residence_region if g else '' }}" size="6" autocomplete="off"></div>
+    <div><label for="{{ prefix }}dtype">Document</label>
+      <select id="{{ prefix }}dtype" name="document_type">
+        <option value="">?</option>
+        {% for kind in document_types %}<option value="{{ kind }}" {{ "selected" if g and g.document_type == kind }}>{{ kind.replace("_", " ") }}</option>{% endfor %}
+      </select></div>
+    <div><label for="{{ prefix }}dnum">Document number</label><input id="{{ prefix }}dnum" name="document_number" value="{{ g.document_number if g else '' }}" autocomplete="off"></div>
+    <div><label for="{{ prefix }}dcountry">Issued by (country)</label><input id="{{ prefix }}dcountry" name="document_country" list="countries" value="{{ g.document_country if g else '' }}" size="6" autocomplete="off"></div>
+    <div><label for="{{ prefix }}dplace">Issued in (town)</label><input id="{{ prefix }}dplace" name="document_place" value="{{ g.document_place if g else '' }}" autocomplete="off"></div>
+  </div>
+{% endmacro %}
+{% block title %}Guests of {{ reservation.key }} · rentalkit{% endblock %}
+{% block content %}
+<h1>Guests of {{ reservation.guest_name or reservation.key }}</h1>
+<p class="muted">{{ reservation.key }} · {{ reservation.arrival }} → {{ reservation.departure }} ·
+{{ reservation.nights }} night(s) · {{ reservation.guests }} guest(s) booked ·
+<a href="/messages/{{ reservation.key }}">messages</a> · <a href="/guests?month={{ reservation.arrival.strftime('%Y-%m') }}">all arrivals of {{ reservation.arrival.strftime('%Y-%m') }}</a></p>
+
+<datalist id="countries">
+  {% for code, name in countries %}<option value="{{ code }}">{{ name }}</option>{% endfor %}
+</datalist>
+
+<div class="panel">
+  <h2>Status</h2>
+  <p>{{ stay.entries | length }} of {{ stay.expected }} guest(s) registered{% if stay.unconfirmed %}, <span class="badge unread">{{ stay.unconfirmed }} to check</span>{% endif %}.
+  Origins: {% for g in stay.origins %}{{ g.code }} ×{{ g.persons }}{{ ", " if not loop.last }}{% else %}none yet{% endfor %}{% if stay.assumed %} <span class="muted">({{ stay.assumed }} assumed from the rest of the party or the booking)</span>{% endif %}.</p>
+  {% for problem in stay.problems %}<p class="flash warn">{{ problem }}</p>{% endfor %}
+  {% if stay.unconfirmed %}
+  <form method="post" action="/guests/{{ reservation.key }}/confirm">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="plain" type="submit">I checked them all against the documents: mark as checked</button>
+  </form>
+  {% endif %}
+</div>
+
+<div class="panel">
+  <h2>Documents</h2>
+  {% if documents %}
+  <div class="thumbs">
+  {% for d, scan in documents %}
+    <a href="/documents/{{ d.id }}/view" target="_blank" rel="noopener">
+      {% if d.mime_type.startswith("image/") and d.ext in ("jpg", "png", "gif", "webp") %}<img src="/documents/{{ d.id }}/view" alt="document {{ d.id }}">{% endif %}
+      document {{ d.id }} ({{ d.ext }}) ·
+      {{ {"mrz": "read: passport or ID card", "licence": "read: driving licence", "printed": "read: printed text only", "none": "nothing readable", "failed": "could not be read"}.get(scan, "not read yet") }}
+    </a>
+  {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted">No document stored for this reservation.</p>
+  {% endif %}
+  <form class="row spaced" method="post" action="/guests/{{ reservation.key }}/upload" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div><label for="files">Add documents by hand (photos or PDF, stored encrypted)</label>
+    <input id="files" type="file" name="files" accept="image/*,application/pdf" multiple required></div>
+    <button type="submit">Upload</button>
+  </form>
+  {% if reader_problem %}
+  <p class="muted">Documents cannot be read automatically here: {{ reader_problem }}.</p>
+  {% elif documents %}
+  <form class="spaced" method="post" action="/guests/{{ reservation.key }}/scan">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="plain" type="submit">Read these documents again</button>
+  </form>
+  {% endif %}
+</div>
+
+{% for entry in stay.entries %}
+{% set g = entry.guest %}
+<div class="panel">
+  <h2>Guest {{ loop.index }}{{ " · lead guest" if loop.first and stay.entries | length > 1 }}
+  {% if g.anonymous %}<span class="badge">personal data erased</span>
+  {% elif entry.confirmed %}<span class="badge yes">checked</span>
+  {% else %}<span class="badge unread">read automatically: check it</span>{% endif %}</h2>
+  <form method="post" action="/guests/{{ reservation.key }}/{{ entry.id }}/save">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {{ fields(g, "g" ~ entry.id ~ "-") }}
+    <div class="row spaced"><button type="submit">Save as checked</button></div>
+  </form>
+  <div class="row spaced">
+    {% if not loop.first %}
+    <form class="inline" method="post" action="/guests/{{ reservation.key }}/{{ entry.id }}/lead">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="plain" type="submit">Make lead guest</button>
+    </form>
+    {% endif %}
+    <form class="inline" method="post" action="/guests/{{ reservation.key }}/{{ entry.id }}/delete">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="plain" type="submit">Remove this guest</button>
+    </form>
+  </div>
+</div>
+{% endfor %}
+
+<div class="panel">
+  <h2>Add a guest</h2>
+  <form method="post" action="/guests/{{ reservation.key }}/add">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {{ fields(none, "new-") }}
+    <div class="row spaced">
+      <div><label for="count">How many with this data</label><input id="count" type="number" name="count" value="1" min="1" max="99"></div>
+      <button type="submit">Add</button>
+    </div>
+  </form>
+  <p class="muted">For a head count by origin, the nationality{% if home_country %} (and the residence region for guests from {{ home_country }}){% endif %} is enough.
+  Countries are ISO codes such as DEU or FR; the fields suggest them as you type.</p>
+</div>
+{% endblock %}

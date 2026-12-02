@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Guests {{ month }} · rentalkit{% endblock %}
+{% block content %}
+<h1>Guest register <span class="muted">· arrivals of {{ month }}</span></h1>
+<div class="panel">
+  <form class="row" method="get" action="/guests">
+    <div><label for="month">Month</label><input id="month" type="month" name="month" value="{{ month }}" required></div>
+    <button type="submit">Show</button>
+  </form>
+</div>
+{% if reader_problem %}
+<p class="flash warn">Documents cannot be read automatically here: {{ reader_problem }}. Guests can still be typed in.</p>
+{% elif unread %}
+<div class="panel">
+  <form class="row" method="post" action="/guests/scan">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit">Read {{ unread }} new document(s)</button>
+    <span class="muted">Runs on this machine only. What is read is a proposal for you to check.</span>
+  </form>
+</div>
+{% endif %}
+<div class="panel scroll">
+<table>
+  <thead><tr><th>Reservation</th><th>Guest</th><th>Arrival</th><th>Departure</th><th class="num">Booked</th><th class="num">Registered</th><th class="num">To check</th><th>Origins</th><th>To do</th></tr></thead>
+  <tbody>
+  {% for stay in stays %}
+  {% set r = stay.reservation %}
+  <tr>
+    <td><a href="/guests/{{ r.key }}">{{ r.key }}</a></td>
+    <td>{{ r.guest_name }}</td>
+    <td>{{ r.arrival }}</td><td>{{ r.departure }}</td>
+    <td class="num">{{ stay.expected }}</td>
+    <td class="num">{{ stay.entries | length }}</td>
+    <td class="num">{% if stay.unconfirmed %}<span class="badge unread">{{ stay.unconfirmed }}</span>{% endif %}</td>
+    <td>{% for g in stay.origins %}{{ g.code }} ×{{ g.persons }}{{ ", " if not loop.last }}{% endfor %}{% if stay.assumed %} <span class="muted">({{ stay.assumed }} assumed)</span>{% endif %}</td>
+    <td class="wrap">{% if stay.problems %}{{ stay.problems | join("; ") }}{% else %}<span class="badge yes">ready</span>{% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="9" class="muted">No confirmed arrivals in this month.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="muted">Origin is the nationality of each guest{% if home_country %}, and for guests from {{ home_country }} their residence region{% endif %}.
+Guests the booking counts but who are not registered are assumed to come from the same place as the rest of their party.
+Guest data is stored encrypted. Files for authorities are made on the <a href="/exports">Exports</a> page.</p>
+{% endblock %}

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import logging
 import os
 import re
@@ -15,7 +16,7 @@ import tempfile
 import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -24,11 +25,12 @@ from ..backends.base import RentalBackend, require
 from ..errors import AttachmentUnavailableError, BackendError, RentalkitError
 from ..models import Attachment, Reservation
 from ..secrets import DOCUMENTS_KEY, SecretStore
-from ..store import DocumentRow, Store
+from ..store import AttachmentRow, DocumentRow, Store
 
 log = logging.getLogger("rentalkit.documents")
 
 ENCRYPTED_SUFFIX = ".enc"
+MAX_UPLOAD_BYTES = 25_000_000
 
 
 # -------------------------------------------------------------------- file type
@@ -133,6 +135,24 @@ class Vault:
                 "cannot decrypt the document: the key in the secret store does not match"
             ) from exc
 
+    def encrypt_text(self, text: str) -> str:
+        """Encrypt a small piece of personal data (a guest record) for the database."""
+        return self._fernet(create=True).encrypt(text.encode()).decode()
+
+    def decrypt_text(self, token: str) -> str:
+        try:
+            return self._fernet(create=False).decrypt(token.encode()).decode()
+        except InvalidToken as exc:
+            raise RentalkitError(
+                "cannot decrypt the guest record: the key in the secret store does not match"
+            ) from exc
+
+    def fingerprint(self, text: str) -> str:
+        """Keyed hash of `text`: tells that two values are equal without storing them."""
+        self._fernet(create=True)  # make sure the key exists
+        key = (self._secrets.get(DOCUMENTS_KEY) or "").encode()
+        return hmac.new(key, text.encode(), hashlib.sha256).hexdigest()[:32]
+
     def delete(self, relpath: str | Path) -> None:
         target = self.root / relpath
         with contextlib.suppress(FileNotFoundError):
@@ -210,6 +230,35 @@ def sync_documents(
     return result
 
 
+def add_document(
+    store: Store, vault: Vault, reservation: Reservation, data: bytes
+) -> tuple[DocumentRow, bool]:
+    """Store a file the owner hands over, for a backend that does not deliver attachments
+    or a document received some other way. Returns the document and whether it is new."""
+    if not data:
+        raise RentalkitError("the file is empty")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise RentalkitError("the file is larger than 25 MB")
+    digest = hashlib.sha256(data).hexdigest()
+    existing = store.document_by_sha(digest)
+    if existing is not None:
+        return existing, False
+    ext, mime = detect_type(data)
+    if ext == "bin":
+        raise RentalkitError("this is not a picture or a PDF")
+    message_id = f"upload-{digest[:12]}"
+    relpath = build_relpath(reservation, reservation.key, message_id, 0, ext)
+    vault.write(relpath, data)
+    origin = AttachmentRow(backend="manual", message_id=message_id, idx=0,
+                           res_key=reservation.key, name=None, mime_type=mime, url=None,
+                           status="stored", document_id=None)
+    doc_id = store.add_document(sha256=digest, size=len(data), ext=ext, mime_type=mime,
+                                path=str(relpath), attachment=origin)
+    store.audit("", "documents.add", {"document_id": doc_id, "reservation": reservation.key})
+    log.info("stored document %s added by hand", doc_id)
+    return get_document(store, doc_id), True
+
+
 # ----------------------------------------------------------------- open and purge
 
 
@@ -248,11 +297,24 @@ def purge(
     apply: bool,
     now: datetime | None = None,
 ) -> list[DocumentRow]:
-    """Documents downloaded more than `older_than_days` ago. Deletes them only with apply."""
+    """Documents kept longer than `older_than_days`. Deletes them only with apply.
+
+    The days count from the end of the stay, or from the day the document was stored when
+    that is later or the reservation is unknown. A document sent weeks before arrival is
+    therefore never deleted before the guest has left.
+    """
     if older_than_days < 1:
         raise RentalkitError("--older-than must be at least 1 day")
     cutoff = (now or datetime.now(UTC)) - timedelta(days=older_than_days)
-    old = [doc for doc in store.documents() if doc.downloaded_at < cutoff]
+    old: list[DocumentRow] = []
+    for doc in store.documents():
+        reference = doc.downloaded_at
+        reservation = store.find_reservation(doc.res_key)
+        if reservation is not None:
+            ended = datetime.combine(reservation.departure, time.max, tzinfo=UTC)
+            reference = max(reference, ended)
+        if reference < cutoff:
+            old.append(doc)
     if apply:
         for doc in old:
             vault.delete(doc.path)

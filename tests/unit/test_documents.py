@@ -147,8 +147,12 @@ def test_purge_is_a_dry_run_by_default_and_is_not_undone_by_the_next_sync(backen
     ]
     run_sync(backend, store, vault)
     doc = store.documents()[0]
-    later = datetime.now(UTC) + timedelta(days=40)
+    stay_end = datetime(2027, 3, 14, tzinfo=UTC)
+    later = stay_end + timedelta(days=40)
 
+    during = documents.purge(store, vault, older_than_days=1, apply=True,
+                             now=stay_end - timedelta(days=1))
+    assert during == [], "nothing is deleted before the guest has left, whatever its age"
     assert documents.purge(store, vault, older_than_days=90, apply=True, now=later) == []
     listed = documents.purge(store, vault, older_than_days=30, apply=False, now=later)
     assert [d.id for d in listed] == [doc.id]

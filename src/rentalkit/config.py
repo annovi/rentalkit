@@ -20,6 +20,7 @@ from pydantic import (
     model_validator,
 )
 
+from .countries import to_alpha3
 from .errors import ConfigError
 
 BackendName = Literal["beds24", "hospitable", "smoobu"]
@@ -45,6 +46,14 @@ currency = "EUR"
 docs_dir = "~/RentalDocs"
 db_path = "~/.local/share/rentalkit/rentalkit.db"
 retention_days = 0            # 0 = never purge automatically
+home_country = ""             # the property's country (ISO code, e.g. FR): guests from it
+                              # are counted by residence region in statistics exports
+exports_dir = "~/.config/rentalkit/exports"   # export profiles (see README, "Exports")
+
+[assistant]
+provider = "off"              # off | local | anthropic  (see README, "Reply assistant")
+model = ""                    # local: a model of your server; anthropic: empty = default
+base_url = "http://127.0.0.1:11434/v1"   # the local server (Ollama's default address)
 
 [prices]
 min_price = 50
@@ -105,6 +114,46 @@ class SmoobuConfig(BaseModel):
     base_url: str = "https://login.smoobu.com"
 
 
+class AssistantConfig(BaseModel):
+    """Reply suggestions from a language model. Off unless a provider is chosen.
+
+    A suggestion is only ever a draft in the reply box: nothing in rentalkit sends a
+    message without the owner pressing send.
+    """
+
+    model_config = ConfigDict(validate_default=True, extra="forbid")
+
+    # "local": an OpenAI-compatible server on this machine or network (Ollama, LM Studio,
+    # llama.cpp). Nothing leaves it. "anthropic": the Claude API; the conversation, the
+    # house information and the past answers used as examples are sent to Anthropic.
+    # Guest documents and the guest register are never sent to either.
+    provider: Literal["off", "local", "anthropic"] = "off"
+    model: str = ""  # empty = the provider's default
+    base_url: str = "http://127.0.0.1:11434/v1"  # the local server
+    # Facts about the property the model may use (check-in time, parking, house rules).
+    house_info: Path = Path("~/.config/rentalkit/house_info.md")
+    language: str = ""  # reply language; empty = the language the guest wrote in
+    effort: Literal["low", "medium", "high"] = "low"  # Claude only: how hard it thinks
+    examples: int = Field(default=4, ge=0, le=10)  # past answers shown to the model
+    timeout_seconds: int = Field(default=120, ge=5, le=600)
+    # Model of the local server that turns text into vectors, for the knowledge base
+    # (for example "bge-m3"). Empty = keyword search only.
+    embeddings_model: str = ""
+
+    @field_validator("house_info")
+    @classmethod
+    def _expand(cls, value: Path) -> Path:
+        return Path(value).expanduser()
+
+    @field_validator("base_url")
+    @classmethod
+    def _url(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if not value.startswith(("http://", "https://")):
+            raise ValueError("base_url must start with http:// or https://")
+        return value
+
+
 class Config(BaseModel):
     # Defaults go through the validators too, so "~" is expanded even when a path is
     # not in the config file.
@@ -116,16 +165,30 @@ class Config(BaseModel):
     docs_dir: Path = Path("~/RentalDocs")
     db_path: Path = Path("~/.local/share/rentalkit/rentalkit.db")
     templates_dir: Path = Path("~/.config/rentalkit/templates")
+    exports_dir: Path = Path("~/.config/rentalkit/exports")
+    # Folder for an optional recogniser model for passports and ID cards.
+    ocr_data_dir: Path = Path("~/.local/share/rentalkit/tessdata")
+    ocr_language: str = "eng"
+    home_country: str = ""  # ISO 3166-1 alpha-3 of the property's country
     retention_days: int = Field(default=0, ge=0)
+    assistant: AssistantConfig = Field(default_factory=AssistantConfig)
     prices: PriceGuards = Field(default_factory=PriceGuards)
     beds24: Beds24Config = Field(default_factory=Beds24Config)
     hospitable: HospitableConfig = Field(default_factory=HospitableConfig)
     smoobu: SmoobuConfig = Field(default_factory=SmoobuConfig)
 
-    @field_validator("docs_dir", "db_path", "templates_dir")
+    @field_validator("docs_dir", "db_path", "templates_dir", "exports_dir", "ocr_data_dir")
     @classmethod
     def _expand(cls, value: Path) -> Path:
         return Path(value).expanduser()
+
+    @field_validator("home_country")
+    @classmethod
+    def _home(cls, value: str) -> str:
+        try:
+            return to_alpha3(value)
+        except ValueError as exc:
+            raise ValueError(f"{exc}; use an ISO country code such as FR or FRA") from exc
 
     @field_validator("property_timezone")
     @classmethod

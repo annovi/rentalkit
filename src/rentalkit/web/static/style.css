@@ -73,3 +73,16 @@ pre.preview { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--
 .login input { width: 100%; margin-bottom: .7rem; }
 
 .panel > h2:first-child { margin-top: 0; }
+
+.past { border-left: 3px solid var(--line); padding: .1rem 0 .1rem .8rem; margin: .8rem 0; max-width: 52rem; }
+.past .meta { font-size: .78rem; color: var(--muted); }
+.past .asked { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 600; margin: .15rem 0; }
+.past .answered { white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: .25rem; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .6rem .8rem; }
+.fields input, .fields select { width: 100%; }
+.spaced { margin-top: .8rem; }
+.grow { flex: 1; min-width: 14rem; }
+.grow input { width: 100%; }
+form.suggest { margin-top: .8rem; align-items: center; }
+form.suggest .muted { flex: 1; min-width: 14rem; font-size: .85rem; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }

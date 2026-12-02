@@ -10,7 +10,7 @@
     <td class="num">{{ r.nights }}</td><td class="num">{{ r.guests }}</td>
     <td>{{ r.guest_name }}</td><td>{{ r.guest_country or "" }}</td>
     <td class="num">{{ r.total_price | money }}</td>
-    <td><a href="/messages/{{ r.key }}">messages</a></td>
+    <td><a href="/messages/{{ r.key }}">messages</a> · <a href="/guests/{{ r.key }}">guests</a></td>
   </tr>
   {% else %}
   <tr><td colspan="10" class="muted">Nothing here. Run a sync from the overview.</td></tr>

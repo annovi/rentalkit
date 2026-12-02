@@ -1,0 +1,7 @@
+code;name;district;valid_until
+T00001;Springfield;NO;
+T00002;Springfield;SO;
+T00003;Riverton;NO;
+T00004;Old Riverton;NO;1999-12-31
+T00005;Lakeside;SO;2010-01-01
+T00006;Lakeside;SO;

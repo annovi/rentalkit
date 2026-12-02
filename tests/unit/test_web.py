@@ -2,28 +2,43 @@
 
 from __future__ import annotations
 
+import html
+import json
 import re
-from datetime import UTC, datetime, timedelta
+import shutil
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from rentalkit.config import Config
-from rentalkit.models import Attachment, Message, Sender
+from rentalkit.models import Attachment, Guest, Message, Sender
 from rentalkit.secrets import MemorySecrets
+from rentalkit.services import assistant, idscan
+from rentalkit.services import guests as guest_service
+from rentalkit.services.idscan import Identity
 from rentalkit.web import WebState, create_app, set_password
 from rentalkit.web.auth import hash_password, verify_password
-from tests.fakes import PNG, FakeBackend, make_reservation
+from tests.fakes import JPG, PNG, FakeBackend, make_reservation
 
 PASSWORD = "correct horse battery"
 HOSTILE = "<script>alert('x')</script> Here is my ID"
+EXAMPLES = Path(__file__).resolve().parents[2] / "docs" / "examples" / "exports"
+ADA = Guest(surname="EXAMPLE", given_names="ADA", sex="F", birth_date=date(1985, 5, 5),
+            nationality="DEU", document_type="passport", document_number="C01X00T47",
+            document_country="DEU")
 
 
 @pytest.fixture
-def web(tmp_path):
+def web(tmp_path, monkeypatch):
+    # Nothing outside the temp folder is read: no profiles, house information or text
+    # recogniser of the machine the tests run on.
+    monkeypatch.setattr(idscan, "availability", lambda: "no recogniser in the tests")
     config = Config(docs_dir=tmp_path / "docs", db_path=tmp_path / "db" / "r.db",
-                    templates_dir=tmp_path / "templates")
+                    templates_dir=tmp_path / "templates", exports_dir=tmp_path / "exports",
+                    assistant={"house_info": tmp_path / "house_info.md"})
     secrets = MemorySecrets()
     set_password(secrets, PASSWORD)
     backend = FakeBackend()
@@ -61,6 +76,42 @@ def synced(web):
     return client, state, backend, arrival, csrf
 
 
+def talk(reservation_id: str, question: str, answer: str, day: int) -> list[Message]:
+    asked = datetime(2026, 11, day, 10, 0, tzinfo=UTC)
+    return [
+        Message(backend="fake", id=f"q{reservation_id}", reservation_id=reservation_id,
+                sender=Sender.guest, body=question, sent_at=asked),
+        Message(backend="fake", id=f"a{reservation_id}", reservation_id=reservation_id,
+                sender=Sender.host, body=answer, sent_at=asked + timedelta(hours=1)),
+    ]
+
+
+def with_history(web) -> None:
+    """Two earlier guests asked about parking; the current one now asks the same."""
+    _, _, backend, arrival = web
+    backend.reservations += [
+        make_reservation("2", "HMSYNTH002", arrival=arrival, departure=arrival + timedelta(2),
+                         name="Bea Example"),
+        make_reservation("3", "HMSYNTH003", arrival=arrival, departure=arrival + timedelta(2),
+                         name="Cy Example"),
+    ]
+    backend.threads["2"] = talk("2", "Is there parking near the flat?",
+                                "Hi Bea, yes: free parking in the courtyard.", 3)
+    backend.threads["3"] = talk("3", "Do you have parking near the flat for our car?",
+                                "Hi Cy, yes, park in the courtyard <b>behind</b> the house.", 4)
+    backend.threads["1"].append(
+        Message(backend="fake", id="m2", reservation_id="1", sender=Sender.guest,
+                sent_at=datetime(2026, 12, 1, 11, 0, tzinfo=UTC),
+                body="Where can we park our car near the flat?"))
+
+
+def reply_box(page: str) -> str:
+    """What the reply box holds, as the owner would read it."""
+    match = re.search(r'<textarea id="text" name="text">(.*?)</textarea>', page, re.S)
+    assert match, "no reply box on the page"
+    return html.unescape(match.group(1))
+
+
 def test_password_hashing() -> None:
     stored = hash_password(PASSWORD)
     assert PASSWORD not in stored and verify_password(PASSWORD, stored)
@@ -74,7 +125,8 @@ def test_everything_needs_a_login(web) -> None:
     client = web[0]
     for page in ("/", "/reservations", "/messages", "/messages/HMSYNTH001", "/report", "/prices",
                  "/documents", "/documents/1/view", "/invoices", "/backend",
-                 "/invoices/export?start=2027-01-01&end=2027-12-31"):
+                 "/invoices/export?start=2027-01-01&end=2027-12-31", "/guests",
+                 "/guests/HMSYNTH001", "/exports", "/knowledge", "/knowledge?q=parking"):
         response = client.get(page)
         assert response.status_code == 303 and response.headers["location"] == "/login", page
     assert client.get("/healthz").text == "ok"
@@ -97,6 +149,24 @@ def test_posts_need_the_csrf_token(web) -> None:
     login(client)
     assert client.post("/sync", data={"csrf": "forged"}).status_code == 403
     assert client.post("/messages/HMSYNTH001/send", data={"body": "x"}).status_code == 403
+    for action in ("/messages/HMSYNTH001/suggest", "/guests/scan", "/guests/HMSYNTH001/add",
+                   "/guests/HMSYNTH001/confirm", "/guests/HMSYNTH001/scan",
+                   "/guests/HMSYNTH001/1/save", "/guests/HMSYNTH001/1/delete",
+                   "/guests/HMSYNTH001/1/lead", "/exports/preview", "/exports/download"):
+        assert client.post(action, data={"profile": "x"}).status_code == 403, action
+    upload = client.post("/guests/HMSYNTH001/upload",
+                         files={"files": ("id.png", PNG, "image/png")})
+    assert upload.status_code == 403
+
+
+def test_writes_need_a_login_too(web) -> None:
+    client = web[0]
+    csrf = token(client)
+    for action in ("/sync", "/messages/HMSYNTH001/suggest", "/messages/HMSYNTH001/send",
+                   "/guests/scan", "/guests/HMSYNTH001/add", "/guests/HMSYNTH001/1/delete",
+                   "/exports/download"):
+        response = client.post(action, data={"csrf": csrf, "body": "x", "profile": "x"})
+        assert response.status_code == 303 and response.headers["location"] == "/login", action
 
 
 def test_security_headers(web) -> None:
@@ -249,3 +319,271 @@ def test_backend_page(web) -> None:
     page = client.get("/backend")
     assert "set_prices" in page.text and "Check the credentials now" in page.text
     assert "valid" in client.get("/backend?check=true").text
+
+
+def test_guest_register_by_hand(web) -> None:
+    client, state, _, arrival, csrf = synced(web)
+    listing = client.get(f"/guests?month={arrival:%Y-%m}")
+    assert listing.status_code == 200 and "/guests/HMSYNTH001" in listing.text
+    assert "Documents cannot be read automatically here: no recogniser in the tests" in \
+        listing.text
+    assert "DEU ×3" in listing.text and "(3 assumed)" in listing.text, \
+        "with nobody registered the country on the booking is used"
+
+    added = client.post("/guests/HMSYNTH001/add", data={
+        "csrf": csrf, "surname": "<b>Example</b>", "given_names": "Ada", "sex": "F",
+        "birth_date": "1985-05-05", "nationality": "de", "document_type": "passport",
+        "document_number": "C01X00T47"})
+    assert added.status_code == 303 and added.headers["location"] == "/guests/HMSYNTH001"
+    assert client.post("/guests/HMSYNTH001/add", data={
+        "csrf": csrf, "nationality": "FRA", "count": "2"}).status_code == 303
+    page = client.get("/guests/HMSYNTH001")
+    assert "3 of 3 guest(s) registered" in page.text and "DEU ×1, FRA ×2" in page.text
+    assert "&lt;b&gt;Example&lt;/b&gt;" in page.text and "<b>Example</b>" not in page.text
+    assert "lead guest" in page.text and 'value="C01X00T47"' in page.text
+
+    saved = client.post("/guests/HMSYNTH001/1/save", data={
+        "csrf": csrf, "surname": "Example", "given_names": "Ada", "sex": "F",
+        "birth_date": "1985-05-05", "nationality": "DEU", "birth_place": "Springfield",
+        "birth_country": "DE", "document_type": "passport", "document_number": "C01X00T47"})
+    assert saved.status_code == 303
+    assert client.post("/guests/HMSYNTH001/2/lead", data={"csrf": csrf}).status_code == 303
+    assert client.post("/guests/HMSYNTH001/3/delete", data={"csrf": csrf}).status_code == 303
+    store = state.open_store()
+    listed = guest_service.entries(store, state.vault, "HMSYNTH001")
+    assert [(e.id, e.guest.nationality) for e in listed] == [(2, "FRA"), (1, "DEU")]
+    assert listed[1].guest.birth_place == "Springfield" and listed[1].confirmed
+    raw = store._db.execute("SELECT data FROM guests").fetchall()
+    assert all("Example" not in row["data"] for row in raw), "encrypted in the database"
+    assert "2 of 3 guest(s) registered" in client.get("/guests/HMSYNTH001").text
+
+    for bad in ({"sex": "X"}, {"birth_date": "yesterday"}, {"nationality": "Atlantis"},
+                {"nationality": "DEU", "count": "many"}):
+        refused = client.post("/guests/HMSYNTH001/add", data={"csrf": csrf, **bad})
+        assert refused.status_code == 400 and "Traceback" not in refused.text, bad
+    assert client.post("/guests/HMSYNTH001/99/save",
+                       data={"csrf": csrf}).status_code == 400
+    assert client.post("/guests/HMSYNTH001/99/delete", data={"csrf": csrf}).status_code == 400
+    assert client.get("/guests/NOPE").status_code == 400
+    assert client.get("/guests?month=2027-13").status_code == 400
+
+
+def test_documents_become_guests_to_check(web) -> None:
+    client, state, _, arrival = web
+    state.reader = lambda data, ext: (
+        [Identity(guest=ADA, kind="mrz", verified=True, person_key="1985-05-05")]
+        if data == PNG else [])
+    csrf = login(client)
+    assert client.post("/sync", data={"csrf": csrf}).status_code == 303
+    overview = client.get("/")
+    assert "documents_read=1 guests_added=1" in overview.text
+    assert "EXAMPLE" not in overview.text, "the sync summary holds counts only"
+
+    page = client.get("/guests/HMSYNTH001")
+    assert "read automatically: check it" in page.text and "1 to check" in page.text
+    assert 'value="EXAMPLE"' in page.text and "read: passport or ID card" in page.text
+    assert "1 of 3 guest(s) registered" in page.text
+    assert '<span class="badge unread">1</span>' in \
+        client.get(f"/guests?month={arrival:%Y-%m}").text, "the list shows what is left to check"
+    assert client.post("/guests/HMSYNTH001/confirm", data={"csrf": csrf}).status_code == 303
+    checked = client.get("/guests/HMSYNTH001")
+    assert "1 guest(s) marked as checked" in checked.text and "to check" not in checked.text
+
+    upload = client.post("/guests/HMSYNTH001/upload", data={"csrf": csrf},
+                         files=[("files", ("licence.jpg", JPG, "image/jpeg")),
+                                ("files", ("again.png", PNG, "image/png"))])
+    assert upload.status_code == 303
+    after = client.get("/guests/HMSYNTH001")
+    assert "1 document(s) stored encrypted, 1 already there." in after.text
+    assert "Read 1 document(s): 0 guest(s) proposed" in after.text
+    assert "nothing readable" in after.text
+    stored = list(state.config.docs_dir.rglob("*.enc"))
+    assert len(stored) == 2 and all(JPG not in f.read_bytes() for f in stored)
+
+    assert client.post("/guests/HMSYNTH001/scan", data={"csrf": csrf}).status_code == 303
+    again = client.get("/guests/HMSYNTH001")
+    assert "Read 2 document(s) again: 0 guest(s) added" in again.text, \
+        "a second reading does not add the same person twice"
+    assert client.post("/guests/scan", data={"csrf": csrf}).status_code == 303
+    assert "Read 0 document(s)" in client.get("/guests").text
+
+    refused = client.post("/guests/HMSYNTH001/upload", data={"csrf": csrf},
+                          files=[("files", ("page.html", b"<html>", "text/html"))])
+    assert refused.status_code == 400 and "not a picture" in refused.text
+    too_many = client.post("/guests/HMSYNTH001/upload", data={"csrf": csrf},
+                           files=[("files", (f"{n}.png", PNG, "image/png")) for n in range(11)])
+    assert too_many.status_code == 400 and "at most 10 files" in too_many.text
+
+
+def test_reading_documents_says_what_is_missing(web) -> None:
+    client, _, _, _, csrf = synced(web)
+    assert "1 document(s) not read for guest data: no recogniser in the tests" in \
+        client.get("/").text
+    scan = client.post("/guests/scan", data={"csrf": csrf})
+    assert scan.status_code == 400
+    assert "documents cannot be read here: no recogniser in the tests" in scan.text
+    upload = client.post("/guests/HMSYNTH001/upload", data={"csrf": csrf},
+                         files=[("files", ("licence.jpg", JPG, "image/jpeg"))])
+    assert upload.status_code == 303, "a document can be stored even when it cannot be read"
+    page = client.get("/guests/HMSYNTH001")
+    assert "1 document(s) stored encrypted." in page.text and "not read yet" in page.text
+    assert "Read these documents again" not in page.text
+
+
+def test_export_preview_and_download(web) -> None:
+    client, state, _, arrival, csrf = synced(web)
+    assert "No export profile found" in client.get("/exports").text
+    shutil.copytree(EXAMPLES, state.config.exports_dir)
+    (state.config.exports_dir / "broken.toml").write_text('records = "nonsense"\n')
+    page = client.get("/exports")
+    assert "statistics-example" in page.text and "register-example" in page.text
+    assert "invalid export profile" in page.text and "broken.toml" in page.text
+    month = f"{arrival:%Y-%m}"
+
+    preview = client.post("/exports/preview", data={
+        "csrf": csrf, "profile": "statistics-example", "month": month})
+    assert preview.status_code == 200
+    assert "1 record(s) for 1 reservation(s): HMSYNTH001" in preview.text
+    assert "The origin of 3 person(s) was assumed" in preview.text
+    assert f"Download arrivals_{month}.json" in preview.text
+    store = state.open_store()
+    assert store.audit_log() == [] or store.audit_log()[0]["action"] != "export.run", \
+        "a preview is not an export"
+
+    download = client.post("/exports/download", data={
+        "csrf": csrf, "profile": "statistics-example", "month": month})
+    assert download.status_code == 200
+    assert download.headers["content-disposition"] == \
+        f'attachment; filename="arrivals_{month}.json"'
+    assert download.headers["content-type"].startswith("application/json")
+    assert download.headers["cache-control"] == "no-store"
+    assert json.loads(download.content) == [{
+        "property": "EXAMPLE-0001", "arrival": f"{arrival:%Y%m%d}",
+        "departure": f"{arrival + timedelta(days=4):%Y%m%d}", "origin": "DEU", "persons": "3"}]
+    record = state.open_store().audit_log()[0]
+    assert record["action"] == "export.run" and "Ada" not in str(record)
+
+    correction = client.post("/exports/download", data={
+        "csrf": csrf, "profile": "statistics-example", "month": month, "replace": "true"})
+    assert [sorted(r) for r in json.loads(correction.content)] == [
+        ["arrival", "property"], ["arrival", "departure", "origin", "persons", "property"]]
+
+    not_ready = client.post("/exports/preview", data={
+        "csrf": csrf, "profile": "register-example", "day": str(arrival)})
+    assert not_ready.status_code == 200
+    assert "1 reservation(s) are not ready and would be left out" in not_ready.text
+    assert "no guest registered" in not_ready.text and "Nothing to export" in not_ready.text
+    refused = client.post("/exports/download", data={
+        "csrf": csrf, "profile": "register-example", "day": str(arrival)})
+    assert refused.status_code == 400 and "nothing was written" in refused.text
+
+    for _ in range(3):
+        guest_service.save_guest(state.open_store(), state.vault, "HMSYNTH001",
+                                 ADA.model_copy(update={"birth_country": "DEU"}))
+    lines = client.post("/exports/download", data={
+        "csrf": csrf, "profile": "register-example", "day": str(arrival), "group": "true"})
+    assert lines.status_code == 200 and lines.headers["content-type"].startswith("text/plain")
+    rows = lines.content.split(b"\r\n")
+    assert [len(row) for row in rows] == [111, 111, 111]
+    assert [row[:2] for row in rows] == [b"GH", b"GM", b"GM"], "a group: head, then members"
+
+    for bad in ({"profile": "nope", "month": month}, {"profile": "../config", "month": month},
+                {"profile": "statistics-example"},
+                {"profile": "statistics-example", "month": "2027-13"},
+                {"profile": "register-example", "month": month, "replace": "true"}):
+        response = client.post("/exports/preview", data={"csrf": csrf, **bad})
+        assert response.status_code == 400 and "Traceback" not in response.text, bad
+    empty = client.post("/exports/download", data={
+        "csrf": csrf, "profile": "statistics-example", "month": "2020-01"})
+    assert empty.status_code == 400 and "no arrivals to export for 2020-01" in empty.text
+
+
+def test_knowledge_page_and_reuse_of_a_past_answer(web) -> None:
+    with_history(web)
+    client, _, backend, _, _ = synced(web)
+    page = client.get("/knowledge")
+    assert page.status_code == 200 and "2 guest question(s) you answered" in page.text
+    assert "Search is by keywords" in page.text and "asked 2 times" in page.text
+    assert "The reply assistant is off" in page.text and "missing" in page.text
+
+    found = client.get("/knowledge?q=Can+we+park+the+car%3F")
+    assert "matched by keywords" in found.text and "free parking in the courtyard" in found.text
+    assert "&lt;b&gt;behind&lt;/b&gt;" in found.text and "<b>behind</b>" not in found.text
+    assert "Nothing similar was asked before" in client.get("/knowledge?q=heated+pool").text
+
+    thread = client.get("/messages/HMSYNTH001")
+    assert "Similar questions you answered before" in thread.text
+    assert "Suggest a reply" not in thread.text, "the assistant is off"
+    assert reply_box(thread.text) == ""
+    link = re.search(r'href="(/messages/HMSYNTH001\?use=[0-9a-f]+)#reply"', thread.text)
+    assert link, "each past answer can be put in the reply box"
+    reused = client.get(link.group(1))
+    assert "A past answer was put in the box" in reused.text
+    assert reply_box(reused.text).startswith("Hi ")
+    assert "courtyard" in reply_box(reused.text)
+    assert reply_box(client.get("/messages/HMSYNTH001?use=nope").text) == ""
+    assert backend.sent == [], "looking and reusing sends nothing"
+
+    other = client.get("/messages/HMSYNTH002")
+    assert "Similar questions you answered before" not in other.text, \
+        "the last word there was the host's: there is nothing to answer"
+
+
+def test_a_suggested_reply_lands_in_the_box_and_is_never_sent(web, monkeypatch) -> None:
+    with_history(web)
+    client, state, backend, _, csrf = synced(web)
+    off = client.post("/messages/HMSYNTH001/suggest", data={"csrf": csrf})
+    assert off.status_code == 400 and "assistant is off" in off.text
+
+    state.config = state.config.model_copy(update={"assistant": state.config.assistant.model_copy(
+        update={"provider": "local", "model": "test-model"})})
+    asked: list[str] = []
+
+    def generate(system: str, user: str) -> str:
+        asked.append(user)
+        return ("Hi Ada, you can park in the courtyard <i>behind</i> the house. "
+                "Check-in is [TO CHECK: time].")
+
+    monkeypatch.setattr(assistant, "generator", lambda config, secrets: (generate, "test-model"))
+    thread = client.get("/messages/HMSYNTH001")
+    assert "Suggest a reply" in thread.text and "It never sends anything" in thread.text
+    assert "the local model server at http://127.0.0.1:11434/v1" in thread.text
+
+    suggested = client.post("/messages/HMSYNTH001/suggest", data={"csrf": csrf})
+    assert suggested.status_code == 200
+    draft = reply_box(suggested.text)
+    assert draft.startswith("Hi Ada, you can park in the courtyard <i>behind</i>")
+    assert "<i>behind</i>" not in suggested.text, "model output is escaped like guest text"
+    assert "Suggested by local (test-model)" in suggested.text
+    assert "Nothing has been sent." in suggested.text
+    assert "1 note(s) marked [TO CHECK" in suggested.text
+    assert "There is no house information file yet" in suggested.text
+    assert "Send this message to the guest" not in suggested.text
+    assert backend.sent == []
+    assert "Where can we park our car" in asked[0], "the question is what the model answers"
+    assert "Hi Bea, yes: free parking" in asked[0], "past answers are its examples"
+    record = state.open_store().audit_log()[0]
+    assert record["action"] == "assistant.draft" and "Hi Ada" not in str(record)
+
+    unfinished = client.post("/messages/HMSYNTH001/preview", data={"csrf": csrf, "text": draft})
+    assert unfinished.status_code == 200 and "Replace every [TO CHECK" in unfinished.text
+    assert "Send this message to the guest" not in unfinished.text
+    assert reply_box(unfinished.text) == draft, "the text is kept for editing"
+    forced = client.post("/messages/HMSYNTH001/send", data={"csrf": csrf, "body": draft})
+    assert forced.status_code == 400 and backend.sent == [], \
+        "even a hand-made request cannot send an unfinished draft"
+
+    final = draft.replace("[TO CHECK: time]", "from 15:00")
+    preview = client.post("/messages/HMSYNTH001/preview", data={"csrf": csrf, "text": final})
+    assert "nothing has been sent yet" in preview.text and backend.sent == []
+    sent = client.post("/messages/HMSYNTH001/send", data={"csrf": csrf, "body": final})
+    assert sent.status_code == 303 and backend.sent == [("1", final)], \
+        "only the owner's own send step delivers a message"
+
+    def broken(system: str, user: str) -> str:
+        raise assistant.RentalkitError("the local model server does not answer")
+
+    monkeypatch.setattr(assistant, "generator", lambda config, secrets: (broken, "test-model"))
+    failed = client.post("/messages/HMSYNTH001/suggest", data={"csrf": csrf})
+    assert failed.status_code == 400 and "does not answer" in failed.text
+    assert "Traceback" not in failed.text and len(backend.sent) == 1

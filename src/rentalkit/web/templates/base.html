@@ -12,7 +12,7 @@
 <header class="top">
   <a class="brand" href="/">rentalkit</a>
   <nav>
-    {% for href, label in [("/", "Overview"), ("/reservations", "Reservations"), ("/messages", "Messages"), ("/report", "Report"), ("/prices", "Prices"), ("/documents", "Documents"), ("/invoices", "Invoices"), ("/backend", "Backend")] %}
+    {% for href, label in [("/", "Overview"), ("/reservations", "Reservations"), ("/messages", "Messages"), ("/guests", "Guests"), ("/exports", "Exports"), ("/knowledge", "Knowledge"), ("/report", "Report"), ("/prices", "Prices"), ("/documents", "Documents"), ("/invoices", "Invoices"), ("/backend", "Backend")] %}
     <a href="{{ href }}" class="{{ 'on' if (path == href or (href != '/' and path.startswith(href))) else '' }}">{{ label }}</a>
     {% endfor %}
   </nav>

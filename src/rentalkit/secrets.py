@@ -27,6 +27,7 @@ HOSPITABLE_PAT = "hospitable.pat"
 SMOOBU_KEY = "smoobu.api_key"
 SMOOBU_SECRET = "smoobu.api_secret"
 DOCUMENTS_KEY = "documents.key"
+ANTHROPIC_KEY = "anthropic.api_key"
 
 
 class SecretStore(Protocol):

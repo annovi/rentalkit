@@ -25,6 +25,9 @@ THREAD_STATUSES = (
     ReservationStatus.request,
     ReservationStatus.cancelled,
 )
+# How a suggested reply marks what the owner still has to fill in. A message that
+# contains it is never sent.
+DRAFT_MARK = "[TO CHECK"
 
 
 @dataclass
@@ -43,11 +46,18 @@ def sync_thread(backend: RentalBackend, store: Store, reservation: Reservation) 
 
 
 def sync_messages(
-    backend: RentalBackend, store: Store, *, today: date, days: int = 60
+    backend: RentalBackend, store: Store, *, today: date, days: int = 60,
+    back_days: int | None = None,
 ) -> MessageSync:
-    """Pull the threads of bookings whose arrival is within `days` of today, either way."""
+    """Pull the threads of bookings whose arrival is within `days` of today, either way.
+
+    `back_days` reaches further into the past than `days` (a year of history, say)
+    without also reaching that far ahead. Of the stays reached only that way the text is
+    kept and nothing else: their attachments are not queued for download.
+    """
     require(backend, "read_messages", "reading messages")
-    start, end = today - timedelta(days=days), today + timedelta(days=days)
+    start = today - timedelta(days=back_days if back_days is not None else days)
+    end = today + timedelta(days=days)
     store.upsert_reservations(backend.list_reservations(start, end))
     targets = [
         r
@@ -67,8 +77,9 @@ def sync_messages(
             result.failed.append(reservation.backend_id)
             continue
         result.threads += 1
-        result.new_messages += store.upsert_messages(reservation, messages)
-        for message in messages:
+        recent = reservation.arrival >= today - timedelta(days=days)
+        result.new_messages += store.upsert_messages(reservation, messages, attachments=recent)
+        for message in messages if recent else []:
             for attachment in message.attachments:
                 result.fresh_attachments[(attachment.message_id, attachment.index)] = attachment
     return result
@@ -198,6 +209,11 @@ def send_message(
     body = body.strip()
     if not body:
         raise RentalkitError("the message is empty")
+    if DRAFT_MARK in body:
+        raise RentalkitError(
+            f"the message still holds a {DRAFT_MARK}: ...] note from a suggested reply: "
+            "replace it before sending"
+        )
     if not deliver:
         return False
     if reservation.backend != backend.name:

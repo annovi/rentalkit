@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+import stat
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from rentalkit import cli
 from rentalkit.config import load_config
-from rentalkit.models import Attachment, Message, Sender
-from rentalkit.secrets import MemorySecrets
+from rentalkit.models import Attachment, Guest, Message, Sender
+from rentalkit.secrets import ANTHROPIC_KEY, MemorySecrets
+from rentalkit.services import assistant, assistant_local, idscan
+from rentalkit.services import guests as guest_service
+from rentalkit.services.idscan import Identity
 from rentalkit.store import Store
 from tests.fakes import PNG, FakeBackend, make_reservation
+
+EXAMPLES = Path(__file__).resolve().parents[2] / "docs" / "examples" / "exports"
 
 runner = CliRunner()
 
@@ -44,7 +53,25 @@ def env(tmp_path, monkeypatch):
     secrets = MemorySecrets()
     monkeypatch.setattr(cli, "build_backend", lambda config, secrets, name=None: backend)
     monkeypatch.setattr(cli, "default_secrets", lambda: secrets)
+    # Whether a text recogniser happens to be installed must not change a test.
+    monkeypatch.setattr(idscan, "availability", lambda: "no recogniser in the tests")
     return backend, tmp_path, arrival
+
+
+def configure(tmp_path, text: str) -> None:
+    """Add settings to the test configuration (top-level keys first, then sections)."""
+    path = tmp_path / "config.toml"
+    path.write_text(path.read_text() + text)
+
+
+def talk(reservation_id: str, question: str, answer: str, day: int) -> list[Message]:
+    asked = datetime(2026, 11, day, 10, 0, tzinfo=UTC)
+    return [
+        Message(backend="fake", id=f"q{reservation_id}", reservation_id=reservation_id,
+                sender=Sender.guest, body=question, sent_at=asked),
+        Message(backend="fake", id=f"a{reservation_id}", reservation_id=reservation_id,
+                sender=Sender.host, body=answer, sent_at=asked + timedelta(hours=1)),
+    ]
 
 
 def run(*args: str, input: str | None = None):
@@ -214,3 +241,240 @@ def test_sync_all_notes_what_the_backend_cannot_do(env, monkeypatch) -> None:
     result = run("sync", "--all")
     assert result.exit_code == 0
     assert "documents skipped" in result.output and "not supported by fake" in result.output
+
+
+def test_sync_reads_new_documents_and_the_owner_reviews_the_guests(env, monkeypatch) -> None:
+    ada = Guest(surname="EXAMPLE", given_names="ADA", sex="F", birth_date=date(1985, 5, 5),
+                nationality="DEU", document_type="passport", document_number="C01X00T47",
+                document_country="DEU")
+    found = Identity(guest=ada, kind="mrz", verified=True, person_key="1985-05-05")
+    monkeypatch.setattr(idscan, "availability", lambda: None)
+    monkeypatch.setattr(idscan, "mrz_model", lambda data_dir: "ocrb")
+    monkeypatch.setattr(guest_service, "default_reader",
+                        lambda config: lambda data, ext: [found])
+
+    synced = run("sync", "--all")
+    assert "documents_read=1" in synced.output and "guests_added=1" in synced.output
+    assert "EXAMPLE" not in synced.output and "C01X00T47" not in synced.output
+
+    shown = run("guests", "show", "HMSYNTH001")
+    assert "EXAMPLE" in shown.output and "C01X00T47" in shown.output
+    assert "read automatically" in shown.output
+    again = run("guests", "scan")
+    assert "Read 0 document(s)" in again.output, "a document is read once"
+    assert "Read 1 document(s)" in run("guests", "scan", "--rescan",
+                                       "--reservation", "HMSYNTH001").output
+
+    assert "1 guest(s) of HMSYNTH001 marked as reviewed" in \
+        run("guests", "confirm", "HMSYNTH001").output
+    assert "reviewed" in run("guests", "show", "HMSYNTH001").output
+
+
+def test_guests_scan_says_what_is_missing(env) -> None:
+    result = run("guests", "scan")
+    assert result.exit_code == 1
+    assert "documents cannot be read here: no recogniser in the tests" in result.output
+    note = run("sync", "--all")
+    assert note.exit_code == 0 and "1 document(s) not read for guest data" in note.output
+
+
+def test_guest_register_by_hand(env) -> None:
+    _, _, arrival = env
+    run("reservations", "sync")
+    added = run("guests", "add", "HMSYNTH001", "--surname", "Example", "--given-names", "Ada",
+                "--sex", "f", "--birth-date", "1985-05-05", "--nationality", "DE",
+                "--document-type", "passport", "--document-number", "C01X00T47")
+    assert added.exit_code == 0 and "Added guest(s) 1 to HMSYNTH001" in added.output
+    assert "Added guest(s) 2, 3" in run("guests", "add", "HMSYNTH001", "--count", "2",
+                                        "--nationality", "FRA").output
+
+    listed = run("guests", "list", "--month", f"{arrival:%Y-%m}")
+    assert "HMSYNTH001" in listed.output and "DEU x1, FRA x2" in listed.output
+    shown = run("guests", "show", "HMSYNTH001")
+    assert "Example" in shown.output and "DEU Germany" in shown.output
+
+    edited = run("guests", "edit", "HMSYNTH001", "1", "--birth-place", "Springfield",
+                 "--birth-country", "DE")
+    assert "Guest 1 of HMSYNTH001 saved and marked as reviewed" in edited.output
+    assert "Springfield DEU" in run("guests", "show", "HMSYNTH001").output
+    assert "Guest 2 is now the lead guest" in run("guests", "lead", "HMSYNTH001", "2").output
+    assert "Guest 3 removed" in run("guests", "remove", "HMSYNTH001", "3").output
+
+    for bad, why in ((("--sex", "X"), "sex must be M, F or empty"),
+                     (("--birth-date", "5 May 1985"), "birth_date"),
+                     (("--nationality", "Atlantis"), "nationality")):
+        refused = run("guests", "add", "HMSYNTH001", *bad)
+        assert refused.exit_code == 1 and "invalid guest data" in refused.output, bad
+        assert why in refused.output and "Traceback" not in refused.output
+    missing = run("guests", "edit", "HMSYNTH001", "99", "--sex", "M")
+    assert missing.exit_code == 1 and "no guest with id 99" in missing.output
+
+    assert run("guests", "purge").exit_code == 1, "retention_days is 0 and no --older-than given"
+    dry = run("guests", "purge", "--older-than", "30")
+    assert "Would erase the personal data of 0 guest(s)" in dry.output and "Dry run" in dry.output
+
+
+def test_documents_can_be_added_by_hand(env) -> None:
+    _, tmp_path, _ = env
+    run("reservations", "sync")
+    photo = tmp_path / "passport.png"
+    photo.write_bytes(PNG)
+    first = run("docs", "add", "HMSYNTH001", str(photo))
+    assert first.exit_code == 0 and "passport.png: stored as document 1 of HMSYNTH001" in \
+        first.output
+    assert "already stored" in run("docs", "add", "HMSYNTH001", str(photo)).output
+    assert photo.exists(), "the file it was added from is left alone"
+    stored = next((tmp_path / "docs").rglob("*.enc"))
+    assert PNG not in stored.read_bytes()
+
+    note = tmp_path / "note.txt"
+    note.write_text("not a document")
+    refused = run("docs", "add", "HMSYNTH001", str(note))
+    assert refused.exit_code == 1 and "not a picture" in refused.output
+
+
+def test_export_files_from_the_example_profiles(env) -> None:
+    _, tmp_path, arrival = env
+    shutil.copytree(EXAMPLES, tmp_path / "exports")
+    configure(tmp_path, f'exports_dir = "{tmp_path}/exports"\n')
+    run("reservations", "sync")
+    listed = run("export", "list")
+    assert "statistics-example" in listed.output and "register-example" in listed.output
+
+    target = tmp_path / "arrivals.json"
+    written = run("export", "run", "statistics-example", "--month", f"{arrival:%Y-%m}",
+                  "--out", str(target))
+    assert written.exit_code == 0, written.output
+    assert "Wrote 1 record(s) for 1 reservation(s)" in written.output
+    assert "the origin of 3 person(s) was assumed" in written.output
+    assert json.loads(target.read_text()) == [{
+        "property": "EXAMPLE-0001", "arrival": f"{arrival:%Y%m%d}",
+        "departure": f"{arrival + timedelta(days=4):%Y%m%d}", "origin": "DEU", "persons": "3"}]
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert "Ada" not in target.read_text(), "a head count holds no name"
+
+    empty = run("export", "run", "statistics-example", "--month", "2020-01")
+    assert "No arrivals to export for 2020-01" in empty.output
+
+    lines = tmp_path / "guests.txt"
+    refused = run("export", "run", "register-example", "--reservation", "HMSYNTH001",
+                  "--out", str(lines))
+    assert refused.exit_code == 1 and not lines.exists()
+    assert "left out" in refused.output and "no guest registered" in refused.output
+    assert "no file was written" in refused.output
+
+    for name in ("Ada", "Ben", "Cy"):
+        run("guests", "add", "HMSYNTH001", "--surname", "Example", "--given-names", name,
+            "--sex", "F", "--birth-date", "1985-05-05", "--birth-country", "DE",
+            "--nationality", "DE", "--document-type", "passport",
+            "--document-number", "C01X00T47", "--document-country", "DE")
+    done = run("export", "run", "register-example", "--reservation", "HMSYNTH001",
+               "--out", str(lines))
+    assert done.exit_code == 0, done.output
+    assert "Wrote 3 record(s)" in done.output and "personal data: delete it" in done.output
+    rows = lines.read_bytes().split(b"\r\n")
+    assert [len(row) for row in rows] == [111, 111, 111]
+    assert [row[:2] for row in rows] == [b"FH", b"FM", b"FM"], "family head, then members"
+    assert rows[0][2:12] == f"{arrival:%d/%m/%Y}".encode()
+
+    unknown = run("export", "run", "nope")
+    assert unknown.exit_code == 1 and "no export profile named 'nope'" in unknown.output
+
+
+def test_knowledge_base_from_stored_conversations(env) -> None:
+    backend, tmp_path, arrival = env
+    past = load_config().today() - timedelta(days=200)
+    backend.reservations += [
+        make_reservation("2", "HMSYNTH002", arrival=arrival, departure=arrival + timedelta(2)),
+        make_reservation("3", "HMSYNTH003", arrival=arrival, departure=arrival + timedelta(2)),
+        make_reservation("4", "HMSYNTH004", arrival=past, departure=past + timedelta(days=3)),
+    ]
+    backend.threads["2"] = talk("2", "Is there parking near the flat?",
+                                "Yes, there is free parking in the courtyard.", 3)
+    backend.threads["3"] = talk("3", "Do you have parking near the flat for our car?",
+                                "Yes, free parking in the courtyard behind the house.", 4)
+    backend.threads["4"] = talk("4", "What is the wifi password?",
+                                "It is on the card next to the router.", 5)
+    backend.threads["4"][0].attachments = [
+        Attachment(backend="fake", message_id="q4", inline_data=PNG)]
+    run("messages", "sync")
+
+    built = run("kb", "build")
+    assert "2 answered question(s) found in 3 stored thread(s)" in built.output
+    assert "Search is by keywords" in built.output
+
+    history = run("kb", "build", "--history", "365")
+    assert "Fetched 4 thread(s), 2 new message(s)" in history.output
+    assert "Attachments of past stays were not downloaded" in history.output
+    assert "3 answered question(s) found in 4 stored thread(s)" in history.output
+    store = Store(load_config().db_path)
+    assert [row.message_id for row in store.attachments("fake", ["pending"])] == [], \
+        "the old document was not queued"
+
+    found = run("kb", "search", "Where can we park the car?")
+    assert "free parking in the courtyard" in found.output and "matched by keywords" in \
+        found.output
+    assert "wifi" not in found.output
+    assert "Nothing similar among 3 answered question(s)" in \
+        run("kb", "search", "Is the swimming pool heated?").output
+
+    topics = run("kb", "topics")
+    assert "Is there parking near the flat?" in topics.output and "wifi" not in topics.output
+    notes = tmp_path / "topics.md"
+    written = run("kb", "topics", "--out", str(notes))
+    assert "Wrote 1 topic(s)" in written.output and "Asked 2 times" in notes.read_text()
+    assert stat.S_IMODE(notes.stat().st_mode) == 0o600
+
+
+def test_assistant_is_off_until_it_is_configured(env) -> None:
+    run("messages", "sync")
+    status = run("assistant", "status")
+    assert status.exit_code == 0
+    assert "off" in status.output and "never: it only drafts, you send" in status.output
+    refused = run("assistant", "draft", "HMSYNTH001")
+    assert refused.exit_code == 1 and "assistant is off" in refused.output
+
+
+def test_assistant_drafts_and_never_sends(env, monkeypatch) -> None:
+    backend, tmp_path, _ = env
+    configure(tmp_path, f'\n[assistant]\nprovider = "local"\nmodel = "test-model"\n'
+                        f'house_info = "{tmp_path}/house_info.md"\n')
+    run("messages", "sync")
+    asked: list[str] = []
+
+    def generate(system: str, user: str) -> str:
+        asked.append(user)
+        return "Hi Ada, thank you. Check-in is [TO CHECK: time]."
+
+    monkeypatch.setattr(assistant, "generator", lambda config, secrets: (generate, "test-model"))
+    drafted = run("assistant", "draft", "HMSYNTH001")
+    assert drafted.exit_code == 0, drafted.output
+    assert "Hi Ada, thank you." in drafted.output and "not sent" in drafted.output
+    assert "Nothing was sent" in drafted.output and "1 [TO CHECK: ...] note(s)" in drafted.output
+    assert "no house information file" in drafted.output
+    assert backend.sent == [] and "Here is my ID" in asked[0]
+    store = Store(load_config().db_path)
+    record = store.audit_log()[0]
+    assert record["action"] == "assistant.draft" and "Hi Ada" not in str(record), \
+        "the audit log holds sizes, not text"
+
+    unsent = run("messages", "send", "HMSYNTH001", "--text",
+                 "Check-in is [TO CHECK: time].", "--send")
+    assert unsent.exit_code == 1 and backend.sent == [], "an unfinished draft cannot be sent"
+
+    monkeypatch.setattr(assistant_local, "models", lambda base_url, timeout=5: ["other-model"])
+    status = run("assistant", "status", "--check")
+    assert "the local model server at http://127.0.0.1:11434/v1" in status.output
+    assert "offers: other-model" in status.output
+    assert "it has no model named test-model" in status.output
+
+
+def test_assistant_key_is_stored_hidden(env) -> None:
+    stored = run("assistant", "setup", input="sk-synthetic-key\n")
+    assert stored.exit_code == 0 and "Anthropic API key stored" in stored.output
+    assert "sk-synthetic-key" not in stored.output, "the key is never echoed"
+    assert 'provider = "anthropic"' in stored.output, "says how to switch it on"
+    assert cli.default_secrets().get(ANTHROPIC_KEY) == "sk-synthetic-key"
+    assert "removed" in run("assistant", "setup", "--remove").output
+    assert cli.default_secrets().get(ANTHROPIC_KEY) is None
+    assert run("assistant", "setup", input="\n").exit_code == 1

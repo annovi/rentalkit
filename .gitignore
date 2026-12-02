@@ -16,6 +16,7 @@ build/
 *.sqlite3
 *.csv
 !docs/examples/*.csv
+!docs/examples/**/*.csv
 *.enc
 .env
 config.toml

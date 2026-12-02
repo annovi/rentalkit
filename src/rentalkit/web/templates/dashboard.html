@@ -24,11 +24,12 @@
   <div class="panel">
     <h2>Next arrivals</h2>
     <table>
-      <thead><tr><th>Arrival</th><th>Guest</th><th class="num">Nights</th><th class="num">Guests</th></tr></thead>
+      <thead><tr><th>Arrival</th><th>Guest</th><th class="num">Nights</th><th class="num">Guests</th><th>Register</th></tr></thead>
       <tbody>
-      {% for r in upcoming %}
-      <tr><td>{{ r.arrival }}</td><td><a href="/messages/{{ r.key }}">{{ r.guest_name or r.key }}</a></td><td class="num">{{ r.nights }}</td><td class="num">{{ r.guests }}</td></tr>
-      {% else %}<tr><td colspan="4" class="muted">No upcoming arrivals in the cache.</td></tr>{% endfor %}
+      {% for r, registered in upcoming %}
+      <tr><td>{{ r.arrival }}</td><td><a href="/messages/{{ r.key }}">{{ r.guest_name or r.key }}</a></td><td class="num">{{ r.nights }}</td><td class="num">{{ r.guests }}</td>
+          <td><a href="/guests/{{ r.key }}">{{ registered }} of {{ r.guests }}</a></td></tr>
+      {% else %}<tr><td colspan="5" class="muted">No upcoming arrivals in the cache.</td></tr>{% endfor %}
       </tbody>
     </table>
   </div>

@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import io
 import logging
+import re
 import secrets as pysecrets
 import threading
 import time
@@ -30,10 +31,23 @@ from starlette.middleware.sessions import SessionMiddleware
 from ..backends.base import RentalBackend
 from ..backends.factory import build_backend
 from ..config import Config, load_config
-from ..errors import BackendError, NotSupportedError, RentalkitError
-from ..models import ReservationStatus
+from ..countries import COUNTRIES, country_name
+from ..errors import BackendError, ConfigError, NotSupportedError, RentalkitError
+from ..models import DocumentType, Guest, ReservationStatus
 from ..secrets import SecretStore, default_secrets
-from ..services import documents, invoices, messages, prices, reports, reservations
+from ..services import (
+    assistant,
+    documents,
+    exports,
+    idscan,
+    invoices,
+    knowledge,
+    messages,
+    prices,
+    reports,
+    reservations,
+)
+from ..services import guests as guest_service
 from ..services import sync as sync_service
 from ..services.documents import Vault
 from ..store import Store
@@ -44,6 +58,12 @@ log = logging.getLogger("rentalkit.web")
 HERE = Path(__file__).resolve().parent
 PENDING_TTL_SECONDS = 900
 MAX_CSV_BYTES = 200_000
+MAX_UPLOAD_FILES = 10
+EMBEDDINGS_RETRY_SECONDS = 120
+GUEST_FIELDS = ("surname", "given_names", "sex", "birth_date", "birth_country", "birth_place",
+                "nationality", "residence_region", "document_type", "document_number",
+                "document_country", "document_place")
+EXPORT_MEDIA = {"json": "application/json", "csv": "text/csv", "fixed": "text/plain"}
 CSP = ("default-src 'none'; style-src 'self'; img-src 'self'; object-src 'self'; "
        "frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'")
 
@@ -58,6 +78,10 @@ class WebState:
         self.sync_lock = threading.Lock()
         self.login_throttle = LoginThrottle()
         self.pending_prices: dict[str, tuple[float, bytes]] = {}
+        # Reads guest data from a document. None = the local reader, when one is installed.
+        self.reader: guest_service.Reader | None = None
+        self._knowledge: tuple[str, knowledge.KnowledgeBase, dict[str, list[float]]] | None = None
+        self._embeddings_down_until = 0.0
 
     def open_store(self) -> Store:
         return Store(self.config.db_path)
@@ -72,10 +96,48 @@ class WebState:
             return None
         store = self.open_store()
         try:
-            return sync_service.sync_all(self.backend, store, self.vault, self.config, days=days)
+            return sync_service.sync_all(self.backend, store, self.vault, self.config,
+                                         days=days, reader=self.reader)
         finally:
             store.close()
             self.sync_lock.release()
+
+    def document_reader(self) -> guest_service.Reader:
+        """The reader for guest documents, or an error saying what is missing here."""
+        if self.reader is not None:
+            return self.reader
+        missing = idscan.availability()
+        if missing:
+            raise RentalkitError(f"documents cannot be read here: {missing}")
+        return guest_service.default_reader(self.config)
+
+    def knowledge_base(
+        self, store: Store
+    ) -> tuple[knowledge.KnowledgeBase, dict[str, list[float]]]:
+        """The answered questions and their vectors, rebuilt only when messages changed."""
+        model = self.config.assistant.embeddings_model
+        version = f"{store.messages_version()}|{model}|{store.knowledge_vector_count(model)}"
+        if self._knowledge is None or self._knowledge[0] != version:
+            kb = knowledge.load(store, self.backend.name)
+            self._knowledge = (version, kb, knowledge.entry_vectors(store, kb, model))
+        return self._knowledge[1], self._knowledge[2]
+
+    def similar(self, store: Store, query: str, *, limit: int,
+                exclude_res_key: str | None = None) -> list[knowledge.Match]:
+        """Past questions like `query`. Falls back to keywords when the embeddings server
+        does not answer, and leaves it alone for a while."""
+        kb, vectors = self.knowledge_base(store)
+        vector = None
+        embed = assistant.embedder(self.config, timeout=4)
+        if (embed is not None and vectors and query.strip()
+                and time.monotonic() >= self._embeddings_down_until):
+            try:
+                vector = knowledge.query_vector(embed, query)
+            except RentalkitError:
+                self._embeddings_down_until = time.monotonic() + EMBEDDINGS_RETRY_SECONDS
+                log.warning("the embeddings server does not answer: searching by keywords")
+        return kb.search(query, limit=limit, exclude_res_key=exclude_res_key,
+                         query_vector=vector, vectors=vectors)
 
 
 def _parse_day(value: str | None) -> date | None:
@@ -137,6 +199,7 @@ def create_app(state: WebState) -> FastAPI:
             backend_name=state.backend.name,
             caps=state.backend.capabilities(),
             path=request.url.path,
+            assistant_on=assistant.enabled(state.config),
         )
         return templates.TemplateResponse(request, name, context, status_code=status_code)
 
@@ -217,7 +280,8 @@ def create_app(state: WebState) -> FastAPI:
             "dashboard.html",
             today=today,
             in_house=reservations.in_house(store, today),
-            upcoming=reservations.upcoming(store, today, 5),
+            upcoming=[(r, len(store.guests(r.key)))
+                      for r in reservations.upcoming(store, today, 5)],
             unread=messages.inbox(store, state.backend.name, unread_only=True),
             missed=store.attachments(state.backend.name, ["missed"]),
             documents=len(store.documents()),
@@ -268,18 +332,48 @@ def create_app(state: WebState) -> FastAPI:
     def thread_context(store: Store, key: str) -> dict[str, Any]:
         reservation = reservations.resolve(store, key, state.backend.name)
         thread = store.thread(reservation.key, state.backend.name)
+        # Help with a reply is offered while the guest is waiting for one.
+        question = knowledge.last_question(thread) if knowledge.awaiting_reply(thread) else ""
         return dict(
             reservation=reservation,
             thread=thread,
             unread=messages.unread_count(thread),
             documents=store.documents(reservation.key),
+            registered=len(store.guests(reservation.key)),
+            question=question,
+            # One search serves both the page (three shown) and the model's examples.
+            matches=state.similar(store, question,
+                                  limit=max(3, state.config.assistant.examples),
+                                  exclude_res_key=reservation.key),
+            assistant_model=assistant.model_name(state.config),
+            assistant_provider=state.config.assistant.provider,
+            assistant_destination=assistant.destination(state.config),
+            draft_mark=messages.DRAFT_MARK,
             template_names=messages.list_templates(
                 messages.template_dirs(state.config.templates_dir)),
         )
 
     @app.get("/messages/{key}", dependencies=auth)
-    def thread_page(request: Request, key: str, store: Store = Depends(get_store)) -> Response:
-        return render(request, "thread.html", **thread_context(store, key))
+    def thread_page(request: Request, key: str, use: str = "",
+                    store: Store = Depends(get_store)) -> Response:
+        context = thread_context(store, key)
+        box = ""
+        if use:
+            entry = state.knowledge_base(store)[0].by_id(use)
+            box = entry.answer if entry else ""
+        return render(request, "thread.html", box=box, reused=bool(box), **context)
+
+    @app.post("/messages/{key}/suggest", dependencies=write)
+    def message_suggest(request: Request, key: str,
+                        store: Store = Depends(get_store)) -> Response:
+        """Ask the model for a draft. It lands in the reply box and nowhere else."""
+        context = thread_context(store, key)
+        generate, model = assistant.generator(state.config, state.secrets)
+        draft = assistant.draft_reply(state.config, context["reservation"], context["thread"],
+                                      examples=context["matches"], generate=generate,
+                                      model=model)
+        assistant.record_draft(store, context["reservation"], draft)
+        return render(request, "thread.html", draft=draft, box=draft.text, **context)
 
     @app.post("/messages/{key}/preview", dependencies=write)
     def message_preview(
@@ -298,9 +392,11 @@ def create_app(state: WebState) -> FastAPI:
             body = text.strip()
         if not body:
             raise RentalkitError("write a message or choose a template")
+        if messages.DRAFT_MARK in body:
+            return render(request, "thread.html", box=body, unfinished=True, **context)
         # Capability check now, so the preview never offers a send that cannot work.
         messages.send_message(state.backend, store, context["reservation"], body, deliver=False)
-        return render(request, "thread.html", preview=body, **context)
+        return render(request, "thread.html", preview=body, box=body, **context)
 
     @app.post("/messages/{key}/send", dependencies=write)
     def message_send(
@@ -407,6 +503,227 @@ def create_app(state: WebState) -> FastAPI:
             media_type=doc.mime_type if inline else "application/octet-stream",
             headers={"Content-Disposition": f'{disposition}; filename="document-{doc.id}.'
                                             f'{doc.ext}"'},
+        )
+
+    # ------------------------------------------------------------------- guests
+
+    def guest_from_form(form: Any, base: Guest | None = None) -> Guest:
+        values = {name: str(form.get(name) or "").strip() for name in GUEST_FIELDS}
+        try:
+            return Guest.model_validate({**(base.model_dump() if base else {}), **values})
+        except ValueError as exc:
+            problems = "; ".join(f"{err['loc'][0]}: {err['msg']}"
+                                 for err in getattr(exc, "errors", lambda: [])())
+            raise RentalkitError(f"invalid guest data: {problems or exc}") from None
+
+    def reader_problem() -> str | None:
+        return None if state.reader is not None else idscan.availability()
+
+    @app.get("/guests", dependencies=auth)
+    def guests_page(request: Request, month: str = "",
+                    store: Store = Depends(get_store)) -> Response:
+        month = month or f"{state.config.today():%Y-%m}"
+        start, end = exports.month_window(month)
+        stays = guest_service.stays(store, state.vault, start, end, state.config.home_country)
+        unread = [d for d in store.documents() if store.document_scan(d.sha256) is None]
+        return render(request, "guests.html", month=month, stays=stays, unread=len(unread),
+                      reader_problem=reader_problem(), home_country=state.config.home_country)
+
+    @app.post("/guests/scan", dependencies=write)
+    def guests_scan(request: Request, store: Store = Depends(get_store)) -> Response:
+        result = guest_service.scan_documents(store, state.vault, state.document_reader())
+        flash(request, f"Read {result.documents} document(s): {result.guests_added} guest(s) "
+                       f"added, {result.guests_completed} completed, {result.nothing_found} "
+                       f"with nothing readable, {result.failed} failed.")
+        for note in result.notes:
+            flash(request, note, "warn")
+        return back("/guests")
+
+    def guest_context(store: Store, key: str) -> dict[str, Any]:
+        reservation = reservations.resolve(store, key, state.backend.name)
+        stay = guest_service.stay(store, state.vault, reservation, state.config.home_country)
+        docs = store.documents(reservation.key)
+        return dict(
+            reservation=reservation,
+            stay=stay,
+            documents=[(doc, store.document_scan(doc.sha256)) for doc in docs],
+            reader_problem=reader_problem(),
+            countries=sorted((code, name) for code, (_, name) in COUNTRIES.items()),
+            country_name=country_name,
+            document_types=[kind.value for kind in DocumentType],
+            home_country=state.config.home_country,
+        )
+
+    @app.get("/guests/{key}", dependencies=auth)
+    def guest_page(request: Request, key: str, store: Store = Depends(get_store)) -> Response:
+        return render(request, "guest.html", **guest_context(store, key))
+
+    @app.post("/guests/{key}/scan", dependencies=write)
+    def guest_scan(request: Request, key: str, store: Store = Depends(get_store)) -> Response:
+        reservation = reservations.resolve(store, key, state.backend.name)
+        result = guest_service.scan_documents(store, state.vault, state.document_reader(),
+                                              res_key=reservation.key, rescan=True)
+        flash(request, f"Read {result.documents} document(s) again: {result.guests_added} "
+                       f"guest(s) added, {result.guests_completed} completed, "
+                       f"{result.nothing_found} with nothing readable, {result.failed} failed.")
+        for note in result.notes:
+            flash(request, note, "warn")
+        return back(f"/guests/{reservation.key}")
+
+    @app.post("/guests/{key}/upload", dependencies=write)
+    def guest_upload(request: Request, key: str, files: list[UploadFile] = File(...),
+                     store: Store = Depends(get_store)) -> Response:
+        reservation = reservations.resolve(store, key, state.backend.name)
+        if len(files) > MAX_UPLOAD_FILES:
+            raise RentalkitError(f"upload at most {MAX_UPLOAD_FILES} files at a time")
+        stored = 0
+        for upload in files:
+            data = upload.file.read(documents.MAX_UPLOAD_BYTES + 1)
+            _, new = documents.add_document(store, state.vault, reservation, data)
+            stored += int(new)
+        flash(request, f"{stored} document(s) stored encrypted"
+                       + (f", {len(files) - stored} already there." if stored < len(files)
+                          else "."))
+        if reader_problem() is None:
+            result = guest_service.scan_documents(store, state.vault, state.document_reader(),
+                                                  res_key=reservation.key)
+            flash(request, f"Read {result.documents} document(s): {result.guests_added} "
+                           f"guest(s) proposed. Check them below.")
+        return back(f"/guests/{reservation.key}")
+
+    @app.post("/guests/{key}/add", dependencies=write)
+    async def guest_add(request: Request, key: str,
+                        store: Store = Depends(get_store)) -> Response:
+        form = await request.form()
+        reservation = reservations.resolve(store, key, state.backend.name)
+        guest = guest_from_form(form)
+        try:
+            count = min(max(int(str(form.get("count") or "1")), 1), 99)
+        except ValueError:
+            raise RentalkitError("the number of guests must be a number") from None
+        for _ in range(count):
+            guest_service.save_guest(store, state.vault, reservation.key, guest)
+        flash(request, f"{count} guest(s) added.")
+        return back(f"/guests/{reservation.key}")
+
+    @app.post("/guests/{key}/confirm", dependencies=write)
+    def guest_confirm(request: Request, key: str, store: Store = Depends(get_store)) -> Response:
+        reservation = reservations.resolve(store, key, state.backend.name)
+        count = guest_service.confirm_all(store, reservation.key)
+        flash(request, f"{count} guest(s) marked as checked.")
+        return back(f"/guests/{reservation.key}")
+
+    @app.post("/guests/{key}/{guest_id}/save", dependencies=write)
+    async def guest_save(request: Request, key: str, guest_id: int,
+                         store: Store = Depends(get_store)) -> Response:
+        form = await request.form()
+        reservation = reservations.resolve(store, key, state.backend.name)
+        current = next((entry for entry in guest_service.entries(store, state.vault,
+                                                                 reservation.key)
+                        if entry.id == guest_id), None)
+        if current is None:
+            raise RentalkitError(f"reservation {reservation.key} has no guest with id {guest_id}")
+        guest_service.save_guest(store, state.vault, reservation.key,
+                                 guest_from_form(form, current.guest), guest_id=guest_id)
+        flash(request, "Guest saved and marked as checked.")
+        return back(f"/guests/{reservation.key}")
+
+    @app.post("/guests/{key}/{guest_id}/delete", dependencies=write)
+    def guest_delete(request: Request, key: str, guest_id: int,
+                     store: Store = Depends(get_store)) -> Response:
+        reservation = reservations.resolve(store, key, state.backend.name)
+        guest_service.remove_guest(store, reservation.key, guest_id)
+        flash(request, "Guest removed.")
+        return back(f"/guests/{reservation.key}")
+
+    @app.post("/guests/{key}/{guest_id}/lead", dependencies=write)
+    def guest_lead(request: Request, key: str, guest_id: int,
+                   store: Store = Depends(get_store)) -> Response:
+        reservation = reservations.resolve(store, key, state.backend.name)
+        guest_service.make_lead(store, reservation.key, guest_id)
+        flash(request, "Lead guest changed.")
+        return back(f"/guests/{reservation.key}")
+
+    # ------------------------------------------------------------------ exports
+
+    def export_profiles() -> tuple[list[exports.Profile], list[str]]:
+        """The usable profiles, and what is wrong with the others."""
+        good: list[exports.Profile] = []
+        broken: list[str] = []
+        directory = state.config.exports_dir
+        for path in sorted(directory.glob("*.toml")) if directory.is_dir() else []:
+            try:
+                good.append(exports.load_profile(path))
+            except ConfigError as exc:
+                broken.append(str(exc))
+        return good, broken
+
+    def run_export(store: Store, profile_name: str, month: str, day: str, replace: bool,
+                   group: bool) -> exports.ExportResult:
+        profile = exports.get_profile(state.config.exports_dir, profile_name)
+        if day:
+            start = end = _parse_day(day)
+        elif month:
+            start, end = exports.month_window(month)
+        else:
+            raise RentalkitError("choose a month or a day")
+        assert start and end
+        return exports.run_export(
+            profile, store, state.vault, start=start, end=end,
+            home_country=state.config.home_country, party="group" if group else "family",
+            replace=replace)
+
+    @app.get("/exports", dependencies=auth)
+    def exports_page(request: Request) -> Response:
+        profiles, broken = export_profiles()
+        today = state.config.today()
+        return render(request, "exports.html", profiles=profiles, broken=broken,
+                      exports_dir=state.config.exports_dir, month=f"{today:%Y-%m}",
+                      today=today)
+
+    @app.post("/exports/preview", dependencies=write)
+    def exports_preview(
+        request: Request, profile: str = Form(...), month: str = Form(""), day: str = Form(""),
+        replace: bool = Form(False), group: bool = Form(False),
+        store: Store = Depends(get_store),
+    ) -> Response:
+        result = run_export(store, profile, month, day, replace, group)
+        return render(request, "exports_preview.html", result=result, month=month, day=day,
+                      replace=replace, group=group)
+
+    @app.post("/exports/download", dependencies=write)
+    def exports_download(
+        profile: str = Form(...), month: str = Form(""), day: str = Form(""),
+        replace: bool = Form(False), group: bool = Form(False), partial: bool = Form(False),
+        store: Store = Depends(get_store),
+    ) -> Response:
+        result = run_export(store, profile, month, day, replace, group)
+        if result.problems and not partial:
+            raise RentalkitError(f"{len(result.problems)} reservation(s) are not ready: "
+                                 "nothing was written")
+        if not result.included:
+            raise RentalkitError(f"no arrivals to export for {result.period}")
+        exports.record_export(result, store)
+        media = f"{EXPORT_MEDIA[result.profile.format]}; charset={result.profile.encoding}"
+        filename = re.sub(r"[^A-Za-z0-9._-]+", "_", result.filename) or "export"
+        return Response(result.content, media_type=media, headers={
+            "Content-Disposition": f'attachment; filename="{filename}"'})
+
+    # ---------------------------------------------------------------- knowledge
+
+    @app.get("/knowledge", dependencies=auth)
+    def knowledge_page(request: Request, q: str = "",
+                       store: Store = Depends(get_store)) -> Response:
+        kb, vectors = state.knowledge_base(store)
+        return render(
+            request, "knowledge.html", q=q, total=len(kb),
+            matches=state.similar(store, q, limit=10) if q.strip() else [],
+            topics=kb.topics(vectors=vectors)[:20],
+            by_meaning=bool(vectors), embeddings_model=state.config.assistant.embeddings_model,
+            house_info=state.config.assistant.house_info,
+            house_info_found=bool(assistant.house_information(
+                state.config.assistant.house_info)),
+            destination=assistant.destination(state.config),
         )
 
     # ----------------------------------------------------------------- invoices

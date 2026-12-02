@@ -1,0 +1,54 @@
+# Example profile: arrivals by origin, as JSON, for a tourism statistics office.
+# Copy it to your exports folder (see `rentalkit config show`, exports_dir), rename it and
+# change the field names, the date format and the codes to what your office asks for.
+#
+#   rentalkit export run statistics-example --month 2027-03
+#
+# One record per group of guests of a stay who come from the same place. No names and no
+# document data are written: only what is listed under [[fields]].
+
+description = "Example: arrivals by origin for a statistics office (JSON, no personal data)"
+records = "origin"            # origin = one record per origin group; guest = one per guest
+format = "json"               # json | csv | fixed
+period = "month"              # what one file usually covers: month | day
+numbers_as_text = true        # write "2" instead of 2
+filename = "arrivals_{period}.json"
+
+# A correction (`--replace`) puts, before the records of each stay, one record holding only
+# these fields. Offices that work this way read it as "drop what you hold for this stay".
+replace_fields = ["property", "arrival"]
+
+[values]
+property_code = "EXAMPLE-0001"   # the code the office gave your property
+
+[[fields]]
+name = "property"
+value = "property_code"
+
+[[fields]]
+name = "arrival"
+value = "arrival"
+date_format = "%Y%m%d"
+
+[[fields]]
+name = "departure"
+value = "departure"
+date_format = "%Y%m%d"
+
+[[fields]]
+name = "origin"
+# For guests from your own country (home_country in the config) this is their residence
+# region, for everybody else the ISO 3166-1 alpha-3 code of their country.
+value = "origin"
+map = { XKX = "KOS" }         # where the office's codes differ from ISO
+table = "origins"             # refuse an origin the office does not list
+
+[[fields]]
+name = "persons"
+value = "persons"
+max = 99
+
+[tables.origins]
+file = "origins-example.csv"
+keys = ["{code}"]
+value = "code"

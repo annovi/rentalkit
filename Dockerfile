@@ -6,7 +6,16 @@ FROM ${PYTHON_IMAGE} AS build
 WORKDIR /src
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install --no-cache-dir --prefix=/install ".[web]"
+RUN pip install --no-cache-dir --prefix=/install ".[web,ocr,assistant]"
+# The recogniser model for passports and ID cards: the file `rentalkit guests setup-reader`
+# installs, from the address and with the checksum the package pins.
+RUN mkdir -p /opt/rentalkit/tessdata \
+ && PYTHONPATH="$(echo /install/lib/python*/site-packages)" python -c "\
+import hashlib, urllib.request; \
+from rentalkit.services import idscan; \
+data = urllib.request.urlopen(idscan.MRZ_MODEL_URL, timeout=120).read(); \
+assert hashlib.sha256(data).hexdigest() == idscan.MRZ_MODEL_SHA256, 'wrong checksum'; \
+open('/opt/rentalkit/tessdata/ocrb.traineddata', 'wb').write(data)"
 
 FROM ${PYTHON_IMAGE}
 ENV PYTHONUNBUFFERED=1 \
@@ -15,7 +24,15 @@ ENV PYTHONUNBUFFERED=1 \
     RENTALKIT_CONFIG=/data/config.toml \
     RENTALKIT_SECRETS_FILE=/data/secrets.enc \
     RENTALKIT_MASTER_KEY_FILE=/run/secrets/rentalkit_master_key
+# Reads guest documents inside the container: nothing is sent to an outside service.
+# The package index is fetched over HTTPS: some networks block plain HTTP.
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' \
+        /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null; \
+    apt-get update \
+ && apt-get install -y --no-install-recommends tesseract-ocr \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=build /install /usr/local
+COPY --from=build /opt/rentalkit /opt/rentalkit
 USER 1000:1000
 VOLUME /data
 EXPOSE 8765

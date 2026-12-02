@@ -22,12 +22,22 @@ web = [
     "python-multipart>=0.0.9",
     "itsdangerous>=2.2",
 ]
+# Reading guest documents locally. Also needs the `tesseract` program on the machine.
+ocr = [
+    "pillow>=10.1",
+    "pypdfium2>=4.20",
+    "pillow-heif>=0.16",
+]
+# Reply suggestions from Claude. Not needed for a model served on this machine.
+assistant = [
+    "anthropic>=1.0",
+]
 
 [project.scripts]
 rentalkit = "rentalkit.cli:app"
 
 [dependency-groups]
-dev = ["pytest>=8", "respx>=0.21", "ruff>=0.6", "rentalkit[web]"]
+dev = ["pytest>=8", "respx>=0.21", "ruff>=0.6", "rentalkit[web,ocr,assistant]"]
 
 [build-system]
 requires = ["hatchling"]
