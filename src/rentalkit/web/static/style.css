@@ -698,6 +698,13 @@ header.stay + p.muted { margin-top: -.6rem; }
 .tabs a:hover { background: var(--hover); color: var(--ink); }
 .tabs a.on { border-bottom-color: var(--accent); color: var(--accent); }
 .tabs a:focus-visible { outline-offset: -2px; }
+/* The money of a stay: a heading for each group, its parts set in under it, the
+   amounts at the right edge. */
+.money tr.group > td { border-bottom: 0; font-weight: 600; }
+.money tr.group:not(:first-child) > td { border-top: 1px solid var(--line); }
+.money tr.part > td { padding-top: .2rem; padding-bottom: .2rem; border-bottom: 0;
+  color: var(--ink-2); font-size: .9rem; }
+.money tr.part > td:first-child { padding-left: calc(var(--pad) + .9rem); }
 
 /* -------------------- 12 overview: the unread list and the weeks ahead */
 

@@ -21,7 +21,12 @@ from rentalkit.errors import ConfigError
 from rentalkit.models import MOVES, PERIOD_NAME_LIMIT, PRICE_FILE_FIELDS
 from rentalkit.services import periods, prices, saved_periods
 from rentalkit.store import PERIOD_ORIGINS
-from tests.contract.harness import Beds24Harness, HospitableHarness, SmoobuHarness
+from tests.contract.harness import (
+    Beds24Harness,
+    HospitableHarness,
+    HostexHarness,
+    SmoobuHarness,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 README = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -351,18 +356,19 @@ def test_the_nights_a_moved_period_leaves_are_given_back_or_named() -> None:
 
 
 def test_which_platform_says_its_ordinary_prices() -> None:
-    """Hospitable says them itself; for Beds24 and Smoobu the options are needed."""
-    assert "Hospitable\nsays these two prices itself; for Beds24 and Smoobu give them with" \
-        in PERIODS
-    assert "Hospitable says both; for Beds24 and Smoobu `--price` is needed." in PERIODS
+    """Hospitable says them itself; for the other platforms the options are needed."""
+    assert ("Hospitable\nsays these two prices itself; for Beds24, Hostex and Smoobu give "
+            "them with") in PERIODS
+    assert "Hospitable says both; for Beds24, Hostex and Smoobu `--price` is needed." in PERIODS
     said = {harness.name: harness.backend().capabilities()
-            for harness in (Beds24Harness(), HospitableHarness(), SmoobuHarness())}
+            for harness in (Beds24Harness(), HospitableHarness(), HostexHarness(),
+                            SmoobuHarness())}
     assert {name: caps.calendar_defaults for name, caps in said.items()} == {
-        "beds24": False, "hospitable": True, "smoobu": False}
+        "beds24": False, "hospitable": True, "hostex": False, "smoobu": False}
     row = next(line for line in README.splitlines()
                if line.startswith("| Base price and default min stay |"))
     cells = [cell.strip() for cell in row.strip("|").split("|")]
-    assert (cells[1], cells[2][:3], cells[3]) == ("No", "Yes", "No")
+    assert (cells[1], cells[2][:3], cells[3], cells[4]) == ("No", "Yes", "No", "No")
 
 
 def test_what_the_readme_says_about_rule_sets_is_what_the_adapter_says() -> None:

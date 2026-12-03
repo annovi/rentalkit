@@ -40,8 +40,9 @@ def test_the_smallest_price_step_is_an_amount_or_nothing(h: Harness, router) -> 
     asked = len(router.calls)
     step = backend.price_step()
     assert step is None or (isinstance(step, Decimal) and step > 0)
-    # Only Hospitable's published description names one (the minor unit of the currency).
-    assert step == (Decimal("0.01") if h.name == "hospitable" else None)
+    # Hospitable's published description names one (the minor unit of the currency),
+    # and so does Hostex's (a price is a whole number).
+    assert step == {"hospitable": Decimal("0.01"), "hostex": Decimal(1)}.get(h.name)
     assert len(router.calls) == asked, "known from the reading of the calendar"
 
 
@@ -49,7 +50,7 @@ def test_the_dry_run_refuses_only_what_the_backend_cannot_write(h: Harness, rout
     h.calendar(router)
     backend = h.backend()
     store = Store(":memory:")
-    if h.name != "hospitable":
+    if h.name not in ("hospitable", "hostex"):
         plan = prices.make_plan(backend, store, THIRDS, today=date(2026, 12, 2))
         assert plan.dates_changed == 7 and plan.rows[0].new_price == Decimal("133.333")
         return

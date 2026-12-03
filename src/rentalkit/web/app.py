@@ -67,6 +67,7 @@ from ..services import (
     saved_periods,
 )
 from ..services import guests as guest_service
+from ..services import money as money_service
 from ..services import sync as sync_service
 from ..services.documents import Vault
 from ..store import IN_USE, MAX_REFUSALS, Store, database_in_use, not_kept
@@ -1274,6 +1275,16 @@ def create_app(state: WebState) -> FastAPI:
     @app.get("/guests/{key}", dependencies=auth)
     def guest_page(request: Request, key: str, store: Store = Depends(get_store)) -> Response:
         return render(request, "guest.html", **guest_context(store, key))
+
+    @app.get("/money/{key}", dependencies=auth)
+    def money_page(request: Request, key: str, store: Store = Depends(get_store)) -> Response:
+        """The money of one stay, from what is stored: no platform is asked."""
+        reservation = reservations.resolve(store, key, state.backend.name)
+        return render(
+            request, "money.html", reservation=reservation,
+            counts=reservations.stay_counts(store, [reservation],
+                                            state.backend.name)[reservation.key],
+            money=money_service.stay_money(store, state.backend, reservation))
 
     @app.post("/guests/{key}/scan", dependencies=write)
     def guest_scan(request: Request, key: str, store: Store = Depends(get_store)) -> Response:

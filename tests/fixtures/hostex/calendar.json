@@ -1,0 +1,92 @@
+{
+  "request_id": "RTSYNTHETIC0001",
+  "error_code": 200,
+  "error_msg": "Done.",
+  "data": {
+    "listings": [
+      {
+        "channel_type": "airbnb",
+        "listing_id": "900100",
+        "calendar": [
+          {
+            "date": "2027-01-01",
+            "price": 150,
+            "inventory": 1,
+            "restrictions": {
+              "closed_on_arrival": false,
+              "closed_on_departure": false,
+              "min_stay_on_arrival": 2,
+              "max_stay_on_arrival": 30
+            }
+          },
+          {
+            "date": "2027-01-02",
+            "price": 150,
+            "inventory": 1,
+            "restrictions": {
+              "closed_on_arrival": false,
+              "closed_on_departure": false,
+              "min_stay_on_arrival": 2,
+              "max_stay_on_arrival": 30
+            }
+          },
+          {
+            "date": "2027-01-03",
+            "price": 150,
+            "inventory": 1,
+            "restrictions": {
+              "closed_on_arrival": false,
+              "closed_on_departure": false,
+              "min_stay_on_arrival": 2,
+              "max_stay_on_arrival": 30
+            }
+          },
+          {
+            "date": "2027-01-04",
+            "price": 150,
+            "inventory": 1,
+            "restrictions": {
+              "closed_on_arrival": false,
+              "closed_on_departure": false,
+              "min_stay_on_arrival": 2,
+              "max_stay_on_arrival": 30
+            }
+          },
+          {
+            "date": "2027-01-05",
+            "price": 150,
+            "inventory": 1,
+            "restrictions": {
+              "closed_on_arrival": false,
+              "closed_on_departure": false,
+              "min_stay_on_arrival": 2,
+              "max_stay_on_arrival": 30
+            }
+          },
+          {
+            "date": "2027-01-06",
+            "price": 180,
+            "inventory": 0,
+            "restrictions": {
+              "closed_on_arrival": false,
+              "closed_on_departure": false,
+              "min_stay_on_arrival": 3,
+              "max_stay_on_arrival": 30
+            }
+          },
+          {
+            "date": "2027-01-07",
+            "price": 180,
+            "inventory": 0,
+            "restrictions": {
+              "closed_on_arrival": false,
+              "closed_on_departure": false,
+              "min_stay_on_arrival": 3,
+              "max_stay_on_arrival": 30
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

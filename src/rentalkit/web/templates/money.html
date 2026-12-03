@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Money · {{ reservation.guest_name or reservation.key }} · rentalkit{% endblock %}
+{% block content %}
+{% set tab = "money" %}
+{% include "_stay_header.html" %}
+{# One side of the money: a heading for each group with its amount, the parts the
+   platform names under it, and the total of the side as the last row. #}
+{% macro side(title, s) %}
+<section class="panel money">
+  <h2>{{ title }}</h2>
+  <table>
+    <tbody>
+    {% for group in s.groups %}
+    <tr class="group"><td class="wrap">{{ group.title }}</td><td class="num">{{ group.total | money or "—" }}</td></tr>
+    {% for label, amount in group.parts %}
+    <tr class="part"><td class="wrap">{{ label or "—" }}</td><td class="num">{{ amount | money }}</td></tr>
+    {% endfor %}
+    {% endfor %}
+    <tr class="total"><td class="wrap">{{ s.total_label }} ({{ money.currency }})</td><td class="num">{{ s.total | money or "—" }}</td></tr>
+    </tbody>
+  </table>
+</section>
+{% endmacro %}
+{% if money.host or money.guest %}
+<div class="tiles">
+  {% if money.guest and money.guest.total is not none %}<div class="tile"><div class="n">{{ money.guest.total | money }}</div><div class="l">the guest paid, {{ money.currency }}</div></div>{% endif %}
+  {% if money.host and money.host.total is not none %}<div class="tile"><div class="n">{{ money.host.total | money }}</div><div class="l">left for you, {{ money.currency }}</div></div>{% endif %}
+  {% if money.per_night is not none %}<div class="tile"><div class="n">{{ money.per_night | money }}</div><div class="l">left for you a night, {{ money.currency }} · {{ money.nights }} night(s)</div></div>{% endif %}
+</div>
+<div class="grid">
+  {% if money.host %}{{ side("What is left for you", money.host) }}{% endif %}
+  {% if money.guest %}{{ side("What the guest paid", money.guest) }}{% endif %}
+</div>
+{% endif %}
+{% if money.payments %}
+<section class="panel money">
+  <h2>{{ money.payments.title }}</h2>
+  <table>
+    <tbody>
+    {% for label, amount in money.payments.parts %}
+    <tr class="part"><td class="wrap">{{ label or "—" }}</td><td class="num">{{ amount | money }}</td></tr>
+    {% endfor %}
+    <tr class="total"><td class="wrap">Received ({{ money.currency }})</td><td class="num">{{ money.payments.total | money }}</td></tr>
+    </tbody>
+  </table>
+  <p class="muted">Money received against the charges. It is not part of the sums above.</p>
+</section>
+{% endif %}
+{% for note in money.notes %}<p class="muted">{{ note }}</p>{% endfor %}
+<p class="muted">As stored at the last sync; nothing is asked of the platform to show this page. The year and the month of all stays are on the page <a href="/ledger">Ledger</a>.</p>
+{% endblock %}

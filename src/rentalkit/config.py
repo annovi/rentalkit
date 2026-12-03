@@ -24,8 +24,8 @@ from .countries import to_alpha3
 from .errors import ConfigError
 from .models import PRICE_FILE_FIELDS
 
-BackendName = Literal["beds24", "hospitable", "smoobu"]
-BACKENDS: tuple[str, ...] = ("beds24", "hospitable", "smoobu")
+BackendName = Literal["beds24", "hospitable", "hostex", "smoobu"]
+BACKENDS: tuple[str, ...] = ("beds24", "hospitable", "hostex", "smoobu")
 DEFAULT_CONFIG_PATH = "~/.config/rentalkit/config.toml"
 
 # Folders that are (or are commonly) synced to a cloud service on macOS.
@@ -41,7 +41,7 @@ _CLOUD_HINTS = (
 )
 
 DEFAULT_CONFIG_TOML = """\
-backend = "beds24"            # beds24 | hospitable | smoobu
+backend = "beds24"            # beds24 | hospitable | hostex | smoobu
 property_timezone = "UTC"     # IANA name of the property's timezone, e.g. Europe/Paris
 currency = "EUR"
 docs_dir = "~/RentalDocs"
@@ -87,6 +87,13 @@ price_slot = "price1"
 
 [hospitable]
 property_uuid = ""
+
+[hostex]
+property_id = 0
+channel = "airbnb"            # the channel whose listing of the property holds the calendar
+                              # that is read and written (as Hostex names it: airbnb,
+                              # booking.com, vrbo, ...)
+listing_id = ""               # only when the property has several listings on that channel
 
 [smoobu]
 apartment_id = 0
@@ -171,6 +178,23 @@ class Beds24Config(BaseModel):
 class HospitableConfig(BaseModel):
     property_uuid: str = ""
     base_url: str = "https://public.api.hospitable.com/v2"
+
+
+class HostexConfig(BaseModel):
+    property_id: int = 0
+    # Hostex keeps a calendar for each listing of a property on a channel, not for the
+    # property: this names the one that is read and written.
+    channel: str = "airbnb"
+    listing_id: str = ""  # only when the property has several listings on that channel
+    base_url: str = "https://api.hostex.io/v3"
+
+    @field_validator("channel")
+    @classmethod
+    def _channel(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not value:
+            raise ValueError("channel must name a channel, for example airbnb")
+        return value
 
 
 class SmoobuConfig(BaseModel):
@@ -325,6 +349,7 @@ class Config(BaseModel):
     cleaning: CleaningConfig = Field(default_factory=CleaningConfig)
     beds24: Beds24Config = Field(default_factory=Beds24Config)
     hospitable: HospitableConfig = Field(default_factory=HospitableConfig)
+    hostex: HostexConfig = Field(default_factory=HostexConfig)
     smoobu: SmoobuConfig = Field(default_factory=SmoobuConfig)
 
     @field_validator("docs_dir", "db_path", "templates_dir", "exports_dir", "ocr_data_dir")

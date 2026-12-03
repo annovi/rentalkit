@@ -164,6 +164,58 @@ class ListsInvoices(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class MoneyGroup:
+    """One heading of a money breakdown: its amount, and the parts the platform names
+    under it as (label, amount). A group can have a total and no parts."""
+
+    title: str
+    total: Decimal | None
+    parts: tuple[tuple[str, Decimal], ...] = ()
+
+
+@dataclass(frozen=True)
+class MoneySide:
+    """The money of a stay seen from one side: what the guest was charged, or what is
+    left for the host."""
+
+    total_label: str
+    total: Decimal | None
+    groups: tuple[MoneyGroup, ...] = ()
+
+
+@dataclass(frozen=True)
+class MoneyDetails:
+    """The money of a stay as the platform breaks it down. A side it does not give is
+    None."""
+
+    currency: str
+    host: MoneySide | None = None
+    guest: MoneySide | None = None
+
+
+@runtime_checkable
+class ListsMoneyDetails(Protocol):
+    """Optional, next to `RentalBackend`: a backend whose reservation listing says how
+    the money of a stay is made up beyond the money lines: what the guest was charged,
+    and the price of each night. Today: Hospitable."""
+
+    def money_details(self, reservation: Reservation) -> MoneyDetails | None:
+        """The breakdown of a reservation of this backend, from what the listing
+        returned for it (`Reservation.raw`) and with no further call. None when the
+        listing gave no money."""
+        ...
+
+
+def money_details(backend: RentalBackend | None, reservation: Reservation) -> MoneyDetails | None:
+    """The breakdown the listing gave for a reservation. None for a backend that has no
+    such way, for a reservation another backend listed, and when the listing gave no
+    money. No platform is asked."""
+    if not isinstance(backend, ListsMoneyDetails) or reservation.backend != backend.name:
+        return None
+    return backend.money_details(reservation)
+
+
 def invoice_from_listing(backend: RentalBackend, reservation: Reservation) -> list[InvoiceLine]:
     """The money lines the listing already gave for a reservation. Empty for a backend
     that has no such way, for a reservation another backend listed, and when the

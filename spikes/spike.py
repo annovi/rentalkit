@@ -109,6 +109,23 @@ def raw(backend: Any, what: str, rid: str = "", **extra: Any) -> Any:
         }
         path, params = calls[what]
         return backend.client.call("GET", path, params=params)
+    if name == "hostex":
+        if what == "calendar":
+            # A reading that Hostex takes as POST; the body carries its filters.
+            return backend.client.call("POST", "/listings/calendar", json={
+                "start_date": extra.get("start"), "end_date": extra.get("end"),
+                "listings": [{"channel_type": backend._cfg.channel,
+                              "listing_id": backend._listing()}]})
+        if what == "messages":
+            conversation = backend._conversation(rid)
+            if conversation is None:
+                raise SystemExit(f"hostex names no conversation for {rid}")
+            return backend.client.call("GET", f"/conversations/{conversation}")
+        one = ("/reservations", {"reservation_code": rid})
+        calls = {"booking": one, "invoice": one, "units": ("/properties", {}),
+                 "auth": ("/properties", {"limit": 1})}
+        path, params = calls[what]
+        return backend.client.call("GET", path, params=params)
     if name == "smoobu":
         calls = {
             "booking": (f"/api/reservations/{rid}", []),

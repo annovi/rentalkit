@@ -1,0 +1,27 @@
+{
+  "request_id": "RTSYNTHETIC0001",
+  "error_code": 200,
+  "error_msg": "Done.",
+  "data": {
+    "properties": [
+      {
+        "id": 4004,
+        "title": "Synthetic House / Apartment",
+        "channels": [
+          {
+            "channel_type": "airbnb",
+            "listing_id": "900100",
+            "currency": "EUR"
+          },
+          {
+            "channel_type": "booking.com",
+            "listing_id": "55-66",
+            "currency": "EUR"
+          }
+        ],
+        "address": "1 Example Street"
+      }
+    ],
+    "total": 1
+  }
+}

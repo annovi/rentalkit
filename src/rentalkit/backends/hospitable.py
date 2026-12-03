@@ -62,7 +62,14 @@ from ..models import (
     Unit,
 )
 from ..secrets import HOSPITABLE_PAT, SecretStore
-from .base import CalendarDefaults, Capabilities, CredentialField
+from .base import (
+    CalendarDefaults,
+    Capabilities,
+    CredentialField,
+    MoneyDetails,
+    MoneyGroup,
+    MoneySide,
+)
 from .http import MAY_NOT_READ, STORE_NEW, ApiClient, Window, _default_retry_after
 from .util import chunks, classify_line, daterange, dec, parse_date, parse_dt, to_int
 
@@ -810,6 +817,65 @@ class HospitableBackend:
         if isinstance(total, dict) and str(total.get("currency") or currency) != currency:
             return None
         return _minor(total, currency)
+
+    def money_details(self, reservation: Reservation) -> MoneyDetails | None:
+        """How the money of a reservation is made up, from the `financials` the listing
+        returned for it: the host side with the price of each night, and what the guest
+        was charged. No call is made. None when the listing carried no financials."""
+        financials = reservation.raw.get("financials")
+        if not isinstance(financials, dict):
+            return None
+        currency = str(financials.get("currency") or self._currency)
+
+        def amount(value: Any) -> Decimal | None:
+            if isinstance(value, dict) and str(value.get("currency") or currency) != currency:
+                return None
+            return _minor(value, currency)
+
+        def parts(found: Any) -> tuple[tuple[str, Decimal], ...]:
+            items = found if isinstance(found, list) else []
+            return tuple((str(item.get("label") or ""), value) for item in items
+                         if isinstance(item, dict) and (value := amount(item)) is not None)
+
+        def listed(title: str, found: Any) -> MoneyGroup | None:
+            items = parts(found)
+            if not items:
+                return None
+            return MoneyGroup(title, sum((value for _, value in items), Decimal(0)), items)
+
+        def side(given: Any, total_label: str, total_key: str,
+                 accommodation: MoneyGroup | None, names: tuple[tuple[str, str], ...],
+                 ) -> MoneySide | None:
+            if not isinstance(given, dict):
+                return None
+            groups = [accommodation, *(listed(title, given.get(key)) for title, key in names)]
+            total = amount(given.get(total_key))
+            kept = tuple(group for group in groups if group is not None)
+            return MoneySide(total_label, total, kept) if kept or total is not None else None
+
+        def accommodation(given: Any, nights: Any = None) -> MoneyGroup | None:
+            item = given.get("accommodation") if isinstance(given, dict) else None
+            total = amount(item)
+            below = parts(nights)
+            label = str(item.get("label") or "") if isinstance(item, dict) else ""
+            if not below and total is not None and label.lower() not in ("", "accommodation"):
+                below = ((label, total),)  # how it is worked out: "152.00 x 4 nights"
+            return MoneyGroup("Accommodation", total, below) \
+                if total is not None or below else None
+
+        host, guest = financials.get("host"), financials.get("guest")
+        nights = host.get("accommodation_breakdown") if isinstance(host, dict) else None
+        details = MoneyDetails(
+            currency=currency,
+            host=side(host, "Net revenue", "revenue", accommodation(host, nights), (
+                ("Guest fees", "guest_fees"), ("Discounts", "discounts"),
+                ("Host fees", "host_fees"), ("Adjustments", "adjustments"),
+                ("Taxes", "taxes"))),
+            guest=side(guest, "Total price", "total_price", accommodation(guest), (
+                ("Fees", "fees"), ("Discounts", "discounts"),
+                ("Adjustments", "adjustments"), ("Taxes", "taxes"))),
+        )
+        return details if details.host or details.guest else None
 
     def _invoice_lines(self, financials: Any) -> list[InvoiceLine]:
         """The host side of a `financials` object as money lines. One reading for the

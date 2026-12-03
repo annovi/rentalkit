@@ -1,7 +1,7 @@
 """One harness per backend: builds the adapter and mocks its HTTP API with synthetic data.
 
-The contract tests only talk to the harness, so the same assertions run against all
-three adapters.
+The contract tests only talk to the harness, so the same assertions run against every
+adapter.
 """
 
 from __future__ import annotations
@@ -14,11 +14,12 @@ from typing import Any
 import httpx
 import respx
 
-from rentalkit.config import Beds24Config, HospitableConfig, SmoobuConfig
+from rentalkit.config import Beds24Config, HospitableConfig, HostexConfig, SmoobuConfig
 from rentalkit.secrets import (
     BEDS24_REFRESH,
     BEDS24_TOKEN,
     HOSPITABLE_PAT,
+    HOSTEX_TOKEN,
     SMOOBU_KEY,
     SMOOBU_SECRET,
     MemorySecrets,
@@ -39,6 +40,7 @@ class Harness:
     name: str
     r1_id: str  # backend id of the synthetic reservation HMSYNTH001
     secret_values: list[str]  # must never show up in logs
+    whole_prices = False  # the platform takes whole amounts only
 
     def __init__(self) -> None:
         self.sleeps: list[float] = []
@@ -228,6 +230,99 @@ class HospitableHarness(Harness):
             return_value=ok("hospitable", "reservation_financials.json"))
 
 
+def envelope(data: Any = None, *, code: int = 200, msg: str = "Done.") -> httpx.Response:
+    """A Hostex answer: always HTTP 200, the outcome in `error_code`."""
+    body: dict[str, Any] = {"request_id": "RTSYNTHETIC0001", "error_code": code, "error_msg": msg}
+    if data is not None:
+        body["data"] = data
+    return httpx.Response(200, json=body)
+
+
+class HostexHarness(Harness):
+    name = "hostex"
+    r1_id = "0-7700001-synth1"
+    base = "https://api.hostex.io/v3"
+    prop = 4004
+    listing = "900100"
+    conversation = "conv-synth-1"
+    secret_values = ["synthetic-hostex-token"]
+    whole_prices = True
+
+    def seed_credentials(self) -> None:
+        self.secrets.set(HOSTEX_TOKEN, "synthetic-hostex-token")
+
+    def backend(self, **kwargs: Any) -> Any:
+        from datetime import date
+
+        from rentalkit.backends.hostex import HostexBackend
+
+        kwargs.setdefault("today", lambda: date(2026, 12, 2))
+        config = kwargs.pop("config", None) or HostexConfig(property_id=self.prop)
+        backend = HostexBackend(config, currency="EUR", secrets=self.secrets,
+                                sleep=self.sleeps.append, **kwargs)
+        backend.page_size = 2  # the fixtures hold two reservations a page
+        return backend
+
+    def auth(self, router, *, accepted=True):
+        response = ok("hostex", "properties.json") if accepted else envelope(
+            code=401, msg="Invalid access token")
+        return router.get(f"{self.base}/properties").mock(return_value=response)
+
+    def units(self, router):
+        return router.get(f"{self.base}/properties").mock(
+            return_value=ok("hostex", "properties.json"))
+
+    def reservation_pages(self):
+        return [ok("hostex", "reservations_p1.json"), ok("hostex", "reservations_p2.json")]
+
+    def reservations(self, router, responses=None):
+        return router.get(f"{self.base}/reservations").mock(
+            side_effect=responses or self.reservation_pages())
+
+    def calendar(self, router):
+        self.units(router)  # the listing whose calendar it is
+        return router.post(f"{self.base}/listings/calendar").mock(
+            return_value=ok("hostex", "calendar.json"))
+
+    def price_write(self, router, *, fail=False):
+        self.units(router)
+        router.post(f"{self.base}/listings/restrictions").mock(return_value=envelope())
+        response = envelope(code=422, msg="The prices.0.price field must be an integer.") \
+            if fail else envelope()
+        return router.post(f"{self.base}/listings/prices").mock(return_value=response)
+
+    def sent_prices(self, route):
+        sent: dict[str, float] = {}
+        for call in route.calls:
+            payload = json.loads(call.request.content)
+            assert (payload["channel_type"], payload["listing_id"]) == ("airbnb", self.listing)
+            for entry in payload["prices"]:
+                assert isinstance(entry["price"], int)  # whole units, not cents
+                sent.update(_expand(entry["start_date"], entry["end_date"], entry["price"]))
+        return sent
+
+    def one_reservation(self, router):
+        """The reservation asked for by its code: where its conversation is named."""
+        return router.get(f"{self.base}/reservations").mock(
+            return_value=ok("hostex", "reservation.json"))
+
+    def messages(self, router):
+        self.one_reservation(router)
+        return router.get(f"{self.base}/conversations/{self.conversation}").mock(
+            return_value=ok("hostex", "conversation.json"))
+
+    def send(self, router):
+        self.one_reservation(router)
+        return router.post(f"{self.base}/conversations/{self.conversation}").mock(
+            return_value=envelope())
+
+    def sent_body(self, route):
+        return json.loads(route.calls.last.request.content)["message"]
+
+    def invoice(self, router):
+        return self.one_reservation(router)
+
+
 class SmoobuHarness(Harness):
     name = "smoobu"
     r1_id = "880001"
@@ -302,5 +397,6 @@ class SmoobuHarness(Harness):
 HARNESSES: dict[str, type[Harness]] = {
     "beds24": Beds24Harness,
     "hospitable": HospitableHarness,
+    "hostex": HostexHarness,
     "smoobu": SmoobuHarness,
 }

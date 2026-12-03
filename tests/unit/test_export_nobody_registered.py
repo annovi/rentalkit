@@ -146,12 +146,12 @@ def test_the_readme_names_the_platforms_that_give_no_country_for_a_booking() -> 
     and only a platform that gives one has it. The README says which do not."""
     gives = {name: build_backend(Config(), MemorySecrets(), name).capabilities().guest_country
              for name in BACKENDS}
-    assert gives == {"beds24": True, "hospitable": False, "smoobu": False}
+    assert gives == {"beds24": True, "hospitable": False, "hostex": True, "smoobu": False}
     readme = flat((ROOT / "README.md").read_text(encoding="utf-8"))
     assert ("When nobody is registered for a stay, the booking's country is used for everybody "
-            "and the count is shown as assumed. Only Beds24 gives a booking's country: with "
+            "and the count is shown as assumed. Beds24 and Hostex give a booking's country: with "
             "Hospitable and Smoobu such a stay is left out until a guest or a head count is "
             "registered.") in readme
-    assert "| Guest country | Yes | No | No |" in readme
+    assert "| Guest country | Yes | No | Yes (of the guest who booked) | No |" in readme
     assert ("`export run` names the command for it when such a file leaves out a stay with "
             "nobody registered.") in readme

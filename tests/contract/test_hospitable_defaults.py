@@ -252,8 +252,8 @@ def test_without_a_token_or_a_property_nothing_is_guessed(router) -> None:
 def test_which_platforms_have_defaults() -> None:
     has = {name: HARNESSES[name]().backend().capabilities().calendar_defaults
            for name in HARNESSES}
-    assert has == {"beds24": False, "hospitable": True, "smoobu": False}
-    for name in ("beds24", "smoobu"):
+    assert has == {"beds24": False, "hospitable": True, "hostex": False, "smoobu": False}
+    for name in ("beds24", "hostex", "smoobu"):
         with pytest.raises(NotSupportedError, match=f"default prices.*not supported by {name}"):
             HARNESSES[name]().backend().calendar_defaults()
     note = HARNESSES["hospitable"]().backend().capabilities().notes["calendar_defaults"]

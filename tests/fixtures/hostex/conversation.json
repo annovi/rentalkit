@@ -1,0 +1,65 @@
+{
+  "request_id": "RTSYNTHETIC0001",
+  "error_code": 200,
+  "error_msg": "Done.",
+  "data": {
+    "id": "conv-synth-1",
+    "channel_type": "airbnb",
+    "guest": {
+      "name": "Ada Example",
+      "phone": "",
+      "email": ""
+    },
+    "activities": [
+      {
+        "activity_type": "reservation",
+        "reservation_code": "0-7700001-synth1",
+        "check_in_date": "2027-03-10",
+        "check_out_date": "2027-03-14",
+        "listing_id": "900100",
+        "property": {
+          "id": 4004,
+          "title": "Synthetic House / Apartment",
+          "cover_url": null,
+          "room_type": null
+        }
+      }
+    ],
+    "note": "",
+    "messages": [
+      {
+        "id": "msg-synth-1",
+        "sender_role": "guest",
+        "sender_name": null,
+        "sources": [],
+        "display_type": "Text",
+        "content": "Hello, we arrive at 15:00",
+        "attachment": null,
+        "created_at": "2027-03-01T10:00:00+00:00"
+      },
+      {
+        "id": "msg-synth-2",
+        "sender_role": "host",
+        "sender_name": "Host Account",
+        "sources": [],
+        "display_type": "Text",
+        "content": "Great, see you then",
+        "attachment": null,
+        "created_at": "2027-03-01T10:05:00+00:00"
+      },
+      {
+        "id": "msg-synth-3",
+        "sender_role": "guest",
+        "sender_name": null,
+        "sources": [],
+        "display_type": "FileAttachment",
+        "content": "Here is my ID",
+        "attachment": {
+          "type": "image",
+          "url": "https://files.example.invalid/synthetic/id.png"
+        },
+        "created_at": "2027-03-01T10:07:00+00:00"
+      }
+    ]
+  }
+}

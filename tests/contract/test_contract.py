@@ -134,13 +134,16 @@ def test_set_prices_sends_the_right_dates_and_money_unit(h: Harness, router) -> 
     route = h.price_write(router)
     backend = h.backend()
     min_stay = 3 if backend.capabilities().set_min_stay else None
+    # A platform that takes whole amounts only is given one.
+    price = Decimal("166") if h.whole_prices else Decimal("165.50")
     backend.set_prices([
-        PriceRange(start=date(2027, 1, 1), end=date(2027, 1, 3), price=Decimal("165.50"),
+        PriceRange(start=date(2027, 1, 1), end=date(2027, 1, 3), price=price,
                    min_stay=min_stay),
         PriceRange(start=date(2027, 2, 10), end=date(2027, 2, 10), price=Decimal("200")),
     ])
     assert h.sent_prices(route) == {
-        "2027-01-01": 165.5, "2027-01-02": 165.5, "2027-01-03": 165.5, "2027-02-10": 200,
+        "2027-01-01": float(price), "2027-01-02": float(price), "2027-01-03": float(price),
+        "2027-02-10": 200,
     }
 
 

@@ -47,7 +47,7 @@ _NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
 
 REDACTED_HEADERS = frozenset(
     {"token", "refreshtoken", "code", "authorization", "x-api-key", "x-signature", "api-key",
-     "cookie", "set-cookie"}
+     "hostex-access-token", "cookie", "set-cookie"}
 )
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 MAX_DOWNLOAD_REDIRECTS = 5
@@ -167,11 +167,18 @@ class ApiClient:
         rate_limit_parser: Callable[[httpx.Headers], RateLimitInfo | None] | None = None,
         retry_after: Callable[[httpx.Response], float | None] | None = None,
         retry_statuses: frozenset[int] | None = None,
+        body_status: Callable[[httpx.Response], int | None] | None = None,
     ) -> None:
         """`retry_statuses`: the answers to a read that mean "try again"; by default
-        every 5xx. A platform that reports a wrong request as a 500 names its own."""
+        every 5xx. A platform that reports a wrong request as a 500 names its own.
+
+        `body_status`: for a platform that answers every request with HTTP 200 and says
+        in the body what became of it: the status the answer stands for, or None where
+        the HTTP status is the one. From there on the answer is treated as if it had
+        come with that status (waiting on 429, trying a reading again, the errors)."""
         self.backend = backend
         self._retry_statuses = retry_statuses
+        self._body_status = body_status
         self.rate_limit: RateLimitInfo | None = None
         self.last_headers: dict[str, str] = {}
         self._max_retries = max_retries
@@ -235,6 +242,10 @@ class ApiClient:
                     f"{problem}. The request had been sent and may have been carried out: "
                     f"look on {self.backend} before you repeat it."
                 ) from exc
+            if self._body_status is not None:
+                stands_for = self._body_status(response)
+                if stands_for is not None:
+                    response.status_code = stands_for
             self._note(response, method, path)
             if response.status_code == 429:
                 if not patient:
@@ -388,7 +399,7 @@ def _error_text(response: httpx.Response) -> str:
                  for text in texts if isinstance(text, str) and text]
         if found:
             return f" ({'; '.join(found)[:200]})"
-    for key in ("error", "detail", "message", "reason_phrase", "title"):
+    for key in ("error", "detail", "message", "reason_phrase", "title", "error_msg"):
         value = body.get(key)
         if isinstance(value, str) and value:
             return f" ({value[:200]})"

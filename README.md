@@ -8,6 +8,7 @@ puts the same commands on top of whichever one you use:
 |---------|--------|
 | Beds24 (API V2) | Follows the published API description. Tested against mocks only. |
 | Hospitable (Public API v2) | Follows the published API description (as of December 2026). Tested against mocks only. |
+| Hostex (OpenAPI v3) | Follows the published API reference (as of December 2026). Tested against mocks only. |
 | Smoobu | Follows the vendor's API documentation. Tested against mocks only. |
 
 "Tested against mocks only" means: the tests in this repository never talk to a real
@@ -218,7 +219,7 @@ uv run rentalkit config show
 `RENTALKIT_CONFIG` overrides the path. The file holds no secrets.
 
 ```toml
-backend = "beds24"            # beds24 | hospitable | smoobu
+backend = "beds24"            # beds24 | hospitable | hostex | smoobu
 property_timezone = "UTC"     # IANA name of the property's timezone, e.g. Europe/Paris
 currency = "EUR"
 docs_dir = "~/RentalDocs"     # encrypted guest documents; keep it off cloud-synced folders
@@ -268,6 +269,12 @@ price_slot = "price1"         # the slot the Airbnb connection reads
 [hospitable]
 property_uuid = ""
 
+[hostex]
+property_id = 0
+channel = "airbnb"            # the channel whose listing holds the calendar that is read
+                              # and written, as Hostex names it (airbnb, booking.com, ...)
+listing_id = ""               # only when the property has several listings on that channel
+
 [smoobu]
 apartment_id = 0
 ```
@@ -289,8 +296,8 @@ keychain (through `keyring`) and nowhere else. Never paste them into files or ch
 
 `auth status` asks the platform whether it accepts the credential. Beds24 also reports
 the scopes of the token, when it expires and the credits left; Smoobu the requests left.
-For Hospitable the check shows nothing more than that the token is accepted: it reads the
-list of properties, so it cannot tell whether the token may write. A write the token may
+For Hospitable and Hostex the check shows nothing more than that the token is accepted: it
+reads the list of properties, so it cannot tell whether the token may write. A write the token may
 not make is refused when it is tried, and the message then says that the token is
 accepted but may not do this. A credential that is not accepted, and a token that may
 not do what was asked, are both replaced by a new one, stored with `rentalkit auth setup`.
@@ -299,6 +306,7 @@ not do what was asked, are both replaced by a new one, stored with `rentalkit au
 |---------|----------------------|
 | Beds24 | A daily price on the room connected to Airbnb, then an **invite code** (Settings > Marketplace > API, valid 24 hours) with scopes `all:bookings`, `all:bookings-personal`, `all:bookings-financial`, `all:inventory`, `read:properties`. Refresh tokens expire after 30 days unused, so run a sync at least monthly. |
 | Hospitable | A paid plan and a **Personal Access Token** with read and write (Apps > API access > Access tokens). A token that is limited to certain network addresses works only from a machine that has one of them. |
+| Hostex | A plan with API access (Hostex names its Pro edition) and an **access token** (Host Portal > OpenAPI settings > Add new) with its write permission left on. The token does not expire. A token that may only read becomes one that may write with a switch on that page; nothing has to be stored again. |
 | Smoobu | A paid plan and an **API key and secret** (Settings > Advanced > API Keys) with the option *Guest Data (PII)* ticked. The secret is shown only once. Keys unused for 90 days are switched off. |
 
 A paid plan gives you the credential, not a verified adapter: run the
@@ -464,7 +472,7 @@ nothing. For every saved period it says how many of its nights do not show its p
 (or its minimum stay, where the calendar shows one), the first such night, and what
 they show instead. Then come the other prices: the nights outside every saved period
 that cost neither the ordinary price of a night nor the one of the weekend. Hospitable
-says these two prices itself; for Beds24 and Smoobu give them with `--base` and
+says these two prices itself; for Beds24, Hostex and Smoobu give them with `--base` and
 `--weekend-base`. When Hospitable does not give them, a note says so. Without an
 ordinary price every night outside the saved periods is listed, a note says so, and
 `adopt --other` is refused.
@@ -515,7 +523,7 @@ record, and then the periods are taken off the list. When the write fails, the p
 stay on the list. When the calendar already shows the ordinary price on every night,
 nothing is written and `--apply` takes the periods off the list.
 
-- The price written is `--price` (and `--weekend-price` for the nights of Friday and Saturday) when given; they must be inside the guard rails. With `--price` alone every night gets that price. Otherwise it is what the platform says a night costs when no price is set for it, and its weekend rate for Friday and Saturday where it has one. Hospitable says both; for Beds24 and Smoobu `--price` is needed.
+- The price written is `--price` (and `--weekend-price` for the nights of Friday and Saturday) when given; they must be inside the guard rails. With `--price` alone every night gets that price. Otherwise it is what the platform says a night costs when no price is set for it, and its weekend rate for Friday and Saturday where it has one. Hospitable says both; for Beds24, Hostex and Smoobu `--price` is needed.
 - A period that lies wholly in the past cannot be removed: there is nothing to change in the calendar. `forget` takes it off the list.
 - `forget` takes periods off the list and does not touch the calendar: the prices on their nights stay as they are there.
 
@@ -525,7 +533,7 @@ what is not:
 
 - `remove` writes a minimum stay only on the nights of periods that had one, and not with `--keep-min-stay`. It writes `--min-stay` when given, otherwise the default of the platform for the weekday of the night.
 - Hospitable says its default minimum stay, for each weekday, in the availability settings of the property, and which channels have a minimum stay of their own there. When a default is written and a channel has one of its own, a warning names the channel: the value written is the default, so look at the calendar of Hospitable afterwards. What such a channel shows after a write is not known here.
-- Beds24 and Smoobu do not say their default through the API as it is used here. `remove` then leaves the minimum stay of these nights as it is and says so; give the one to write with `--min-stay`.
+- Beds24, Hostex and Smoobu do not say their default through the API as it is used here. `remove` then leaves the minimum stay of these nights as it is and says so; give the one to write with `--min-stay`.
 - `check` compares the minimum stay of a period only on the nights where the calendar shows one.
 - When the weekend rate of the platform is written back, and its calendar of the coming eight weeks shows that rate on other nights than Friday and Saturday (or the nightly rate on those two), a warning says that the weekend nights of this platform differ from what is assumed here. Give `--price` and `--weekend-price` then, or look at the calendar afterwards.
 
@@ -719,6 +727,11 @@ With Beds24, its documentation says a picture from Airbnb stays available for an
 and that *Reload messages* in the Beds24 control panel fetches it again: press that
 for the booking, then download the conversation's pictures here within the hour.
 
+With Hostex, the identity pictures a guest uploads through the Hostex check-in guide, and
+those filed under a guest there, come with the reservation. They are listed as one entry
+at the top of the stay's conversation ("Identity documents uploaded through the Hostex
+check-in guide.") and are downloaded and filed like a picture sent in a message.
+
 ### Guest register
 
 Who stays: one record per guest, read from the stored documents or typed in. Records are
@@ -793,7 +806,7 @@ guest is registered and checked.
 Origins, for statistics: a guest counts under the nationality; a guest from
 `home_country` counts under the residence region you type (`--region`). When nobody is
 registered for a stay, the booking's country is used for everybody and the count is
-shown as assumed. Only Beds24 gives a booking's country: with Hospitable and Smoobu
+shown as assumed. Beds24 and Hostex give a booking's country: with Hospitable and Smoobu
 such a stay is left out until a guest or a head count is registered. When
 `home_country` is empty in the config, the *Guests* page and `guests list` use the
 country the installed export profiles are written for, if they agree on one, so they
@@ -1110,7 +1123,7 @@ period without a stay gives one sentence. `--year` with `--month`, `--from` with
 | `adults`, `children`, `infants`, `guests` | The reservation. `guests` is adults plus children. |
 | `registered` | How many guests are in the guest register for the stay. |
 | `documents` | How many documents are on file for the stay. |
-| `guest_paid` | What the guest paid in total, where Hospitable's listing names it. Blank with Beds24 and Smoobu. |
+| `guest_paid` | What the guest paid in total, where Hospitable's listing names it. Blank with Beds24, Hostex and Smoobu. |
 | `accommodation`, `cleaning_fee`, `other`, `taxes`, `platform_fee` | The sums of the stay's money lines of the kinds `accommodation`, `cleaning`, `other`, `tax` and `host_fee` (see [Invoices](#invoices)), with their signs. |
 | `payout` | The `payout` line. Where the platform gives none: the sum of the charge lines, and the row says "payout worked out from the lines". |
 | `cleaning_cost` | What the cleaner charged for the stay (see below). |
@@ -1141,7 +1154,8 @@ way, check with the platform that the payout was not taken back.
 of each stay, so a sync stores the lines of the confirmed stays it lists with no
 further request. The first time the ledger is read with Hospitable after an update, the
 confirmed stays stored before get their lines from the reservation data that is in the
-database already, again with no request. With Beds24 and Smoobu the money of a stay
+database already, again with no request. Hostex's listing carries the rate details of
+each stay and is read the same way. With Beds24 and Smoobu the money of a stay
 takes one request for each stay and is read only when you ask:
 `rentalkit ledger --refresh` asks the platform for the confirmed stays of the period
 that have no money lines, at most 50 stays in one run. It says how many it read, names
@@ -1456,8 +1470,20 @@ FastAPI with server-rendered pages:
 | Cleaning | The agreed fee in words; the lines of a month typed, pasted or read from a file or a picture into the text box, looked over and saved; who reads a picture and where it goes for that; the stored statements; a stored statement put back into the text box to be corrected; the check of a month and its download as CSV. |
 | Backend | Capabilities and credential status. |
 
-The pages of one stay (its conversation, its guests and documents) share a head with
-the stay's dates and two tabs, so you move between them without going back to a list.
+The pages of one stay (its conversation, its guests and documents, its money) share a
+head with the stay's dates and three tabs, so you move between them without going back to
+a list.
+
+The tab *Money* of a stay shows what the guest paid and what is left for you, each with
+its parts, and what is left for each night. With Hospitable both sides come from the
+financials its reservation listing carries: for you the accommodation with the price of
+each night, the guest fees, discounts, host fees, adjustments and taxes, down to the net
+revenue; for the guest the accommodation, fees, discounts, adjustments and taxes, down to
+the total price. With the other backends the platform does not say what the guest was
+charged: the page shows your side from the money lines stored for the stay (see
+[Ledger](#ledger)), grouped by their kind, with the payout the platform names or, where
+it names none, what the lines add up to. The page shows what was stored at the last sync
+and asks nothing of the platform; a stay without stored money says how to read it.
 On a laptop the places stand in a sidebar; on a phone the four daily ones stand in a bar
 at the bottom and the rest under *More*. Light and dark follow the device.
 
@@ -1592,14 +1618,17 @@ The container runs as a non-root user with a read-only filesystem and no capabil
 
 A full sync lists the reservations twice, once for the reservations themselves (12
 months back, 24 months ahead) and once for the conversations, each time in pages (100
-reservations a page with Hospitable and Smoobu). Then it makes one message call per
+reservations a page with Hospitable, Hostex and Smoobu). Then it makes one message call per
 booking whose stay touches the days from 30 days ago to two years ahead, one for each
 conversation outside those days that holds a reply of yours which the platform has not
 shown yet, and one more message call for each conversation that has a picture waiting
 from an earlier run (25 at most in one run).
 
 Beds24 allows 100 credits per 5 minutes and does not publish the cost per call, Smoobu
-allows 700 requests per minute. Hospitable allows two readings of one conversation and
+allows 700 requests per minute. Hostex allows 1,200 requests a minute for an account, 600
+a minute for one kind of request, 120 a minute for readings and writes of a listing's
+calendar, and for one conversation five messages in five seconds and ten in a minute.
+Hospitable allows two readings of one conversation and
 two messages to one reservation per minute, and fifty messages in five minutes over all
 reservations: a conversation read less than half a minute ago is not asked for again,
 a third reading of one conversation within a minute is not sent (the error says how many
@@ -1617,19 +1646,19 @@ be refused by the platform. Check the real cost with spike S5 before relying on 
 From the published API descriptions; update it after the spikes. `rentalkit backend
 info` prints the live version with notes.
 
-| Capability | Beds24 | Hospitable | Smoobu |
-|------------|--------|------------|--------|
-| Read reservations | Yes | Yes | Yes |
-| Read calendar prices | Yes | Yes | Yes |
-| Write prices | Yes | Yes (in the currency's smallest unit; applied in the background and checked for up to a minute; up to 1,095 days ahead) | Yes |
-| Write min stay | Yes | Yes (with the price) | Yes |
-| Base price and default min stay | No | Yes in the API description (the nightly and the weekend rate, published as beta; the default minimum stay by weekday, and which channels have one of their own); **not live-verified** | No |
-| Read messages | Yes | Yes (a conversation at most twice a minute; a third reading within the minute is not sent) | Yes |
-| Send text message | Yes (OTA bookings only) | Yes (two a minute per reservation; delivered in the background) | Yes |
-| Mark message read | Yes | No (kept locally) | No (kept locally) |
-| Guest attachments | Yes in the API spec, as content inside the message (a link is accepted too); **not live-verified** | Yes in the API description, as links on the message; it does not say how long a link works, so a download always follows a fresh reading of the conversation (pictures are downloaded, videos only listed); **not live-verified** | Not documented; treated as unsupported |
-| Invoice / financial data | Yes (invoice items on the booking; payments shown apart) | Yes (host side of the financials, discounts and adjustments included) | Partial (price elements) |
-| Guest country | Yes | No | No |
+| Capability | Beds24 | Hospitable | Hostex | Smoobu |
+| ------------ | -------- | ------------ | -------- | -------- |
+| Read reservations | Yes | Yes | Yes | Yes |
+| Read calendar prices | Yes | Yes | Yes (of one listing: the property's listing on the channel named in the config) | Yes |
+| Write prices | Yes | Yes (in the currency's smallest unit; applied in the background and checked for up to a minute; up to 1,095 days ahead) | Yes (whole amounts; to that one listing; applied in the background and checked for up to a minute; up to 1,095 days ahead) | Yes |
+| Write min stay | Yes | Yes (with the price) | Yes (as the minimum stay for an arrival on that day, in a second request) | Yes |
+| Base price and default min stay | No | Yes in the API description (the nightly and the weekend rate, published as beta; the default minimum stay by weekday, and which channels have one of their own); **not live-verified** | No | No |
+| Read messages | Yes | Yes (a conversation at most twice a minute; a third reading within the minute is not sent) | Yes (a conversation belongs to a guest, not to a stay) | Yes |
+| Send text message | Yes (OTA bookings only) | Yes (two a minute per reservation; delivered in the background) | Yes (nothing says whether the channel delivered it) | Yes |
+| Mark message read | Yes | No (kept locally) | No (kept locally) | No (kept locally) |
+| Guest attachments | Yes in the API spec, as content inside the message (a link is accepted too); **not live-verified** | Yes in the API description, as links on the message; it does not say how long a link works, so a download always follows a fresh reading of the conversation (pictures are downloaded, videos only listed); **not live-verified** | Yes in the API reference for the identity pictures of a reservation, as links; the shape of a file sent in a message is not published, a link found in it is used; **not live-verified** | Not documented; treated as unsupported |
+| Invoice / financial data | Yes (invoice items on the booking; payments shown apart) | Yes (host side of the financials, discounts and adjustments included) | Yes (the rate details of the reservation, the commission as a deduction; no payout is named) | Partial (price elements) |
+| Guest country | Yes | No | Yes (of the guest who booked) | No |
 
 A feature the active backend cannot do fails with a clear
 "`<feature>`: not supported by `<backend>`" message. Where attachments do not arrive,
@@ -1666,6 +1695,7 @@ Known open points:
 
 - **Beds24**: which field holds the Airbnb confirmation code (`apiReference` is assumed); whether attachment content really arrives and for how long; whether the calendar `to` date is inclusive; the format `modifiedFrom` expects; whether a booking asked for by its id is returned when its stay is over; the expected Airbnb payout needs Channel Manager > Airbnb > Invoice enabled.
 - **Hospitable**: whether the invoice lines of a reservation with a discount add up to the revenue; whether an amount in a currency without decimals arrives in whole units; how long after a calendar write the new prices show (the write test says); whether a message sent from here comes back with its reference; whether a message is first listed without the booking site's id and later with it; how long an attachment link works and whether it needs the token; whether a booking cancelled on the booking site shows as cancelled after the next sync (`reservations list --all`); whether a reservation in the state `unknown`, which the list cannot be asked for by name, is still listed; whether a token without write access is refused with HTTP 403; whether a guest who comes back shares one conversation over two reservations.
+- **Hostex**: whether the reservation list is complete without a total (a page that is not full is taken for the last); whether the commission in the rate details comes with a minus sign (it is counted as a deduction either way) and whether the details add up to what is paid out; what a file sent in a message looks like in `attachment` (its shape is not published); whether an answer of an automation other than HostGPT can be told from one the host wrote; how long after a price write the listing's calendar shows it, and what the calendar shows when the channel refuses it; whether `inventory` is 0 for a night that is booked or blocked; how long a picture link works; whether a message is in the conversation right after it was sent.
 - **Smoobu**: whether the `from`/`to` filters select stays that touch the window or arrivals in it; which field holds the time of a message; whether a sent message is taken as plain text; whether an attachment field exists; the `/api/rates` shapes.
 
 When a spike shows a different field name, the fix is in one file:
@@ -1727,7 +1757,8 @@ src/rentalkit/
                     CalendarDay, CleaningLine, CleaningStatement
   countries.py      ISO country codes
   store.py          SQLite cache + audit log + saved price periods
-  backends/         base.py (protocol, capabilities), factory.py, http.py, beds24.py, hospitable.py, smoobu.py
+  backends/         base.py (protocol, capabilities), factory.py, http.py, beds24.py, hospitable.py,
+                    hostex.py, smoobu.py
   services/         reservations, reports, prices, messages, documents, invoices, sync,
                     periods (price periods for another year), saved_periods (against the
                     calendar),
@@ -1739,7 +1770,7 @@ src/rentalkit/
   web/              FastAPI app, pages, stylesheet
 docs/examples/      example export profiles with invented codes, an example cleaning statement
 tests/
-  contract/         one suite run against all three adapters, HTTP mocked
+  contract/         one suite run against every adapter, HTTP mocked
   unit/             services, store, CLI, web
   live/             read-only smoke tests (--live)
   fixtures/         synthetic JSON only

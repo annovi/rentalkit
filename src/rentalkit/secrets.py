@@ -26,6 +26,7 @@ BEDS24_TOKEN = "beds24.token"
 HOSPITABLE_PAT = "hospitable.pat"
 SMOOBU_KEY = "smoobu.api_key"
 SMOOBU_SECRET = "smoobu.api_secret"
+HOSTEX_TOKEN = "hostex.access_token"
 DOCUMENTS_KEY = "documents.key"
 ANTHROPIC_KEY = "anthropic.api_key"
 

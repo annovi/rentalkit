@@ -39,10 +39,10 @@ def listed_with(financials: object) -> Reservation:
         departure=date(2027, 3, 14), raw={"financials": financials})
 
 
-def test_only_hospitable_reads_money_from_its_listing() -> None:
+def test_which_backends_read_money_from_their_listing() -> None:
     assert {name: isinstance(make().backend(), ListsInvoices)
             for name, make in HARNESSES.items()} == {
-        "beds24": False, "hospitable": True, "smoobu": False}
+        "beds24": False, "hospitable": True, "hostex": True, "smoobu": False}
     for name in ("beds24", "smoobu"):
         backend = HARNESSES[name]().backend()
         booked = listed_with({"host": {"revenue": {"amount": 60140}}}).model_copy(
