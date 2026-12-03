@@ -20,7 +20,15 @@ from typing import Any
 import httpx
 
 from ..config import Beds24Config
-from ..errors import AttachmentUnavailableError, AuthError, BackendError, ConfigError, WriteError
+from ..errors import (
+    AttachmentUnavailableError,
+    AuthError,
+    BackendError,
+    ConfigError,
+    NotSupportedError,
+    WriteError,
+    quoting,
+)
 from ..models import (
     Attachment,
     AuthStatus,
@@ -36,7 +44,7 @@ from ..models import (
     Unit,
 )
 from ..secrets import BEDS24_REFRESH, BEDS24_TOKEN, SecretStore
-from .base import Capabilities, CredentialField
+from .base import CalendarDefaults, Capabilities, CredentialField
 from .http import ApiClient
 from .util import chunks, classify_line, daterange, dec, num, parse_date, parse_dt, to_int
 
@@ -174,7 +182,7 @@ class Beds24Backend:
         response = self.client.request(
             "GET", "/authentication/setup", headers={"code": values["invite_code"].strip()}
         )
-        if response.status_code >= 400:
+        if 400 <= response.status_code < 500:  # a fault of Beds24 says nothing about the code
             raise AuthError(
                 "Beds24 rejected the invite code (codes expire after 24 hours and work once). "
                 + NEW_INVITE_HELP
@@ -229,7 +237,9 @@ class Beds24Backend:
             )
         body = self.client.decode(response, f"{method} {path}")
         if isinstance(body, dict) and body.get("success") is False:
-            raise BackendError(f"beds24 API error on {method} {path}: {body.get('error', '?')}")
+            # Beds24's own words, marked as a quote like those the shared client keeps.
+            raise quoting(BackendError, f"beds24 API error on {method} {path}",
+                          f": {body.get('error', '?')}")
         return body
 
     def _paged(self, path: str, params: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -402,6 +412,9 @@ class Beds24Backend:
 
     def price_step(self) -> Decimal | None:
         return None  # the published description names no smallest amount
+
+    def calendar_defaults(self) -> CalendarDefaults:
+        raise NotSupportedError(self.name, "reading the default prices of the platform")
 
     def set_prices(self, ranges: list[PriceRange]) -> None:
         room_id = self._room_id()

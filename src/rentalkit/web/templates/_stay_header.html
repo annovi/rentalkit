@@ -1,0 +1,15 @@
+{# The head of the two pages of one stay (its conversation, its guests and documents):
+   who, which stay, and the two pages as tabs. The page that includes it says which tab
+   it is: it sets `tab` to "messages" or to "guests" before the include.
+   `counts` is what is on file for the stay (services.reservations.StayCounts). #}
+<header class="stay">
+  <h1>{{ reservation.guest_name or reservation.key }}</h1>
+  <p class="facts">{{ reservation.key }} · {{ reservation.arrival }} → {{ reservation.departure }} ·
+  {{ reservation.nights }} night(s) · {{ reservation.guests }} guest(s) ·
+  <span class="badge {{ reservation.status.value }}">{{ reservation.status.value }}</span>{% if reservation.total_price is not none %} ·
+  <span class="sum">total {{ reservation.total_price | money }}</span>{% endif %}</p>
+  <nav class="tabs" aria-label="This stay">
+    <a{% if tab == "messages" %} class="on" aria-current="page"{% endif %} href="/messages/{{ reservation.key }}">Messages{% if counts is defined and counts %} <span class="count{{ ' unread' if counts.unread }}" title="{{ counts.messages }} message(s){{ ', ' ~ counts.unread ~ ' unread' if counts.unread }}">{{ counts.messages }}</span>{% endif %}</a>
+    <a{% if tab == "guests" %} class="on" aria-current="page"{% endif %} href="/guests/{{ reservation.key }}">Guests and documents{% if counts is defined and counts %} <span class="count guests" title="{{ counts.registered }} of {{ reservation.guests }} guest(s) registered">{{ counts.registered }}/{{ reservation.guests }}</span> <span class="count documents" title="{{ counts.documents }} document(s) stored">{{ counts.documents }}</span>{% endif %}</a>
+  </nav>
+</header>

@@ -39,7 +39,7 @@ from ..models import (
     Unit,
 )
 from ..secrets import SMOOBU_KEY, SMOOBU_SECRET, SecretStore
-from .base import Capabilities, CredentialField
+from .base import CalendarDefaults, Capabilities, CredentialField
 from .http import ApiClient
 from .util import classify_line, dec, num, parse_date, parse_dt, to_int
 
@@ -365,6 +365,9 @@ class SmoobuBackend:
 
     def price_step(self) -> Decimal | None:
         return None  # the documentation names no smallest amount
+
+    def calendar_defaults(self) -> CalendarDefaults:
+        raise NotSupportedError(self.name, "reading the default prices of the platform")
 
     def set_prices(self, ranges: list[PriceRange]) -> None:
         operations: list[dict[str, Any]] = []

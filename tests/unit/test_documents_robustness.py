@@ -93,7 +93,8 @@ def test_a_link_that_stays_the_same_and_starts_to_work_is_stored_by_a_later_run(
     result = run_sync(backend, store, vault)
     assert result.stored == 1 and result.missed == []
     row = state(store)
-    assert (row.status, row.attempts, row.url) == ("stored", 2, LINK)
+    # The first run asked twice (its link, and the one of a new reading); this is the third.
+    assert (row.status, row.attempts, row.url) == ("stored", 3, LINK)
     assert vault.read(store.documents()[0].path) == JPG
 
 
@@ -118,7 +119,7 @@ def test_a_reading_that_does_not_ask_for_pictures_leaves_a_missed_one_alone(
     assert run_sync(backend, store, vault).missed == ["m1"]
     (reservation,) = backend.reservations
     store.upsert_messages(reservation, backend.threads["1"], attachments=False)
-    assert (state(store).status, state(store).attempts) == ("missed", 1)
+    assert (state(store).status, state(store).attempts) == ("missed", 2)
 
 
 # ------------------------------------------------------ a file that is too large

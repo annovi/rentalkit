@@ -69,7 +69,7 @@ def test_every_problem_is_reported_with_its_line() -> None:
 
 def test_missing_header_and_empty_file() -> None:
     with pytest.raises(PriceCsvError, match="missing header"):
-        parse_price_csv("from,to,price\n2027-01-01,2027-01-02,100\n", **GUARDS)
+        parse_price_csv("first,last,price\n2027-01-01,2027-01-02,100\n", **GUARDS)
     with pytest.raises(PriceCsvError, match="no price rows"):
         parse_price_csv("start_date,end_date,price\n", **GUARDS)
 

@@ -8,7 +8,10 @@ What that description says and this adapter relies on:
 - the dates given to the reservations list are compared with the check-in only;
 - money is a whole number of the currency's minor unit (cents for EUR);
 - a calendar write is answered with 202 and applied in the background;
-- a conversation may be read twice a minute, and two messages a minute may be sent to it.
+- a conversation may be read twice a minute, and two messages a minute may be sent to it;
+- the pricing settings of a property (published as beta) hold its base and its weekend
+  nightly rate, the availability settings its minimum stay: one default and one for each
+  day of the week, Sunday first, each with overrides per channel.
 
 What it does not say, and what this adapter therefore does not assume: how long the link
 of an attachment works (a conversation is read again before a download), and which
@@ -40,6 +43,8 @@ from ..errors import (
     ConfigError,
     NotSentError,
     NotSupportedError,
+    RateLimitError,
+    RentalkitError,
     WriteError,
 )
 from ..models import (
@@ -57,8 +62,8 @@ from ..models import (
     Unit,
 )
 from ..secrets import HOSPITABLE_PAT, SecretStore
-from .base import Capabilities, CredentialField
-from .http import STORE_NEW, ApiClient, Window, _default_retry_after
+from .base import CalendarDefaults, Capabilities, CredentialField
+from .http import MAY_NOT_READ, STORE_NEW, ApiClient, Window, _default_retry_after
 from .util import chunks, classify_line, daterange, dec, parse_date, parse_dt, to_int
 
 PAT_HELP = (
@@ -162,6 +167,45 @@ def _to_minor(value: Decimal, currency: Any = None) -> int:
     return int((value / _unit(currency)).to_integral_value())
 
 
+def _rate(value: Any, currency: Any) -> Decimal | None:
+    """A nightly rate of the pricing settings, {"amount": 12000, "formatted": ...} with a
+    whole number of the minor unit, in whole units. None for `null` and for any other
+    shape: a rate that cannot be read is not known, and never a guess."""
+    amount = value.get("amount") if isinstance(value, dict) else None
+    if isinstance(amount, float) and amount.is_integer():
+        amount = int(amount)
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+        return None
+    return _minor(amount, value.get("currency") or currency)
+
+
+def _min_stays(data: dict[str, Any]) -> tuple[tuple[int, ...] | None, tuple[str, ...]]:
+    """The default minimum stay by weekday (Monday first) and the channels that have one
+    of their own, from the availability settings.
+
+    `min_stay` is {"default": 2, "overrides": {"airbnb": 3, "vrbo": null, ...}};
+    `min_stay_by_day_of_week` has the same shape with seven numbers, Sunday first. The
+    seven are used when they are there, else the one default for every day. A channel
+    with an override in either of the two has a minimum stay of its own.
+    """
+    single, by_day = data.get("min_stay"), data.get("min_stay_by_day_of_week")
+    own: set[str] = set()
+    for setting in (single, by_day):
+        overrides = setting.get("overrides") if isinstance(setting, dict) else None
+        if isinstance(overrides, dict):
+            own.update(str(channel) for channel, value in overrides.items()
+                       if value is not None)
+
+    def whole(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+    days = by_day.get("default") if isinstance(by_day, dict) else None
+    if isinstance(days, list) and len(days) == 7 and all(whole(day) for day in days):
+        return tuple(days[1:] + days[:1]), tuple(sorted(own))
+    default = single.get("default") if isinstance(single, dict) else None
+    return ((default,) * 7 if whole(default) else None), tuple(sorted(own))
+
+
 def _status(category: Any, sub_category: Any = None) -> ReservationStatus:
     """The published category and sub-category as one of our four states."""
     if str(sub_category or "").strip().lower() in _ENDED:
@@ -218,6 +262,7 @@ class HospitableBackend:
             guest_country=False,
             write_settle_seconds=WRITE_SETTLE_SECONDS,
             price_horizon_days=CALENDAR_HORIZON_DAYS,
+            calendar_defaults=True,
             notes={
                 "general": "Follows the published API description; not run against a real "
                 "account yet.",
@@ -227,6 +272,13 @@ class HospitableBackend:
                 f"{CALENDAR_HORIZON_DAYS} days ahead. While Hospitable's own dynamic pricing "
                 "is on for the property, or its calendar is restricted, the write is refused.",
                 "set_min_stay": "Sent together with the price, in the same change.",
+                "calendar_defaults": "The base and the weekend nightly rate come from the "
+                "pricing settings of the property (published as beta), the default minimum "
+                "stay from its availability settings. A part that cannot be read is said "
+                "to be unknown; a channel can have a minimum stay of its own.",
+                "price_rules": "Rule-sets made in Hospitable's calendar change the price of "
+                "their dates by a percentage and can be listed and deleted only there: they "
+                "are not part of the public API.",
                 "read_messages": "A conversation can be read twice a minute, so a reading "
                 "less than half a minute old is used again, and a third reading within the "
                 "minute is not sent: the error says how many seconds are left. Scheduled "
@@ -259,10 +311,17 @@ class HospitableBackend:
         if not status.ok:
             self._secrets.delete(HOSPITABLE_PAT)
             # PAT_HELP names the command: the same advice at the end of the detail goes.
-            detail = status.detail.removesuffix(STORE_NEW).rstrip()
-            raise AuthError(
-                f"{detail} The token is mistyped or expired, or it is limited to "
-                "network addresses that this computer is not one of. " + PAT_HELP)
+            detail = status.detail
+            if detail.endswith(STORE_NEW):
+                detail = (f"{detail.removesuffix(STORE_NEW).rstrip()} The token is mistyped "
+                          "or expired, or it is limited to network addresses that this "
+                          "computer is not one of.")
+            else:
+                # HTTP 403: the token is accepted, so it is neither mistyped nor expired.
+                # What it lacks is a permission, and PAT_HELP says where one is given.
+                detail = detail.removesuffix(MAY_NOT_READ).rstrip()
+            # No token typed at all: that text ends with the help already.
+            raise AuthError(detail if detail.endswith(PAT_HELP) else f"{detail} {PAT_HELP}")
 
     def check_auth(self) -> AuthStatus:
         try:
@@ -391,6 +450,7 @@ class HospitableBackend:
                 continue
             status = item.get("status") or {}
             available = status.get("available") if isinstance(status, dict) else None
+            why = str(status.get("reason") or "").upper() if isinstance(status, dict) else ""
             price = item.get("price")
             if isinstance(price, dict) and price.get("currency"):
                 self._calendar_currency = str(price["currency"])
@@ -400,9 +460,68 @@ class HospitableBackend:
                     price=_minor(price, self._calendar_currency or self._currency),
                     min_stay=to_int(item["min_stay"]) if item.get("min_stay") else None,
                     available=available if isinstance(available, bool) else None,
+                    reason={"RESERVED": "reserved", "BLOCKED": "blocked"}.get(why),
                 )
             )
         return sorted(result, key=lambda d: d.day)
+
+    def calendar_defaults(self) -> CalendarDefaults:
+        """The base and the weekend nightly rate of the property and its default minimum
+        stay by weekday.
+
+        Two readings, each on its own: one that fails leaves its part unknown and adds a
+        sentence to `problems`. It does not stop the other, and it is not reported as
+        credentials that are wrong: the two are newer than the rest of the API (the
+        pricing settings are published as beta), and a token may lack just these.
+        """
+        prop = self._property()
+        problems: list[str] = []
+        nightly = weekend = min_stay = None
+        own: tuple[str, ...] = ()
+        no_rates = no_stay = ""
+        pricing = self._settings(
+            f"/properties/{prop}/pricing", "the nightly and the weekend rate", problems)
+        if pricing is not None:
+            currency = pricing.get("currency") or self._calendar_currency or self._currency
+            nightly = _rate(pricing.get("base_nightly_price"), currency)
+            weekend = _rate(pricing.get("weekend_nightly_price"), currency)
+        else:
+            no_rates = problems[-1]
+        availability = self._settings(
+            f"/properties/{prop}/availability-settings", "the default minimum stay", problems)
+        if availability is not None:
+            min_stay, own = _min_stays(availability)
+        else:
+            no_stay = problems[-1]
+        return CalendarDefaults(nightly=nightly, weekend=weekend, min_stay=min_stay,
+                                own_min_stay=own, problems=tuple(problems),
+                                price_problem=no_rates, min_stay_problem=no_stay)
+
+    def _settings(self, path: str, what: str, problems: list[str]) -> dict[str, Any] | None:
+        """One reading for `calendar_defaults`: the `data` of the answer, or None and a
+        sentence in `problems`. Of an answer that is no use the sentence gives the status
+        code only: neither its text nor advice about credentials."""
+        try:
+            response = self.client.request("GET", path)
+            if response.status_code >= 400:
+                reason = f"HTTP {response.status_code}"
+            else:
+                body = response.json() if response.content else None
+                data = body.get("data") if isinstance(body, dict) else None
+                if isinstance(data, dict):
+                    return data
+                reason = (f"HTTP {response.status_code} with an answer in another shape "
+                          "than the published one")
+        except ValueError:
+            reason = "an answer that is not JSON"
+        except RateLimitError:
+            reason = "HTTP 429"
+        except AuthError:
+            reason = "no token is stored"
+        except RentalkitError:
+            reason = "no answer"
+        problems.append(f"{self.name} did not give {what} ({reason}).")
+        return None
 
     # ---------------------------------------------------------------------- writes
 
@@ -600,6 +719,13 @@ class HospitableBackend:
         self._listed[reservation_id] = (now, messages)
         return [m.model_copy(deep=True) for m in messages]
 
+    def forget_reading(self, reservation_id: str) -> None:
+        """A link of the reading kept for this conversation gave no file: the next
+        reading asks the platform for new links. `fetch_attachment` ends the reuse
+        itself when the link is refused; it cannot tell when the link answers HTTP 200
+        with something that is no file (a login page), which only the caller sees."""
+        self._listed.pop(reservation_id, None)
+
     def send_message(self, reservation_id: str, body: str) -> Message | None:
         """Answered with 202 and a reference: the message is delivered in the background
         and carries that reference when the conversation later holds it."""
@@ -662,9 +788,37 @@ class HospitableBackend:
         body = self.client.call(
             "GET", f"/reservations/{reservation_id}", params={"include": "financials"}
         ) or {}
-        financials = (body.get("data") or {}).get("financials") or {}
+        return self._invoice_lines((body.get("data") or {}).get("financials"))
+
+    def invoice_from_listing(self, reservation: Reservation) -> list[InvoiceLine]:
+        """The money lines of a reservation from what the listing returned for it: the
+        listing is asked with `include=guest,financials`, so no further call is made.
+        Empty when the listing carried no financials."""
+        return self._invoice_lines(reservation.raw.get("financials"))
+
+    def guest_total(self, reservation: Reservation) -> Decimal | None:
+        """What the guest paid in total, when the listing said so (`financials.guest.
+        total_price`). `Reservation.total_price` is not always that: where the listing
+        names no guest total it holds the host's revenue. None also for a total in
+        another currency than the reservation's."""
+        financials = reservation.raw.get("financials")
+        guest = financials.get("guest") if isinstance(financials, dict) else None
+        if not isinstance(financials, dict) or not isinstance(guest, dict):
+            return None
         currency = str(financials.get("currency") or self._currency)
-        host = financials.get("host") or {}
+        total = guest.get("total_price")
+        if isinstance(total, dict) and str(total.get("currency") or currency) != currency:
+            return None
+        return _minor(total, currency)
+
+    def _invoice_lines(self, financials: Any) -> list[InvoiceLine]:
+        """The host side of a `financials` object as money lines. One reading for the
+        answer about a single reservation and for an entry of the listing, so that both
+        give the same lines. Anything that is not the published shape gives no line."""
+        if not isinstance(financials, dict) or not isinstance(financials.get("host"), dict):
+            return []
+        currency = str(financials.get("currency") or self._currency)
+        host = financials["host"]
         lines: list[InvoiceLine] = []
 
         def add(kind: InvoiceKind, description: str, value: Any) -> None:
@@ -674,7 +828,9 @@ class HospitableBackend:
                                          currency=currency))
 
         def each(name: str) -> list[dict[str, Any]]:
-            return [item for item in host.get(name) or [] if isinstance(item, dict)]
+            found = host.get(name)
+            return [item for item in found if isinstance(item, dict)] \
+                if isinstance(found, list) else []
 
         add(InvoiceKind.accommodation, "Accommodation", host.get("accommodation"))
         for fee in each("guest_fees"):

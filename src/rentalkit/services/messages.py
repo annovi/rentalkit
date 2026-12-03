@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import deque
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
@@ -47,7 +48,19 @@ AHEAD_DAYS = 730
 # the next run: when the platform does not answer, each one costs minutes of waiting.
 MAX_FAILURES_IN_A_ROW = 3
 NOT_TRIED = "not tried: the platform does not answer; the next run retries"
-# How many reservation ids one reason names in a report before the rest is counted: the
+# The kinds of a reading that failed (see `FailedReadings`).
+TOO_SOON = "too soon"
+REFUSED = "refused"
+NO_ANSWER = "no answer"
+# What the control ends with (see `control_reading`), besides NO_ANSWER.
+GIVEN = "given"
+NOT_GIVEN = "not given"
+# After this many conversations answered with HTTP 403 in a run that was given no
+# conversation yet, the run asks for the control: one conversation that was read before.
+MAX_FORBIDDEN_UNCHECKED = 3
+# How many conversations read before are asked for as the control.
+MAX_CONTROLS = 3
+# How many reservations one reason names in a report before the rest is counted: the
 # line goes into a notice of the web interface, which has room for a few thousand bytes.
 MAX_IDS_NAMED = 10
 # The status as this package writes it into the text of its own errors.
@@ -61,34 +74,61 @@ class MessageSync:
     failed: list[str] = field(default_factory=list)  # reservation ids, never names
     # Why each of them failed, by reservation id, in words built here (`failure_reason`).
     reasons: dict[str, str] = field(default_factory=dict)
+    # The reservation key (the booking code) of each of them, by reservation id.
+    codes: dict[str, str] = field(default_factory=dict)
     # Attachments seen in this run, with any inline content still in memory.
     fresh_attachments: dict[tuple[str, int], Attachment] = field(default_factory=dict)
     # Whether the reading was given up because the platform does not answer.
     gave_up: bool = False
 
-    def fail(self, reservation_id: str, reason: str) -> None:
-        self.failed.append(reservation_id)
-        self.reasons[reservation_id] = reason
+    def fail(self, reservation: Reservation, reason: str) -> None:
+        self.failed.append(reservation.backend_id)
+        self.reasons[reservation.backend_id] = reason
+        self.codes[reservation.backend_id] = reservation.key
 
-    def failures(self) -> str:
-        """The distinct reasons, each with the reservations it stands for: ids, status
-        codes and class names only, so the text can go into a log."""
+    def failures(self, of: Collection[str] | None = None) -> str:
+        """The distinct reasons, each with the reservations it stands for, named by
+        booking code as everywhere else: codes, status codes and class names only, so
+        the text can go into a log. With `of`, only these of the failed ones (reservation
+        ids)."""
         by_reason: dict[str, list[str]] = {}
         for reservation_id in self.failed:
+            if of is not None and reservation_id not in of:
+                continue
             reason = self.reasons.get(reservation_id, "reason not kept")
-            by_reason.setdefault(reason, []).append(reservation_id)
-        return "; ".join(f"{reason} ({_named(reason, ids)})" for reason, ids in by_reason.items())
+            by_reason.setdefault(reason, []).append(
+                self.codes.get(reservation_id, reservation_id))
+        return "; ".join(f"{reason} ({_named(reason, codes)})"
+                         for reason, codes in by_reason.items())
 
 
-def _named(reason: str, ids: list[str]) -> str:
+def _named(reason: str, codes: list[str]) -> str:
     """The reservations a reason stands for. Those that were not tried are counted, not
     named: they can be every booking of two years, and nothing is to be done about one
     of them. Of the others the first few are named and the rest counted."""
     if reason == NOT_TRIED:
-        return f"{len(ids)} conversation{'s' if len(ids) > 1 else ''}"
-    shown = ", ".join(ids[:MAX_IDS_NAMED])
-    more = f" and {len(ids) - MAX_IDS_NAMED} more" if len(ids) > MAX_IDS_NAMED else ""
-    return f"reservation{'s' if len(ids) > 1 else ''} {shown}{more}"
+        return f"{len(codes)} conversation{'s' if len(codes) > 1 else ''}"
+    shown = ", ".join(codes[:MAX_IDS_NAMED])
+    more = f" and {len(codes) - MAX_IDS_NAMED} more" if len(codes) > MAX_IDS_NAMED else ""
+    return f"reservation{'s' if len(codes) > 1 else ''} {shown}{more}"
+
+
+def refused_in_a_row(store: Store, backend_name: str, result: MessageSync) -> dict[str, int]:
+    """Of the conversations this reading could not read, those the platform refused by
+    itself: this run's answer is the refusal on record. By reservation id, each with how
+    many times in a row it was refused, this run's included.
+
+    From MAX_REFUSALS times on, a report must not say of such a conversation that the
+    next run reads it: every run that reaches it asks for it, and is refused. One that
+    got no answer this time is not among them, whatever is on record for it.
+    """
+    on_record = store.refusals(backend_name)
+    found: dict[str, int] = {}
+    for reservation_id in result.failed:
+        count, answer = on_record.get(result.codes.get(reservation_id, ""), (0, ""))
+        if count and answer == result.reasons.get(reservation_id):
+            found[reservation_id] = count
+    return found
 
 
 def _status(exc: Exception) -> int | None:
@@ -141,6 +181,199 @@ def _tried_again(backend: RentalBackend, status: int) -> bool:
     to try every 5xx again, as the shared client does when it is not told otherwise."""
     tries_again = getattr(getattr(backend, "client", None), "tries_again", None)
     return bool(tries_again(status)) if callable(tries_again) else True
+
+
+def failure_kind(backend: RentalBackend, exc: Exception) -> str:
+    """Which kind of failure a reading ended with (see `FailedReadings`): TOO_SOON,
+    REFUSED or NO_ANSWER. An error about the credentials themselves is none of them and
+    is raised as it is: HTTP 401, or no credentials at all. HTTP 403 comes as an
+    AuthError too, but it can be the platform's answer about one conversation."""
+    if not isinstance(exc, BackendError):
+        return NO_ANSWER  # an answer this program could not handle: not the platform's "no"
+    status = _status(exc)
+    if isinstance(exc, AuthError) and status != 403:
+        raise exc
+    if status == 429:
+        return TOO_SOON
+    return NO_ANSWER if _unanswered(backend, exc) else REFUSED
+
+
+def control_reading(backend: RentalBackend, store: Store, but: Collection[str] = ()) -> str:
+    """Ask for one conversation that was read before, to see whether the platform gives
+    conversations to these credentials at all. The one read last comes first; those in
+    `but` are not asked. The answer is only looked at, never stored.
+
+    GIVEN when one is handed out. NO_ANSWER when the platform does not answer: that ends
+    the check. NOT_GIVEN when there is none to ask, or when each one asked (MAX_CONTROLS
+    at most) was refused itself or could not be asked for the limit of readings a
+    minute. What ends a run ends this too: HTTP 401, or a rate limit that does not pass.
+    """
+    asked = 0
+    for key in store.last_read_threads(backend.name):
+        if asked == MAX_CONTROLS:
+            break
+        if key in but:
+            continue
+        reservation = store.find_reservation(key, backend.name)
+        if reservation is None or reservation.backend != backend.name:
+            continue
+        asked += 1
+        try:
+            backend.list_messages(reservation.backend_id)
+        except RateLimitError:
+            raise
+        except BackendError as exc:
+            kind = failure_kind(backend, exc)
+            log.info("control reading of reservation %s: %s", reservation.backend_id, kind)
+            if kind == NO_ANSWER:
+                return NO_ANSWER
+            continue
+        log.info("control reading of reservation %s: given", reservation.backend_id)
+        return GIVEN
+    return NOT_GIVEN
+
+
+def refused_alone(backend: RentalBackend, store: Store, key: str, exc: AuthError) -> bool:
+    """Whether an HTTP 403 for the conversation of `key` is about that conversation and
+    not about the credentials: the platform gives another one to the same credentials."""
+    return _status(exc) == 403 and control_reading(backend, store, {key}) == GIVEN
+
+
+class FailedReadings:
+    """What a run that reads many conversations makes of the ones it could not read.
+    Written once, for the sync of the messages, for the reading of earlier conversations
+    and for the reading of those whose pictures wait (services/documents.py).
+
+    A reading that failed is one of three kinds. The limit of readings a minute (HTTP
+    429) says nothing and counts for nothing. A refusal is the platform's answer about
+    one conversation: a 4xx, or a 5xx that the client of this backend does not try
+    again. It is counted against the conversation (`Store.note_reading_failed(...,
+    refused=...)`) and does not stop the others. Anything else is no answer: it is never
+    counted against the conversation, and after `limit` of them in a row the run stops
+    asking, because the platform is taken not to be answering. `unanswered` names the
+    conversations that got no answer in this run: once the run has stopped asking,
+    nothing is taken to be wrong with any of them.
+
+    HTTP 403 is a refusal too, but it comes as an AuthError, and it may also mean that
+    these credentials read no conversation at all. It is about the one conversation only
+    when the platform is seen to give others to the same credentials. So it counts when
+    the same run is given another conversation, before or after it. Until then it is
+    held: the failed try goes on record at once, so that the conversation comes behind
+    the others next time, and the count is added when the proof comes.
+
+    When MAX_FORBIDDEN_UNCHECKED conversations answered HTTP 403 and the run was given
+    none so far, and again at the end of a run that still holds one, the run asks for a
+    control: a conversation that was read before (`control_reading`). When it is given,
+    what is held counts and the run goes on. When it is not, the first HTTP 403 is
+    raised as the AuthError it is: the credentials may really not read conversations. A
+    run that has stopped asking does not ask for the control either.
+
+    When the platform is not answering (the run stopped asking, or the control got no
+    answer), nothing new can be shown. An HTTP 403 for a conversation that already has
+    a counted HTTP 403 on record needs no showing: an earlier run saw that it is about
+    that conversation. It is not raised then, and no count is added, as for the
+    conversations that got no answer: the run reports a platform that does not answer,
+    not credentials to replace.
+
+    HTTP 401 is none of all this: the credentials were rejected, and that error ends the
+    run at once.
+
+    `before` names the conversations that a step before this one, in the same run, asked
+    for and could not read: what that step made of each stands. When this step asks for
+    one of them again (the download step does, for a picture that waits), a refusal is
+    put on record as a failed try without a count, and an HTTP 403 for it is not held:
+    one run counts one refusal of a conversation once.
+    """
+
+    def __init__(
+        self, backend: RentalBackend, store: Store, *, limit: int = MAX_FAILURES_IN_A_ROW,
+        before: Collection[str] = (),
+    ) -> None:
+        self._backend = backend
+        self._store = store
+        self._limit = limit
+        self._before = set(before)
+        self._asked: set[str] = set()
+        self._shown = False  # the run was given a conversation
+        self._forbidden: dict[str, Exception] = {}  # HTTP 403 held, each with its error
+        self.in_a_row = 0  # readings in a row without an answer
+        self.unanswered: set[str] = set()  # the conversations that got no answer
+
+    @property
+    def stopped(self) -> bool:
+        """Whether the run should ask for no further conversation: the platform does
+        not answer."""
+        return self.in_a_row >= self._limit
+
+    def given(self, key: str) -> None:
+        """The platform handed out this conversation: it is there, and these credentials
+        read conversations. An HTTP 403 that is held counts from now on."""
+        self._asked.add(key)
+        self.in_a_row = 0
+        self._proof()
+
+    def failed(self, key: str, exc: Exception) -> str:
+        """Take note of a reading that failed, and return its kind. Raises the error
+        itself when it ends the run (see `failure_kind`), and the AuthError of a held
+        HTTP 403 when the control that is asked for then is not given."""
+        kind = failure_kind(self._backend, exc)
+        self._asked.add(key)
+        again = key in self._before  # the step before has dealt with it in this run
+        held = (kind == REFUSED and isinstance(exc, AuthError) and not self._shown
+                and not again)
+        counted = kind == REFUSED and not held and not again
+        self._store.note_reading_failed(
+            self._backend.name, key, refused=failure_reason(exc) if counted else None)
+        if kind == REFUSED:
+            self.in_a_row = 0  # the platform is there: this says nothing about the others
+        elif kind == NO_ANSWER:
+            self.in_a_row += 1
+            self.unanswered.add(key)
+        if held:
+            self._forbidden[key] = exc
+            if len(self._forbidden) >= MAX_FORBIDDEN_UNCHECKED:
+                self._control()
+        return kind
+
+    def close(self) -> None:
+        """The run has asked for all it is going to ask for. An HTTP 403 that is still
+        held is put to the control, unless the run stopped asking; without a control
+        that is given, it is raised, unless it is on record as its conversation's own."""
+        if self._forbidden and not self.stopped:
+            self._control()
+        elif self._forbidden:
+            self._known()
+        self._unexplained()
+
+    def _proof(self) -> None:
+        """The platform gave a conversation: every HTTP 403 that is held is about the
+        conversation it is held for."""
+        self._shown = True
+        held, self._forbidden = self._forbidden, {}
+        for key, exc in held.items():
+            self._store.note_reading_failed(self._backend.name, key,
+                                            refused=failure_reason(exc))
+
+    def _control(self) -> None:
+        outcome = control_reading(self._backend, self._store, self._asked)
+        if outcome == GIVEN:
+            self._proof()
+        elif outcome == NO_ANSWER:
+            self._known()
+        self._unexplained()
+
+    def _known(self) -> None:
+        """The platform is not answering: let go of every HTTP 403 that is held for a
+        conversation with a counted HTTP 403 on record. It stays uncounted in this run."""
+        on_record = self._store.refusals(self._backend.name)
+        self._forbidden = {key: exc for key, exc in self._forbidden.items()
+                           if on_record.get(key, (0, ""))[1] != failure_reason(exc)}
+
+    def _unexplained(self) -> None:
+        """Raise the first HTTP 403 that nothing showed to be about one conversation."""
+        held, self._forbidden = self._forbidden, {}
+        if held:
+            raise next(iter(held.values()))
 
 
 def _listed(
@@ -218,6 +451,11 @@ def sync_messages(
     the platform refuses by itself (a 4xx, or with Smoobu a plain 500) does not count
     at all.
 
+    HTTP 403 for one conversation does not end the run either, when the platform gives
+    other conversations to the same credentials: it is that conversation's refusal, and
+    the others are read. When nothing shows that, it is raised as the AuthError it is
+    (see `FailedReadings`). HTTP 401 ends the run at once.
+
     A reply kept as it was sent is settled by a reading of its conversation. When that
     conversation cannot be read, or its reservation is no longer known from this backend,
     the store is told so (`Store.settle_unread`): such a reply must not stay "being
@@ -240,32 +478,28 @@ def sync_messages(
     for key in kept - {reservation.key for reservation in targets}:
         store.settle_unread(key)  # its conversation cannot be asked for from this backend
     waiting = deque(targets)
-    in_a_row = 0
+    rule = FailedReadings(backend, store)
     while waiting:
         # After some in a row without an answer: one more, from the other end of the list.
-        last_try = in_a_row >= MAX_FAILURES_IN_A_ROW
+        last_try = rule.stopped
         reservation = waiting.pop() if last_try else waiting.popleft()
         try:
             messages = backend.list_messages(reservation.backend_id)
-        except (AuthError, RateLimitError):
+        except RateLimitError:
             raise
         except BackendError as exc:
+            kind = failure_kind(backend, exc)  # raises what ends the run: HTTP 401
             reason = failure_reason(exc)
             log.warning("conversation of reservation %s not read: %s", reservation.backend_id,
                         reason)
-            result.fail(reservation.backend_id, reason)
-            store.note_reading_failed(backend.name, reservation.key,
-                                      refused=refusal(backend, exc))
+            result.fail(reservation, reason)
             if reservation.key in kept:
                 store.settle_unread(reservation.key)
-            if not _unanswered(backend, exc):
-                in_a_row = 0
-            elif last_try:
+            rule.failed(reservation.key, exc)
+            if last_try and kind == NO_ANSWER:
                 break
-            else:
-                in_a_row += 1
             continue
-        in_a_row = 0
+        rule.given(reservation.key)
         result.threads += 1
         # Pictures are wanted of the stays that touch the days from `days` ago to `end`.
         recent = reservation.departure >= pictures_from and reservation.arrival <= end
@@ -274,16 +508,17 @@ def sync_messages(
         for message in messages if recent else []:
             for attachment in message.attachments:
                 result.fresh_attachments[(attachment.message_id, attachment.index)] = attachment
-    if in_a_row >= MAX_FAILURES_IN_A_ROW:
+    if rule.stopped:
         result.gave_up = True
         _leave_for_the_next_run(list(waiting), result)
+    rule.close()
     return result
 
 
 def _leave_for_the_next_run(left: list[Reservation], result: MessageSync) -> None:
     """The platform does not answer: the conversations not read yet are not tried."""
     for reservation in left:
-        result.fail(reservation.backend_id, NOT_TRIED)
+        result.fail(reservation, NOT_TRIED)
     if left:
         log.warning("%s conversation(s) not tried: the platform does not answer", len(left))
 

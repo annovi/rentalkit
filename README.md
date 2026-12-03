@@ -22,13 +22,16 @@ What it does:
 - **Reservations**: sync and list.
 - **Monthly guest report**: bookings, arrivals, nights, guest-nights, occupancy, optionally by guest country.
 - **Prices from CSV**: diff against the live calendar, write on confirmation, verify, audit.
+- **Price periods**: the named periods of a price file are kept, compared with the live calendar, written again for the year after, and taken out of the calendar again.
 - **Messages**: sync threads, inbox, reply with free text or a template.
 - **Guest documents**: every attachment guests send (typically ID photos) is saved encrypted on local disk.
 - **Guest register**: passports, ID cards and driving licences are read on your own machine and proposed as guests for you to check.
 - **Export files**: files for a statistics office or a guest registration portal, described by small profile files. You install a profile somebody already wrote, or write one once.
 - **Knowledge base**: the questions guests asked before and what you answered, searchable.
 - **Reply assistant**: suggests a reply from a model on your own machine or from Claude. It only ever drafts: you read, edit and send.
+- **Ledger**: one row per stay with its income, its guests, its documents and what the cleaner charged for it, with totals per month and year, on a page, in the terminal or as a CSV file. A number that is not known is left blank, never written as zero.
 - **Invoices**: per-booking financial lines exported as CSV or JSON.
+- **Cleaning statement**: the cleaner's monthly statement, typed, pasted or read from a picture, checked against the stays: one cleaning after each stay, at the fee agreed for the number of guests. A picture is read on your own machine, or by the model of the reply assistant when you choose that in the config file.
 - A **CLI** and a **web interface** over the same code, on a laptop or in one Docker container.
 
 Nothing remote is ever changed by default. Price writes need `--apply` and a typed
@@ -120,7 +123,9 @@ Do these in order. Every step is explained further down.
 | Before each arrival | Check the guests read from the documents, add what is missing, mark as checked | Web: *Guests* |
 | When a registration is due | Write the per-guest file for the arrival day, upload it yourself, delete it | Web: *Exports* |
 | Once a month | Statistics file for the month, upload it yourself; monthly report | Web: *Exports*, *Report* |
-| When prices change | Edit the CSV, dry run, apply | `rentalkit prices push` |
+| Once a month, when the cleaner hands in the statement | Read the picture or paste the lines, look them over, save; then read the check: a fee that differs, a stay without a line, a line without a stay | Web: *Cleaning*; `rentalkit cleaning read`, `rentalkit cleaning import` |
+| When prices change | Edit the CSV, dry run, apply | `rentalkit prices push`; Web: *Prices* |
+| Once a year | Make the price file of the next year from the saved periods, look at it, dry run, apply | `rentalkit prices periods reuse`, `rentalkit prices push`; Web: *Prices* |
 | Now and then | `rentalkit auth status`; back up the data folder and the key; purge old documents | |
 
 ## Updating from an earlier version
@@ -144,11 +149,12 @@ exist. Fetch them once after updating:
    documents it stored. A picture the earlier version had given up on in one of these
    conversations is tried again with them. One run reads up to 300 conversations: as
    long as it also says how many more are still to be read, run it again. A conversation
-   that cannot be read at that moment is named by its code and tried again by the next
-   run. One that the platform itself refuses a second time (it answers, say, HTTP 404
-   for it) is put aside: the command names it with that answer and no longer counts it
-   among the ones still to be read, so the reading comes to an end. `docs check` and the
-   *Documents* page go on naming it, and `docs sync --reservation` asks for it again.
+   that cannot be read at that moment is named by its code and tried again after the
+   others have been read. One that the platform itself refuses a second time (it
+   answers HTTP 404 for it, say, or HTTP 403 for that conversation alone) is put aside:
+   it is no longer counted among the ones still to be read, so the reading comes to an
+   end. Every run with `--past`, `docs check` and the *Documents* page name it with that
+   answer, and `docs sync --reservation` asks for it again.
 2. A stay whose conversation was never read has nothing stored to start from. The same
    command says how many ended stays are in that state and names the command that reads
    them, with the number of days filled in: `uv run rentalkit messages sync --days N`.
@@ -178,11 +184,12 @@ What else is different after the update:
 
 - **A sync reads more conversations.** It reads those of every stay that touches the
   days it covers, so a guest in the house is read however long ago the stay began, and
-  it looks two years ahead where it looked one. The first run stores their messages and
+  it looks two years ahead where it looked only as far ahead as back: 30 days for
+  `sync --all`, 60 for `messages sync`. The first run stores their messages and
   downloads their pictures, so it takes longer than the runs after it. The reservation
   list is read 24 months ahead where it was read 12.
-- **`--ahead` is used as given.** A scheduled command whose `--ahead` is smaller than
-  its `--days` reads fewer conversations than it did.
+- **`--ahead` is new** (`--sync-ahead` for `web serve`): how many days ahead the stays
+  are read, 730 unless you give it.
 - **New documents are read for guest data a few at a time**: about two minutes of a
   run, the newest stays first. After a large download a note says how many are left for
   the next runs; `rentalkit guests scan` reads them all at once.
@@ -192,9 +199,11 @@ What else is different after the update:
 - **The lines a run prints have new texts**, with the reason for each thing that could
   not be done (see [Running it on an always-on machine](#running-it-on-an-always-on-machine)).
   A script that reads the log has to follow. `-v` prints rentalkit's own lines only.
-- **A note that a reply may not have reached the guest**, set before the update, is
-  dropped a week after the reply was sent; one set from now on stays a week from the
-  day it was set.
+- **`prices push` keeps the periods of a file it wrote**, and a price file can have names, a
+  weekend price and other header names (see [Prices from CSV](#prices-from-csv) and
+  [Periods](#periods)). Files written before the update are not on the list: take them
+  over with `rentalkit prices periods import FILE`, or from the calendar with
+  `rentalkit prices periods adopt`.
 - **Export profiles are checked more strictly.** A profile whose `filename` does not end
   in `.json`, `.csv` or `.txt`, or whose `description` has more than one line, is listed
   as not usable: correct that line in the profile file (see [Export files](#export-files)).
@@ -232,6 +241,24 @@ base_url = "http://127.0.0.1:11434/v1"   # the local model server (Ollama's defa
 [prices]
 min_price = 50                # guard rails for the price CSV
 max_price = 500
+
+# [prices.columns]            # other header names of a price file (see "Prices from CSV")
+# price = ["nightly_rate", "price"]
+
+[cleaning]                    # the cleaner's monthly statement (see "Cleaning statement")
+# base = 50                   # the fee of one cleaning for up to included_guests guests
+# included_guests = 2         # 0: base plus per_extra_guest for every guest
+# per_extra_guest = 10        # added for each guest beyond them
+counts = "departing"          # departing | arriving: whose number of guests sets the fee
+infants = false               # whether infants count as guests
+tolerance = 0                 # a difference up to this amount is not reported
+day_first = true              # 03/11/2026 is the 3rd of November; false: the 11th of March
+reader = "ocr"                # who reads a picture of a statement: ocr = this machine;
+                              # assistant = the model of [assistant], and the picture is
+                              # sent to it (see "Cleaning statement")
+# [cleaning.by_guests]        # or a fee for each size of party: up to 2 guests, up to 4
+# 2 = 50
+# 4 = 60
 
 [beds24]
 property_id = 0
@@ -317,6 +344,8 @@ rentalkit prices push prices.csv            # dry run: prints the diff
 rentalkit prices push prices.csv --apply    # asks you to type "apply", writes, verifies
 ```
 
+A price file has one row for each range of nights:
+
 ```csv
 start_date,end_date,price,min_stay
 2026-12-20,2027-01-06,180,4
@@ -324,16 +353,199 @@ start_date,end_date,price,min_stay
 2027-02-01,2027-03-15,150,
 ```
 
-- ISO dates; `end_date` is **inclusive** (the last night at that price).
-- `price` per night with a decimal point. `min_stay` is optional; empty leaves it unchanged.
+or one row for each period, with a name and a price of its own for the nights of Friday
+and Saturday (all values here are invented):
+
+```csv
+from,to,period,price_sun_thu,price_fri_sat,min_nights,moves
+2026-12-20,2027-01-06,Christmas,180,210,4,
+2027-03-26,2027-03-29,Easter,160,190,3,easter
+2027-05-14,2027-05-17,Long weekend,150,,2,weekday
+2027-07-05,2027-08-29,Summer,140,165,3,
+```
+
+The columns are found by their header names, in any order; case does not matter:
+
+| Field | Header names | Meaning |
+|-------|--------------|---------|
+| `start_date` | `start_date`, `from` | The first night, as `YYYY-MM-DD`. |
+| `end_date` | `end_date`, `to` | The last night at that price: it is **inclusive**. |
+| `date` | `date` | One night. Read only in a file that has neither a first nor a last night: such a file has one row for each night. |
+| `price` | `price`, `price_sun_thu` | The price of a night, with a decimal point. In a row with a weekend price: the nights from Sunday to Thursday. |
+| `weekend_price` | `weekend_price`, `price_fri_sat` | Optional: the nights of Friday and Saturday. Empty means the same as `price`. |
+| `min_stay` | `min_stay`, `min_nights` | Optional: a whole number from 1 to 30. Empty leaves the minimum stay unchanged. |
+| `name` | `name`, `period` | Optional: the name of the period, at most 80 characters. |
+| `moves` | `moves` | Optional: how the period moves to another year: `date` (also when empty), `easter` or `weekday`. See [Periods](#periods). |
+
+- The separator is a comma, a semicolon or a tab: the one that the header line holds most often.
+- The header of a price may end with a currency: `price_eur`, `price_sun_thu_eur` and `price_fri_sat_usd` are read like the names without it. The ending is an underscore and a currency code (the three letters of ISO 4217); a header with another ending, such as `price_min` or `price_old`, is not a price and is left alone like every other column.
+- Every other column is left alone: a column `current_price`, say, is never taken for the price. When a file has other columns than `start_date`, `end_date`, `price` and `min_stay`, the dry run and the preview on the *Prices* page say which column was read as what, which columns were not used, and how many periods have a price of their own for Friday and Saturday.
+- Columns under other names are named in the configuration, for each field as one name or a list of names. The first one that the file has is read, before the names of the table:
+
+  ```toml
+  [prices.columns]
+  price = ["suggested_price", "price"]
+  min_stay = "nights"
+  ```
+
+  The keys are the fields of the table; any other key is a configuration error.
+- Two columns that stand for the same field (`price` and `price_sun_thu_eur`, say) are an error that names both, unless `[prices.columns]` says which one to read. A file needs a first and a last night (or `date`) and a price: the error names what is missing and the header names that would do.
+- In a file with one row for each night, consecutive nights with the same name, minimum stay and `moves` are put together. When their nights from Sunday to Thursday have one price and their nights of Friday and Saturday have one price, they are one period; otherwise they are split where one of these two prices changes. A night with a price of its own, a holiday inside a season, is then a period of one night, and the nights before and after it are two periods that keep their weekend price.
 - Gaps between ranges mean "do not touch".
-- All problems are reported together with line numbers: bad dates, `start > end`, overlaps, dates in the past, prices outside the guard rails, min stay outside 1 to 30.
-- A range that covers nights already reserved gives a warning, not an error.
+- All problems are reported together with line numbers: bad dates, a first night after the last, rows that share a night, first nights in the past, prices outside the guard rails, a minimum stay outside 1 to 30, a `moves` that is none of the three words, a name that is too long.
+- A range that covers nights already reserved gives a warning, not an error. The dry
+  run looks in two places: the reservations stored here, and the calendar it has just
+  read from the platform. Nights the calendar gives as reserved or blocked and that
+  no stored reservation covers are named as well (Hospitable says which of the two; the
+  other platforms only say that a night cannot be booked). The price is written for
+  those nights all the same: it opens no night and changes nothing for a booking that
+  exists.
 - Prices are shown with the decimals they have, at least two and at most four: `120.00`, and `45.505` in a currency with three decimals.
 - After writing, the calendar is read again, every date is checked, and an audit record (time, backend, CSV hash, before, after) is stored in SQLite. The record is stored for every write that was sent, also when the reading after it fails or you interrupt the command: the error then says what is known, that the platform took the prices and only the check is missing, or that the write itself was interrupted. Look with `prices show` before you write a second time.
+- After a write that the platform took (verified, or taken and not shown yet), the periods of the file are saved: `rentalkit prices periods` lists them (see [Periods](#periods)). A dry run saves nothing, and neither does a write that failed. With `--apply` on a file whose prices the calendar already shows, nothing is written and the periods are saved. A file that is saved a second time does not undo what you set on the list and the file has no column for (see [Periods](#periods)).
 - Hospitable takes a write and applies it in the background. The command says so before it waits, and the calendar is read again for up to a minute: let it finish. If the new values still do not show then, the answer is "took the prices and applies them in the background": nothing was refused and nothing is verified yet. Look again with `prices show` a few minutes later before you write a second time.
 - Hospitable takes prices up to 1,095 days ahead, and a price must be a whole number of the currency's smallest unit (cents for EUR, whole units for JPY). A file that goes further, or holds a price such as `133.333` for a calendar in EUR, is refused in the dry run and in the preview on the *Prices* page: the message gives the last date that can be written, or the price and its dates.
 - When the platform refuses a write, the message gives its reason. On Hospitable it adds that nothing was changed; on a platform that writes at once it lists the dates that do not hold the new price, or says that every date shows the new values. A long file is sent to Hospitable in parts of 60 dates: if a later part fails, or an answer is lost on the way, the message says so and that the dates sent before may still change, so read the calendar again before you write a second time.
+
+### Periods
+
+A period is what one row of a price file says: a first and a last night, a price,
+optionally a price of its own for the nights of Friday and Saturday, a minimum stay and
+a name. rentalkit keeps the periods it wrote, and the ones you take over, in its own
+database, so that they can be listed, compared with the live calendar, written again for
+the year after, and taken out of the calendar again.
+
+```sh
+rentalkit prices periods [--year 2027] [--name Christmas]    # the list; the platform is not asked
+rentalkit prices periods check [--days 365] [--base 100] [--weekend-base 120]
+rentalkit prices periods import prices_2026.csv
+rentalkit prices periods adopt --from 2027-07-05 --to 2027-08-29 [--name Summer]
+rentalkit prices periods adopt --other [--days 365] [--base 100] [--weekend-base 120] [--name Calendar]
+rentalkit prices periods set Easter [--year 2027] [--name "Easter week"] [--moves easter]
+rentalkit prices periods reuse --year 2028 [--years 1] [--raise 3] [--round 5] --out prices_2028.csv
+rentalkit prices periods reuse --from 2028-06-01 --to 2028-09-30 --out summer_2028.csv
+rentalkit prices periods remove "Long weekend" [--year 2027]     # dry run
+rentalkit prices periods remove --id 7 [--price 100] [--weekend-price 120] [--min-stay 2 | --keep-min-stay] --apply
+rentalkit prices periods forget Christmas --year 2026
+```
+
+**The list.** A period gets on it in one of three ways, which the list shows as its origin:
+
+| Origin | How it got there |
+|--------|------------------|
+| `push` | `rentalkit prices push FILE --apply`, or the *Prices* page: the periods of a file that the platform took. |
+| `file` | `rentalkit prices periods import FILE`: the periods of a file, without writing it. First nights in the past are allowed here, so the file of last year can be taken over. |
+| `calendar` | `rentalkit prices periods adopt`: the prices that the live calendar shows. With `--from` and `--to` those of one span; with `--other` every price that `check` lists under other prices. The platform is only read. |
+
+The saved periods never share a night. A period that is saved takes its nights from the
+ones saved before it; those keep their other nights, as one or two pieces, or are gone.
+So the list says, for each night, what was last written or taken over.
+
+What you set on the list with `set` stays when the same period is saved again and its
+source does not say otherwise. A period that takes the place of a saved one with exactly
+its nights keeps that one's `moves` when the file has no `moves` column, and its name
+when the file has no column for names; the command says so. A file that has the column
+is taken at its word, also where the cell is empty, and the command says where that put
+another name or another way to move in the place of one you had set. `adopt` keeps
+`moves` the same way, and the name unless you give one with `--name`. A period with
+other nights is another period and starts as its source says.
+
+The list is grouped by name and then by year; the year of a period is the year of its
+first night. `set`, `remove` and `forget` take the periods with a name (case does not
+matter), with `--year` those of one year only, or single periods with `--id` and the
+ids of the list (`--id` can be given several times). A name that matches nothing is an
+error that lists the names there are. `set` changes the name or the way the periods
+move; only the list changes. The options of a command stand after its name: `--year` or
+`--name` before it are those of the list, and the command is then refused, so that it
+does not run on the periods of every year.
+
+**What the calendar holds.** `check` reads the calendar once, from today on, and changes
+nothing. For every saved period it says how many of its nights do not show its price
+(or its minimum stay, where the calendar shows one), the first such night, and what
+they show instead. Then come the other prices: the nights outside every saved period
+that cost neither the ordinary price of a night nor the one of the weekend. Hospitable
+says these two prices itself; for Beds24 and Smoobu give them with `--base` and
+`--weekend-base`. When Hospitable does not give them, a note says so. Without an
+ordinary price every night outside the saved periods is listed, a note says so, and
+`adopt --other` is refused.
+
+`adopt` groups the nights it takes over like a file with one row for each night:
+consecutive nights with the same minimum stay, one price from Sunday to Thursday and
+one for Friday and Saturday are one period; where one of these two prices changes, the
+next period begins.
+
+**For the year after.** `reuse` writes a price file made of the saved periods, moved by
+whole years (`--years`, 1 unless you say otherwise): `--year 2028` makes the file for
+all nights of 2028 from the periods of 2027. Nothing is written to the platform and
+nothing is saved: look at the file, then run `rentalkit prices push` with it. An
+existing file is replaced, and the command says so. A period that goes on beyond the
+span (a Christmas across the turn of the year, with `--year`) is cut at its ends, and
+a note names the nights of it that are not in the file. With `--from` and `--to` a span
+can hold such a period whole. A period moves in one of three ways:
+
+| `moves` | The period in the other year |
+|---------|------------------------------|
+| `date` | The first and the last night keep their day and month. 29 February becomes 28 February in a year without one. This is the way of a period that says nothing else. |
+| `easter` | The first night keeps its distance in days from Easter Sunday (of the western churches); the length stays. |
+| `weekday` | The first night goes to the same day and month and from there to the nearest day with the weekday it had, at most three days away; the length stays. |
+
+The command prints notes about what it did:
+
+- Where two moved periods share nights, `easter` comes before `weekday`, and `weekday` before `date`; of two that move the same way, the one that starts later comes first. The other one keeps its remaining nights. The note names both periods and the nights.
+- A period that moves with Easter, or keeps its weekday, leaves the nights it lay on. Where the same period lies on both sides of them (the same name, prices and minimum stay), they are nights of that period again, and a note says so. Where it lay between two different periods, or at the end of one, these nights are in no period of the file: a note names them, because a push of the file leaves them as the calendar has them. The same note names a 29 February between two periods that followed each other in a year without one.
+- Nights before today are left out; the note says how many.
+- Nights of the file that lie in a saved period already, at another price, are named: a push of the file writes the new price over them. This happens with `--year` for the first nights of January, when the Christmas they belong to is saved whole.
+- `--raise 3` raises every price by 3 per cent. Prices are rounded half up to a whole multiple of `--round` (1 unless you say otherwise; 5, 0.5 and 0.01 work), also without a raise: a note says so when that changed a price.
+- A saved period that would end in the year 9999 or after it (a year typed wrongly, or 9999 written for "from now on") cannot be moved to another year: it is left out, and a note names it.
+- A minimum stay that a price file cannot say (more than 30 nights, taken over from the calendar with `adopt`) is left out of the file, and a note names the periods: a push then leaves the minimum stay of their nights as the calendar has it.
+- A period of at most ten nights that keeps its dates and holds Easter Sunday of its own year gets a note: with `moves` = `easter` it would follow Easter.
+- Periods that had only nights of Friday and Saturday, keep their dates and lie on other weekdays in the other year get a note: with `moves` = `weekday` they would keep their weekdays. A price for Friday and Saturday is better kept as the weekend price of a longer period.
+
+A price that leaves the guard rails is an error that names the period, the price and
+the guard rail. When no saved period has a night in the span, the error says under
+which years there are saved periods. In both cases no file is written.
+
+**Taking a period out of the calendar.** No platform can clear a price through its API.
+`remove` therefore writes the ordinary price back, as a fixed price, over the nights of
+the periods from today on. Those nights then hold a price of their own, like any other
+price written from here: a later change of the base price on the platform may not reach
+them. Default is a dry run that prints the periods and the changes like `prices push`.
+With `--apply`: the typed word `apply`, the write, the reading after it, an audit
+record, and then the periods are taken off the list. When the write fails, the periods
+stay on the list. When the calendar already shows the ordinary price on every night,
+nothing is written and `--apply` takes the periods off the list.
+
+- The price written is `--price` (and `--weekend-price` for the nights of Friday and Saturday) when given; they must be inside the guard rails. With `--price` alone every night gets that price. Otherwise it is what the platform says a night costs when no price is set for it, and its weekend rate for Friday and Saturday where it has one. Hospitable says both; for Beds24 and Smoobu `--price` is needed.
+- A period that lies wholly in the past cannot be removed: there is nothing to change in the calendar. `forget` takes it off the list.
+- `forget` takes periods off the list and does not touch the calendar: the prices on their nights stay as they are there.
+
+**Minimum stays.** A price file, a saved period and a write to the calendar hold one
+minimum stay for a night, the same for every channel. What is known beyond that, and
+what is not:
+
+- `remove` writes a minimum stay only on the nights of periods that had one, and not with `--keep-min-stay`. It writes `--min-stay` when given, otherwise the default of the platform for the weekday of the night.
+- Hospitable says its default minimum stay, for each weekday, in the availability settings of the property, and which channels have a minimum stay of their own there. When a default is written and a channel has one of its own, a warning names the channel: the value written is the default, so look at the calendar of Hospitable afterwards. What such a channel shows after a write is not known here.
+- Beds24 and Smoobu do not say their default through the API as it is used here. `remove` then leaves the minimum stay of these nights as it is and says so; give the one to write with `--min-stay`.
+- `check` compares the minimum stay of a period only on the nights where the calendar shows one.
+- When the weekend rate of the platform is written back, and its calendar of the coming eight weeks shows that rate on other nights than Friday and Saturday (or the nightly rate on those two), a warning says that the weekend nights of this platform differ from what is assumed here. Give `--price` and `--weekend-price` then, or look at the calendar afterwards.
+
+**Hospitable's rule-sets.** A rule-set in Hospitable bundles a percentage on the price,
+a minimum and a maximum stay, the weekdays for check-in and check-out and discounts, and
+is put on dates in Hospitable's calendar. Rule-sets are not part of the public API, so
+rentalkit can neither list nor delete them. For prices the published API has only
+these: read the calendar; write the calendar (price, availability, minimum stay,
+check-in and check-out flags and a note for each date); read the base and the weekend
+nightly rate; read the availability settings. The percentage of a rule-set is applied on
+top of a price written through the API. Rule-sets are listed, taken off dates and
+deleted in Hospitable's own calendar screen. `rentalkit prices periods check` and
+`rentalkit backend info` say so in one line.
+
+The *Prices* page of the web interface has the same under *Saved periods* (the list,
+with a form for the name and the way to move, *Remove from the calendar* with a preview
+and the typed word, and *Forget*), *Take over periods from a file*, *File for another
+span* (the file as a download, or shown on the page first with its notes) and *What the
+calendar holds* (the check, with a form to save each run of other prices as a period and
+one for all of them).
 
 ### Messages
 
@@ -402,7 +614,7 @@ rentalkit docs check [--reservation HMXXXXXXXX] [--try 5]   # what became of eac
 rentalkit docs dismiss HMXXXXXXXX [--message ID]            # stop reporting what you dealt with yourself
 rentalkit docs list [--reservation HMXXXXXXXX]
 rentalkit docs open 12                       # decrypts to a temp file, removes it afterwards
-rentalkit docs add HMXXXXXXXX passport.jpg id-back.pdf   # a file that came another way
+rentalkit docs add HMXXXXXXXX passport.jpg id-back.pdf   # a file that came another way, up to 25 MB
 rentalkit docs purge --older-than 90         # dry run
 rentalkit docs purge --older-than 90 --apply
 ```
@@ -439,17 +651,20 @@ are, with links to the ten that began last. While stored conversations wait to b
 again, or pictures of earlier stays are known and not downloaded, that page also has the
 button *Fetch the pictures of earlier stays*: it does what `docs sync --past` does, for
 25 conversations at a press, and says how many are left. A conversation the platform
-refuses twice is put aside instead of being offered again and again: `docs sync --past`,
-`docs check` and the *Documents* page name it with the platform's answer, and the button
-on its conversation page, or `docs sync --reservation`, asks for it once more. A file
-over 50 MB that was left out is listed on the *Documents* page too.
+refuses twice is put aside instead of being offered again and again: `docs sync --past`
+at every run, `docs check` and the *Documents* page name it with the platform's answer,
+and the button on its conversation page, or `docs sync --reservation`, asks for it once
+more. A file over 50 MB that was left out is listed on the *Documents* page too.
 
 **How a download works.** A channel manager hands out a picture as a link. How long a
 link works is not the same everywhere and not always written down: Beds24's
 documentation says about an hour; Hospitable's published API description says nothing
-about it. That is why a link stored earlier is never relied on. A picture is always asked for right after its
-conversation was read, with the link that reading gave: the scheduled sync does both in
-one go, and anything that is still waiting later has its conversation read again first.
+about it. That is why a link stored earlier is never relied on. A sync reads the
+conversations of its days and then asks for their new pictures with the links those
+readings gave; a link that is refused by then gets one new reading of its conversation
+in the same run. Anything that is still waiting later, and every conversation that
+`docs sync --past` reads, is read one conversation at a time, and its pictures are
+asked for right after that reading, before the next conversation is read.
 
 Every attachment has a state, shown under its message on the conversation page, on the
 *Documents* page, by `messages show` and by `docs check`:
@@ -457,13 +672,18 @@ Every attachment has a state, shown under its message on the conversation page, 
 | State | Meaning | What to do |
 |-------|---------|------------|
 | `stored` | Saved, encrypted. | Nothing. |
-| `duplicate` | The same file is already stored. | Nothing. |
+| `duplicate` | The same file is already stored, under another message or added by hand. | Nothing. |
 | `pending` | Waiting for the next sync; a failed try is repeated a few times. | Nothing. |
 | `skipped` | Known, but the stay is outside the days the sync covers. | `docs sync --reservation`, the button on the conversation page, or `docs sync --past`. |
-| `missed` | The download failed; the reason is kept and shown. As long as the sync reads its conversation, the picture is tried again at the next runs, five tries in all. | `docs sync --retry-missed`, *Try all of them again* on the *Documents* page, or the button on the conversation page. |
+| `missed` | The download failed; the reason is kept and shown. As long as the sync reads its conversation, the picture is tried again at the next runs, five tries in all; a link that is refused uses two of them in one run, the second with the link of a new reading. | `docs sync --retry-missed`, *Try all of them again* on the *Documents* page, or the button on the conversation page. |
 | `dismissed` | Missed, and you said it is dealt with. | Nothing; asking for that conversation's pictures tries it again. |
 | `ignored` | A video, or a file over 50 MB. Only pictures and PDF files up to that size are kept; the reason is shown. | Look at it on the booking platform. |
 | `purged` | Deleted with the documents of the stay. | Nothing. |
+
+When several messages of a stay carried the same file, one of them is `stored` and the
+others are `duplicate`. A database written by an earlier version could show such a file
+with duplicates only: the first start after the update makes one of them `stored`,
+without downloading anything.
 
 What comes back is checked before it is stored: a web page, an error message or plain
 text in place of a picture counts as a failed download with the reason "the link has
@@ -483,16 +703,17 @@ conversations of five missing ones again, tries the links it gets, stores nothin
 prints what the platform answered. It also opens every stored document once: one that
 cannot be read is named by its id, with what can be done about it. The report holds
 ids, counts, host names and reasons only, never a name, a message text, a whole link or
-a token, so it is safe to pass on when you ask for help. A picture that waits with the
-reason "the platform allows two readings of a conversation a minute" has nothing wrong
-with it: two commands ran close together, and the next run fetches it. If the platform
-no longer hands the file out, or only in a form that needs its own login, no tool can
-download it: save it from the booking site yourself and store it with `docs add` (web:
-*Guests* > a reservation > Upload), then put the entry aside with `docs dismiss` or
-*Dealt with* on the *Documents* page. That
-is also the way in when the backend does not deliver attachments at all or a guest
-sends the document by mail. A guest can also take a message back on the booking site;
-its picture is then gone from the conversation.
+a token, so it is safe to pass on when you ask for help: where the platform answered
+with an error, the report gives the HTTP status and not the platform's own words. A
+picture that waits with the reason "the platform allows two readings of a conversation
+a minute" has nothing wrong with it: two commands ran close together, no try is used
+up, and the next run fetches it. If the platform no longer hands the file out, or only
+in a form that needs its own login, no tool can download it: save it from the booking
+site yourself and store it with `docs add` (web: *Guests* > a reservation > Upload; a
+file of up to 25 MB), then put the entry aside with `docs dismiss` or *Dealt with* on
+the *Documents* page. That is also the way in when the backend does not deliver
+attachments at all or a guest sends the document by mail. A guest can also take a
+message back on the booking site; its picture is then gone from the conversation.
 
 With Beds24, its documentation says a picture from Airbnb stays available for an hour
 and that *Reload messages* in the Beds24 control panel fetches it again: press that
@@ -826,6 +1047,12 @@ Providers:
 Whichever provider: guest documents and the guest register are **never** sent to a
 model, and prompts and drafts are never logged.
 
+One other thing can go to this model, and only when you write it in the config file:
+with `reader = "assistant"` under `[cleaning]`, a picture of the cleaner's statement
+that you hand in to be read (see [Cleaning statement](#cleaning-statement), which says
+what is sent). Without that line no picture goes to a model, whatever the provider.
+`rentalkit assistant status` shows which of the two it is.
+
 What makes the drafts useful:
 
 - **House information.** Write the facts in `~/.config/rentalkit/house_info.md`:
@@ -856,6 +1083,336 @@ out. A reservation whose invoice cannot be read from the platform gets one
 `unavailable` row with an empty amount and no total (in JSON: `"total": null` and an
 `"unavailable"` text), and the export goes on with the others.
 
+### Ledger
+
+```sh
+rentalkit ledger [--year 2026 | --month 2026-08 | --from 2026-01-01 --to 2026-06-30]
+                 [--by arrival|departure] [--out ledger.csv] [--no-names] [--refresh]
+                 [--all-cleaning] [--json]
+```
+
+One row for each confirmed stay of a period: its income, its guests, its documents and
+what the cleaner charged for it, with a total for each month and for the period. Without
+a period it is the current year at the property. `--by` says which date decides the
+period and the month a stay falls in: its arrival (the default) or its departure.
+Everything is read from the local database, so run `rentalkit sync --all` first. A
+period without a stay gives one sentence. `--year` with `--month`, `--from` without
+`--to` and `--out` with `--json` are refused in one line.
+
+**What a row holds.**
+
+| Column | Where it comes from |
+|--------|---------------------|
+| `code` | The Airbnb confirmation code, or `<backend>:<id>` for a booking without one. |
+| `channel`, `arrival`, `departure`, `nights` | The reservation. |
+| `guest_name` | The booking's name, as the reservation list shows it. |
+| `country` | The guest's country, where the platform gives it. |
+| `adults`, `children`, `infants`, `guests` | The reservation. `guests` is adults plus children. |
+| `registered` | How many guests are in the guest register for the stay. |
+| `documents` | How many documents are on file for the stay. |
+| `guest_paid` | What the guest paid in total, where Hospitable's listing names it. Blank with Beds24 and Smoobu. |
+| `accommodation`, `cleaning_fee`, `other`, `taxes`, `platform_fee` | The sums of the stay's money lines of the kinds `accommodation`, `cleaning`, `other`, `tax` and `host_fee` (see [Invoices](#invoices)), with their signs. |
+| `payout` | The `payout` line. Where the platform gives none: the sum of the charge lines, and the row says "payout worked out from the lines". |
+| `cleaning_cost` | What the cleaner charged for the stay (see below). |
+| `left` | `payout` minus `cleaning_cost`, when both are known. |
+| `currency` | Of the money lines, else of the reservation. |
+| `remarks` | Why a number is missing, and what else is to be said about the stay. |
+
+The ledger shows nothing from a document or from the guest register beyond those two
+counts.
+
+**A blank is not a zero.** A number that is not known is left blank: an empty cell in
+the CSV file, `null` in JSON, a dash in the terminal and on the page. A stay without
+stored money lines has blank money columns and the remark "money not read yet", and a
+column with no money line of its kind is blank as well. Every total says how many rows
+it covers ("payout: 12 of 14 stays"). Amounts of different currencies are never added:
+a period with two currencies has two totals.
+
+**Cancelled bookings** are not listed, with one exception: a cancelled booking for which
+a payout that is not zero is stored. It is listed after the confirmed stays of its
+month with the remark "cancelled, paid out", and counts in the money totals but not in
+the stays, nights and guests. Where the platform's listing carries the money (Hospitable),
+a sync replaces the lines of a booking that was cancelled with what the listing says
+after the cancellation, so a payout that was taken back does not stay in the ledger.
+With another backend the lines are the ones read while the booking was confirmed. Either
+way, check with the platform that the payout was not taken back.
+
+**Where the money lines come from.** Hospitable's reservation listing carries the money
+of each stay, so a sync stores the lines of the confirmed stays it lists with no
+further request. The first time the ledger is read with Hospitable after an update, the
+confirmed stays stored before get their lines from the reservation data that is in the
+database already, again with no request. With Beds24 and Smoobu the money of a stay
+takes one request for each stay and is read only when you ask:
+`rentalkit ledger --refresh` asks the platform for the confirmed stays of the period
+that have no money lines, at most 50 stays in one run. It says how many it read, names
+by their codes the stays that could not be read, and says how many are left: run it
+again for those. One stay that fails does not stop the others. A stay for which the
+platform had no money lines is named, gets the remark "the platform gave no money lines
+when it was asked" and is not asked about again by `--refresh`;
+`rentalkit invoices export` reads every stay of a period again. A backend that gives no
+invoice data refuses `--refresh` in one line.
+
+**The cleaning cost.** The lines of the stored cleaner's statements go to the stays
+the way the [cleaning check](#cleaning-statement) puts them: the cleaning after a stay,
+a second cleaning, a cleaning during it. The cost of a stay is the sum of its lines. A
+stay that ended in a month whose statement is stored, and that no line belongs to, has a
+blank cost and the remark "no cleaning on the statement of 2026-08": the ledger never
+decides that a cleaning cost nothing. Where the statement of that month is not stored
+the remark is "cleaning statement of 2026-08 not stored yet", and for a stay that has
+not ended "not ended yet". Lines of a statement in another currency than the stay's
+money are not counted for it, and the row says so. Statement lines that belong to no
+stay are shown with the total of their month and of the period, and are taken off what
+is left only with `--all-cleaning`. As long as no statement is stored at all, the
+cleaning cost and what is left are not shown in the terminal and on the page, and are
+empty in the file.
+
+**The file.** `--out ledger.csv` writes one row for each stay and no total row, readable
+by you only (mode `0600`), under this header:
+
+```
+code,channel,arrival,departure,nights,guest_name,country,adults,children,infants,guests,registered,documents,guest_paid,accommodation,cleaning_fee,other,taxes,platform_fee,payout,cleaning_cost,left,currency,remarks
+```
+
+Dates are written as `2026-08-01` and amounts with a dot. A name or a remark that a
+spreadsheet would take for a formula gets an apostrophe in front. `--no-names` leaves
+the guest's name out of the table, of the file (the header is then the same without
+`guest_name`) and of the JSON: for a file that is handed to somebody else. `--json`
+prints the rows, the totals of the months and of the period and the notes as JSON.
+Writing the file, and downloading it from the page, is recorded in the audit log with
+the period, the number of rows and whether the names were in it.
+
+### Cleaning statement
+
+Once a month the cleaner hands in a statement: the days of cleaning and the fee for
+each. The check compares it with the stays: one cleaning after each stay, at the fee
+agreed for the number of guests.
+
+```sh
+rentalkit cleaning read statement.jpg --out november.csv    # a picture or a PDF into lines
+rentalkit cleaning import november.csv [--month 2026-11] [--replace]
+rentalkit cleaning check [--month 2026-11] [--csv check.csv]
+rentalkit cleaning list
+rentalkit cleaning show --month 2026-11     # the stored lines as CSV, to correct them
+rentalkit cleaning remove --month 2026-11
+rentalkit cleaning fees                     # the agreed fee in words and for 1 to 8 guests
+```
+
+**The lines.** One for each cleaning: the date, the amount, and if you like the number
+of guests the statement gives and a note. As CSV text the cells are separated by a
+comma, a semicolon, a tab or `|`. A header is optional (`date`, `amount`, `guests`,
+`note`, or the words for them in Italian, German, French or Spanish); a column the tool
+does not use, such as `hours`, is left out with a notice. When the header names more than
+one column for an amount, the one called `total` is taken as what a cleaning costs, with
+a notice; without such a column the file is refused, because nothing says which amount
+to compare. Lines before the first line with a number, such as a title, are left out
+with a notice. A row that begins with `total` is the statement's own total: the check
+says whether the lines add up to it, which catches a line lost on the way. The example
+[`docs/examples/cleaning/statement-example.csv`](docs/examples/cleaning/statement-example.csv):
+
+```csv
+date,amount,guests,note
+2026-11-03,50.00,2,
+2026-11-08,60.00,3,
+2026-11-14,50.00,2,
+2026-11-19,70.00,4,
+2026-11-24,50.00,,after a late checkout
+2026-11-29,50.00,2,
+total,330.00,,
+```
+
+The file is text in UTF-8, which a spreadsheet writes as "CSV UTF-8". Its plain "CSV"
+(Windows-1252) is read as well, with a notice, because a letter with an accent in a note
+may come out wrong; so is its "Unicode text" (UTF-16). A workbook (`.xlsx`, `.xls`,
+`.ods`) is refused with what to do: save the sheet as CSV, or paste its lines.
+
+Dates are read as `2026-11-03`, `03/11/2026`, `03.11.2026` or `3/11`; amounts as `50`,
+`50,00`, `€ 50.00` or `1.050,00`. `03/11/2026` is the 3rd of November unless
+`day_first = false`. A date without a year is put next to the month you give with
+`--month`; without a month it is the latest such day that is not after today, and the
+month of the statement is the one most of its lines fall in. When that puts the lines
+more than 300 days back, a notice says which month they were read as and asks you to
+give the month. A date more than 45 days from that month is refused, with the question
+whether day and month were swapped. A month you give in which none of the lines falls
+is refused as well, and when most of them fall outside it a notice says so. One row
+that cannot be read and nothing is stored: the error names the first ten such rows and
+counts the rest.
+
+An amount is never guessed. A letter among the digits (`6O`) is refused, as is a line
+longer than 500 characters. A point or a comma before exactly three digits is the
+separator of thousands, so `30.500` is 30500.00: a notice names the first amount read
+that way, in case 30.50 was meant. In a file whose cells are separated by commas, an
+amount written with a decimal comma (`62,50`) falls into two cells; where the lines look
+like that, a notice asks for semicolons between the cells.
+
+A sheet written by hand often looks like this, and is taken as it stands: a day, the
+amount as a fixed part plus a part for the guests, and under the lines the total with
+its result.
+
+```
+3/11 - 60+15
+8/11 - 60+30
+14/11 - 60+15
+---------
+180+60 = 240 €
+```
+
+The amount of such a line is the sum. Its parts are kept, shown next to it
+(`75.00 (60+15)`) and written back by `cleaning show`. Such a line may also give the
+guests, next to a word for them, and a note: `3/11 - 75 - 2 guests - late checkout`. A
+line in which more than one number could be the amount, like `3/11 75 2`, is refused,
+and the error says how to write it. So is a line with a number on either side of the
+word for the guests when either could be their number (`3/11 50 pers 2`), and a sum
+written with a result it does not add up to (`3/11 60+15 = 80`).
+
+**A picture.** `cleaning read` reads a photo, a screenshot or a PDF and prints the lines
+as CSV or writes them to the file named by `--out`, which is never written over.
+Nothing is stored at that step: a reading can miss a line or mistake a digit, so check
+every line against the picture, correct the file and then import it. Text that gave no
+line is listed. A picture handed to `cleaning import` is not imported: the command
+tells you to read it first. A picture of more than 50 million pixels is refused with its
+size, whatever the size of its file; a JPEG that large is read at a half, a quarter or an
+eighth of it instead.
+
+Who reads the picture is the setting `reader` under `[cleaning]`:
+
+| `reader` | Who reads the picture | What leaves this machine |
+|----------|-----------------------|--------------------------|
+| `ocr` (default) | The text recogniser that reads the guest documents (the `ocr` extra and `tesseract`, see [Guest register](#guest-register)). | Nothing. |
+| `assistant` with `provider = "local"` | The model of your own model server, at `base_url` under `[assistant]`. | A request to that server, and nothing beyond it. |
+| `assistant` with `provider = "anthropic"` | Claude. | A request to Anthropic, outside your network. |
+| `assistant` with `provider = "off"` | Nobody: the picture is refused, and the error names the two settings. | Nothing. |
+
+With `ocr`, printed sheets are read well; handwriting, also neat handwriting, often is
+not, and then typing the few lines is quicker. A line in which more than one number
+could be the amount is pointed out: the reading takes the last one.
+
+With `assistant` the sheet is read by the model of the [reply assistant](#reply-assistant).
+It is meant for the sheets the recogniser reads badly, handwritten ones above all; how
+well it reads depends on the model. It is your choice, made in the config file, and
+off until you write the line:
+
+```toml
+[cleaning]
+reader = "assistant"          # a picture of a statement goes to the model below
+
+[assistant]
+provider = "local"            # or "anthropic": then it goes to Anthropic
+model = "llama3.2-vision"     # local: a model of your server that reads pictures
+```
+
+Next to the name of the model and the technical settings of a request, it holds two
+things and no more:
+
+- **The picture**, made ready on this machine first: turned upright, scaled down until
+  its longer side is at most 2000 pixels, and written again as a JPEG that holds the
+  pixels alone, so the place, the time and the device that a phone writes into a photo
+  are not in it. Of a PDF the first page is sent. What is written on the sheet goes as
+  it is, a name or an address on it included.
+- **The instructions for reading it**, the same for every picture, with how your sheets
+  write a date (`day_first`) and the month you gave (with `--month`, or in the form of
+  the page), or today's date without one.
+
+No stay, no guest, no agreed fee and no file name is in it. The picture goes out in one
+request, which is not sent again when the service fails or does not answer: the error
+says so, and you run the command again. The log gets the provider and the size of what
+was sent, and nothing of what the request or the answer holds, also when the variable
+`ANTHROPIC_LOG` of the SDK asks for more.
+`cleaning read` prints where the picture goes before it sends it, and the *Cleaning*
+page says it above the button *Read the file*. With `provider = "anthropic"`, what
+Anthropic keeps of a request is a matter of its terms, not of this tool. No other
+picture can be sent to a model: guest documents have no way to it.
+
+The answer of the model is taken as data. Rows that read as lines of a statement
+become the proposal; whatever else it wrote is listed as not understood, and nothing a
+sheet or an answer says is carried out. A model can also write a line the sheet does
+not have, so the lines are checked against the picture all the same. To make the
+picture ready this reader needs the `ocr` extra (`tesseract` is not needed); a local
+model must be one that reads pictures; Claude needs the `assistant` extra and the key
+of `rentalkit assistant setup`. Without that key stored no picture is sent, whatever
+other credentials for Anthropic the machine holds.
+
+**How a line finds its stay.** Only confirmed reservations count.
+
+1. A day strictly inside a stay is a cleaning *during a stay*: it has no expected fee.
+2. Otherwise the line belongs to the stay that ended last, on that day or before it,
+   at most 62 days earlier. A cleaning on the day the next guests arrive belongs to
+   the stay that left.
+3. A second line after the same stay is a *second cleaning*, with no expected fee. It
+   is not handed on to an older stay.
+4. With no such stay the line has *no stay*.
+
+The lines of the statements before and after take part, so a cleaning on the 1st for a
+stay that ended on the 30th is found whichever month you look at. Two stored stays with
+the same arrival and departure, of which at least one has no code of the platform, are
+one booking that was read through two backends: it counts once, and a note names the two.
+
+**The fee.** What was agreed, under `[cleaning]` in the config file, in one of three
+forms. A fee up to a number of guests and an amount for each guest beyond them:
+
+```toml
+[cleaning]
+base = 50
+included_guests = 2
+per_extra_guest = 10
+```
+
+A fixed part plus an amount for every guest, as on the sheet above (60 plus 15 for
+each guest):
+
+```toml
+[cleaning]
+base = 60
+included_guests = 0
+per_extra_guest = 15
+```
+
+Or a fee for each size of party, "up to 2 guests", "up to 4 guests", with
+`per_extra_guest` for each guest beyond the largest:
+
+```toml
+[cleaning.by_guests]
+2 = 50
+4 = 60
+```
+
+`counts` says whose number sets the fee: `departing`, the guests who left (the
+default), or `arriving`, the next to arrive. The number is adults plus children, and
+infants too with `infants = true`. A difference of up to `tolerance` is not reported.
+Without a rule the statement is still checked: each line is compared with the fee
+charged most often for the same number of guests in the stored statements, which takes
+three lines with that number.
+
+**What the check shows.** For each line the stay that left and the next to arrive,
+each with its number of guests, the expected fee, the difference, and a status: `ok`,
+`differs`, `guests differ` (the statement gives another number of guests than the
+booking and the amount is as expected), `not compared` (nothing to compare with),
+`second cleaning`, `during a stay`, `no stay`. A differing amount that is the fee for
+another number of guests says so: "110.00 is the fee for 4 guests; the booking has 3".
+When lines differ and the other setting of `counts` would make more of them fit, the
+check says that too; it never changes the setting. Then the stays that ended in the
+month and have no line, with the fee the rule gives (one that ended in the last three
+days may be on the next statement), and the totals in sentences: what all lines charge;
+for the lines with an expected fee what they charge, what was expected, how many of
+them differ and in which direction, so that two lines that cancel out are not called
+"no difference"; what the lines without an expected fee and the stays without a line
+come to; how many lines and stays belong to a neighbouring month; and whether the lines
+add up to the statement's own total.
+
+`--csv` writes the check to a file for a spreadsheet, readable by you only: the lines
+with their stays, the stays without a line, the two totals, the statement's own total
+with its difference, and as rows named `note` the sentences the check ends with. A file
+that exists is not written over. On the screen the table needs about 150 columns, more
+when the statement gives guests or notes; on a narrower console the same is printed line
+by line in words, so that no day and no amount is ever cut. On the *Cleaning* page,
+*Edit* puts the stored lines of a month back into the text box, to be corrected and
+saved in their place.
+
+**What it cannot know.** Whether a cleaning took place, and how many people really
+stayed: the number is the one of the booking. Whether an extra cleaning or a higher fee
+was agreed for one stay: a second cleaning and a cleaning during a stay are shown
+without an expected fee, for you to judge. And a stay that is not in the local cache:
+run `rentalkit sync --all` first.
+
 ### Everything at once
 
 ```sh
@@ -885,17 +1442,24 @@ FastAPI with server-rendered pages:
 
 | Page | What you do there |
 |------|-------------------|
-| Overview | Stays in house, next arrivals with their register status, unread threads, missed and waiting attachments, last sync and why it failed when it did, *Sync now*. |
-| Reservations | The list, filtered. |
+| Overview | Stays in house, next arrivals with their register status, unread threads, missed and waiting attachments, the nights taken in the next six weeks, last sync and why it failed when it did, *Sync now*. |
+| Reservations | The list, filtered. Each stay has three buttons, *Messages*, *Documents* and *Guests*, with how many messages and documents are stored and how many guests are registered; the *Messages* button is marked when a guest message is unread. |
 | Messages | Inbox and threads; what became of each attachment and a button to download the ones not stored; similar past questions; *Suggest a reply*; preview, then send; a reply that is still being delivered, or that the conversation never showed. |
 | Guests | Per month: booked, registered, to review. Per reservation: check, edit, add, upload a document, read again. |
 | Exports | Install a profile bundle, fill in the values that are yours; each profile has its own form with the month or the day filled in; check what would be left out, download. |
 | Knowledge | Search past questions; the most frequent ones. |
 | Report | The monthly report. |
-| Prices | Upload a CSV, see the diff, type the confirmation. |
+| Prices | Upload a CSV, see how it was read and the diff, type the confirmation. The saved periods: name them, remove them from the calendar (preview, then the confirmation), forget them; take over the periods of a file; the file for another span as a download; what the calendar holds, and its other prices saved as periods. |
 | Documents | The stored documents; view one; the attachments that could not be downloaded, with the reason, *Try all of them again* and *Dealt with*; *Fetch the pictures of earlier stays*. |
+| Ledger | One year or one month: the stays with guests registered and booked, documents, payout, cleaning cost and what is left, a total for each month, the totals of the period; *Download CSV*; *Read the money of N stays* for the stays without money lines. |
 | Invoices | Export. |
+| Cleaning | The agreed fee in words; the lines of a month typed, pasted or read from a file or a picture into the text box, looked over and saved; who reads a picture and where it goes for that; the stored statements; a stored statement put back into the text box to be corrected; the check of a month and its download as CSV. |
 | Backend | Capabilities and credential status. |
+
+The pages of one stay (its conversation, its guests and documents) share a head with
+the stay's dates and two tabs, so you move between them without going back to a list.
+On a laptop the places stand in a sidebar; on a phone the four daily ones stand in a bar
+at the bottom and the rest under *More*. Light and dark follow the device.
 
 There is no JavaScript and no external asset. One password, a signed session cookie, a
 CSRF token on every form, a strict content security policy, and lockout after five wrong
@@ -923,10 +1487,16 @@ the platform has not shown yet (see [Messages](#messages)). Other days are set w
 
 A run says in one line each what it could not do:
 
-- A conversation that could not be read is listed by its reservation id with the
+- A conversation that could not be read is listed by its booking code with the
   reason: the HTTP status the platform answered with, or the kind of error when there
   was no usable answer. Nothing has to be done: the next run reads it again, and the
   line says so. Of a long list the first ten are named and the rest counted.
+- A conversation the platform refuses by itself (HTTP 404, say, or HTTP 403 for that
+  conversation alone) has its own line: the next run asks for it again. Refused a
+  second time in a row, in a run that is handed other conversations, it is a note and
+  no longer an error: the run names it with its booking code and the answer, and each
+  run still asks for it. A run that is handed no conversation at all stays an error:
+  nothing then shows that the refusals are about single conversations.
 - When three conversations in a row get no answer, or still an error on the platform's
   side after several tries (HTTP 500 and up; with Smoobu only 502 to 504, because
   Smoobu answers a wrong request with a plain 500), one more is asked for, from the
@@ -935,11 +1505,12 @@ A run says in one line each what it could not do:
   tried, and the run goes on with the pictures of the conversations it did read. When
   it answers, the platform is there and the reading goes on, so a few bookings next to
   each other whose conversations fail for good do not keep the others from being read.
-  An answer that refuses one conversation by itself does not count at all. When the
-  list of reservations that the conversations are chosen from gets no answer, no
-  conversation is asked for in that run. When a run stops asking, a picture that waits
-  for its conversation to be read again waits for the next run, and that does not count
-  as a failed try.
+  An answer that refuses one conversation by itself (HTTP 404, say, or HTTP 403 while
+  other conversations are handed out) does not count at all. When the list of
+  reservations that the conversations are chosen from gets no answer, no conversation
+  is asked for in that run. When a run stops asking, a picture that waits for its
+  conversation to be read again waits for the next run, and that does not count as a
+  failed try.
 - A run that is stopped by a rate limit or by a rejected token still counts the
   conversations and messages it had stored before that. After a rate limit the next
   run goes on by itself; a rejected token needs a new one, and the line names
@@ -951,7 +1522,7 @@ A run says in one line each what it could not do:
 The first error line of the last run is kept and shown on the *Overview* of the web
 interface, under *Last sync*, until a run without errors. What stopped a run is its
 first line, so a rejected token is seen there, not only in the log.
-`rentalkit sync --all` ends with exit status 1 when a run had an error.
+`rentalkit sync --all` ends with exit status 1 when a run had an error, not for a note.
 
 ### Docker, on a home server or NAS
 
@@ -1052,6 +1623,7 @@ info` prints the live version with notes.
 | Read calendar prices | Yes | Yes | Yes |
 | Write prices | Yes | Yes (in the currency's smallest unit; applied in the background and checked for up to a minute; up to 1,095 days ahead) | Yes |
 | Write min stay | Yes | Yes (with the price) | Yes |
+| Base price and default min stay | No | Yes in the API description (the nightly and the weekend rate, published as beta; the default minimum stay by weekday, and which channels have one of their own); **not live-verified** | No |
 | Read messages | Yes | Yes (a conversation at most twice a minute; a third reading within the minute is not sent) | Yes |
 | Send text message | Yes (OTA bookings only) | Yes (two a minute per reservation; delivered in the background) | Yes |
 | Mark message read | Yes | No (kept locally) | No (kept locally) |
@@ -1132,9 +1704,13 @@ Guest identity documents are sensitive personal data.
 
 - Documents and guest records are encrypted at rest (Fernet); the key is in the OS keychain (or the encrypted secrets file in a container). Folders are `0700`, files `0600`. Lose the key and they are gone. If the key is missing while encrypted documents exist, nothing new is stored until it is back, so that the loss is noticed and not papered over with a new key.
 - `docs_dir` should sit outside any cloud-synced folder; rentalkit warns if it looks like one.
-- Documents are read on your own machine. No image, no recognised text and no guest record is sent to any service, including the reply assistant.
+- Guest documents are read on your own machine. No image, no recognised text and no guest record is sent to any service, including the reply assistant, whatever the settings.
 - The reply assistant is off by default. With `provider = "local"` conversation text goes to your own model server; with `provider = "anthropic"` it goes to Anthropic. `rentalkit assistant status` says which before you use it. It never sends a message.
+- A picture of a cleaner's statement is not kept: no file of it stays, and nothing of it goes into the database or a log. `rentalkit cleaning read` holds it in memory only, and so does the web page: what is sent through the forms of the *Cleaning* page is never put into a temporary file. The stored lines hold days, amounts and notes, and no guest data.
+- Who reads that picture is `reader` under `[cleaning]`. With `reader = "ocr"`, the default, it is read on your own machine and nothing leaves it. With `reader = "assistant"` one request goes to the model of `[assistant]`: to your own model server with `provider = "local"`, to Anthropic with `provider = "anthropic"`; with `provider = "off"` the picture is refused and nothing is sent. The request is not repeated after a failure, and to Anthropic it is made only with the key stored by `rentalkit assistant setup`. That request holds the picture (of a PDF the first page), turned upright, scaled down to at most 2000 pixels on its longer side and written again as a JPEG without the place, time and device a photo carries, and the instructions for reading it, with how dates are written and the month you named or today's date. It holds no stay, no guest, no agreed fee and no file name. What is written on the sheet goes as it is. The command and the page say where the picture goes before it is sent, and the log gets the provider and the size of what was sent. It is the only picture that can go to a model.
+- The web pages read nothing of a form before the login is known. A request that changes something is answered from its headers alone when nobody is logged in (the way to the login) or when it is larger than its page takes (a sentence): nothing of it is read into memory or into a file.
 - Export files are written only when you ask, readable by you only, and uploaded by you. A per-guest file holds personal data: delete it after the upload.
+- The ledger holds the booking's guest name next to the money of the stay, and of the documents and the guest register only how many there are. Its file is written only when you ask and is readable by you only; `rentalkit ledger --no-names` writes it without the names.
 - Retention is yours to decide: `retention_days`, `docs purge`, `guests purge`. Days count from the end of the stay; for a document from the day it was stored, when that is later. Purging a guest erases the personal data and keeps the nationality, so past head counts stay right. No legal assumption is built in.
 - Logs and the audit table hold ids, counts and sizes only: no message text, guest names, document contents, prompts, drafts, tokens or secrets. Auth headers are redacted in debug output. With `-v` only rentalkit's own debug lines are printed: each request to the platform's API with its path and status, never a whole link or a token.
 - Message text and guest names from the channel manager are stored unencrypted in the SQLite cache (file mode `0600`).
@@ -1147,17 +1723,21 @@ src/rentalkit/
   cli.py            typer app, thin
   config.py         settings, paths, guard rails, backend selection
   secrets.py        OS keychain, or encrypted file for containers
-  models.py         Reservation, Message, Attachment, Guest, InvoiceLine, PriceRange, CalendarDay
+  models.py         Reservation, Message, Attachment, Guest, InvoiceLine, PriceRange, PricePeriod,
+                    CalendarDay, CleaningLine, CleaningStatement
   countries.py      ISO country codes
-  store.py          SQLite cache + audit log
+  store.py          SQLite cache + audit log + saved price periods
   backends/         base.py (protocol, capabilities), factory.py, http.py, beds24.py, hospitable.py, smoobu.py
   services/         reservations, reports, prices, messages, documents, invoices, sync,
+                    periods (price periods for another year), saved_periods (against the
+                    calendar),
                     diagnose (attachment check), idscan (document reader),
-                    guests (register), exports (profiles),
-                    knowledge (past answers), assistant + assistant_local + assistant_claude
+                    guests (register), exports (profiles), ledger (one row per stay),
+                    knowledge (past answers), assistant + assistant_local + assistant_claude,
+                    cleaning (the cleaner's statement and its check)
   templates/        message templates
   web/              FastAPI app, pages, stylesheet
-docs/examples/      example export profiles with invented codes
+docs/examples/      example export profiles with invented codes, an example cleaning statement
 tests/
   contract/         one suite run against all three adapters, HTTP mocked
   unit/             services, store, CLI, web

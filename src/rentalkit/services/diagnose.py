@@ -15,10 +15,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..backends.base import RentalBackend
-from ..errors import RentalkitError
+from ..errors import AttachmentUnavailableError, RentalkitError
 from ..models import Attachment, Message
 from ..store import ATTACHMENT_STATUSES, MANUAL, AttachmentRow, DocumentRow, Store
 from .documents import BROWSER_PICTURES, Vault, detect_type, not_a_file
+from .messages import failure_reason
 
 # Words in a field name that suggest it carries, or points to, a file.
 FIELD_HINTS = ("attach", "image", "photo", "picture", "file", "media", "document")
@@ -261,7 +262,20 @@ def _kind(data: bytes) -> str:
 
 
 def _said(exc: Exception) -> str:
+    """The text of an error that this package worded by itself, from a message id, a
+    host name or a status: a link that is not fetched, a download that fails."""
     return " ".join(str(exc).split())[:200] or type(exc).__name__
+
+
+def _answered(exc: Exception) -> str:
+    """What the platform answered to a request, for a report that is passed on when
+    asking for help: the HTTP status or the kind of error, as in the log of the
+    scheduled job. The text of such an error may quote the platform's answer, and nobody
+    knows what a platform writes into one. An error about a file that cannot be had is
+    this package's own sentence and is kept."""
+    if isinstance(exc, AttachmentUnavailableError):
+        return _said(exc)
+    return failure_reason(exc)
 
 
 class Prober:
@@ -289,7 +303,7 @@ class Prober:
                     self._threads[row.res_key] = (thread, "")
                 except RentalkitError as exc:
                     self._threads[row.res_key] = (
-                        None, f"reading the conversation again gave: {_said(exc)}")
+                        None, f"reading the conversation again gave: {_answered(exc)}")
         thread, note = self._threads[row.res_key]
         if thread is None:
             return None, note
@@ -316,6 +330,7 @@ class Prober:
             try:
                 answer = client.download(attachment.url)
             except RentalkitError as exc:
+                # A plain download of the link: the client words this error itself.
                 return f"{prefix}{which} gave an error: {_said(exc)}"
             kind = answer.content_type.split(";", 1)[0].strip() or "no type given"
             return (f"{prefix}{which} answered HTTP {answer.status_code} ({kind}) from "
@@ -323,5 +338,5 @@ class Prober:
         try:
             data = self.backend.fetch_attachment(attachment)
         except RentalkitError as exc:
-            return f"{prefix}asking the platform for the file gave: {_said(exc)}"
+            return f"{prefix}asking the platform for the file gave: {_answered(exc)}"
         return f"{prefix}asking the platform for the file gave {_kind(data)}"

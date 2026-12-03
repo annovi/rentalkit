@@ -1,11 +1,8 @@
 {% extends "base.html" %}
 {% block title %}{{ reservation.guest_name or reservation.key }} · rentalkit{% endblock %}
 {% block content %}
-<h1>{{ reservation.guest_name or reservation.key }}</h1>
-<p class="muted">{{ reservation.key }} · {{ reservation.arrival }} → {{ reservation.departure }} ·
-{{ reservation.nights }} night(s) · {{ reservation.guests }} guest(s) ·
-<span class="badge {{ reservation.status.value }}">{{ reservation.status.value }}</span> ·
-<a href="/guests/{{ reservation.key }}">guest register: {{ registered }} of {{ reservation.guests }}</a></p>
+{% set tab = "messages" %}
+{% include "_stay_header.html" %}
 
 {% if documents %}
 <div class="panel">
@@ -21,7 +18,7 @@
 </div>
 {% endif %}
 
-<div class="panel">
+<div class="panel talk">
   {% for m in thread %}
   <div class="msg {{ m.sender.value }}{{ " unconfirmed" if m.unconfirmed }}">
     <div class="meta">{{ m.sender.value }} · {{ m.sent_at | stamp }}{% if m.pending and not m.unconfirmed %} · handed to {{ backend_name }}, being delivered{% endif %}</div>
@@ -67,7 +64,7 @@
 </div>
 
 {% if preview %}
-<div class="panel">
+<div class="panel draft">
   <h2>Preview: nothing has been sent yet</h2>
   <pre class="preview">{{ preview }}</pre>
   <form class="row" method="post" action="/messages/{{ reservation.key }}/send">

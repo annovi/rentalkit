@@ -1,12 +1,13 @@
 """A language model served on this machine or on the home network.
 
 Talks to any server with the OpenAI-compatible chat and embeddings endpoints that local
-runners offer (Ollama, LM Studio, llama.cpp, vLLM). The text never leaves that server.
-Prompts and answers are never logged.
+runners offer (Ollama, LM Studio, llama.cpp, vLLM). What is sent never leaves that
+server. Prompts, pictures and answers are never logged.
 """
 
 from __future__ import annotations
 
+import base64
 import re
 from typing import Any
 
@@ -15,6 +16,8 @@ import httpx
 from ..errors import RentalkitError
 
 TEMPERATURE = 0.3
+# A reading of a sheet is a copy of what is written on it: nothing is to be varied.
+READING_TEMPERATURE = 0
 _THINKING = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.DOTALL | re.IGNORECASE)
 
 
@@ -48,22 +51,43 @@ def clean(text: str) -> str:
     return _THINKING.sub("", text).strip()
 
 
-def chat(base_url: str, model: str, system: str, user: str, *, timeout: float) -> str:
-    """One answer of `model` to a system prompt and a user message."""
+def _answer(base_url: str, model: str, system: str, content: Any, *, temperature: float,
+            timeout: float) -> str:
+    """One answer of `model` to a system prompt and the content of one user message."""
     body = _request("POST", f"{base_url}/chat/completions", timeout=timeout, json={
         "model": model,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "temperature": TEMPERATURE,
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": content}],
+        "temperature": temperature,
         "stream": False,
     })
     try:
         text = body["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         raise RentalkitError("the local model server returned an unexpected answer") from exc
-    text = clean(text or "")
+    text = clean(text or "") if isinstance(text, str) else ""
     if not text:
         raise RentalkitError("the local model returned no text")
     return text
+
+
+def chat(base_url: str, model: str, system: str, user: str, *, timeout: float) -> str:
+    """One answer of `model` to a system prompt and a user message."""
+    return _answer(base_url, model, system, user, temperature=TEMPERATURE, timeout=timeout)
+
+
+def read_picture(base_url: str, model: str, system: str, user: str, jpeg: bytes, *,
+                 timeout: float) -> str:
+    """One answer of `model` to a system prompt and a user message that shows a picture.
+
+    The picture is an `image_url` part of the user message, written as a data URL: it
+    travels inside the request, and the server is given no link to fetch.
+    """
+    picture = "data:image/jpeg;base64," + base64.standard_b64encode(jpeg).decode("ascii")
+    content = [{"type": "text", "text": user},
+               {"type": "image_url", "image_url": {"url": picture}}]
+    return _answer(base_url, model, system, content, temperature=READING_TEMPERATURE,
+                   timeout=timeout)
 
 
 def embed(base_url: str, model: str, texts: list[str], *, timeout: float) -> list[list[float]]:

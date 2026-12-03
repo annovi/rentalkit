@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -18,14 +19,21 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from .errors import RentalkitError
 from .models import (
+    MOVES,
     PENDING_PREFIX,
     Attachment,
+    CleaningLine,
+    CleaningStatement,
     InvoiceLine,
     Message,
+    PricePeriod,
     Reservation,
     ReservationStatus,
+    SavedPeriod,
     Sender,
+    name_key,
 )
 
 SCHEMA = """
@@ -154,6 +162,24 @@ CREATE TABLE IF NOT EXISTS invoice_lines (
     PRIMARY KEY (backend, backend_id, idx)
 );
 
+CREATE TABLE IF NOT EXISTS cleaning_statements (
+    month TEXT PRIMARY KEY,          -- YYYY-MM
+    currency TEXT NOT NULL,
+    stated_total TEXT,               -- the total the statement itself gives, if any
+    source TEXT NOT NULL,            -- csv, picture or typed
+    imported_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cleaning_lines (
+    month TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    amount TEXT NOT NULL,
+    guests INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    parts TEXT,                      -- an amount written as a sum, as written: 60+15
+    PRIMARY KEY (month, idx)
+);
+
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
@@ -168,6 +194,20 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL,
     PRIMARY KEY (backend, key)
 );
+
+CREATE TABLE IF NOT EXISTS price_periods (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    price TEXT NOT NULL,
+    weekend_price TEXT,
+    min_stay INTEGER,
+    moves TEXT NOT NULL DEFAULT 'date',
+    origin TEXT NOT NULL,      -- push | file | calendar
+    saved_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS price_periods_start ON price_periods (start_date);
 """
 
 
@@ -226,6 +266,18 @@ PENDING_KEPT = timedelta(days=7)
 UNREAD_GRACE = timedelta(days=1)
 # How far the platform's clock and this machine's may be apart.
 CLOCK_SKEW = timedelta(minutes=2)
+# How a saved price period got there: written with `prices push`, taken over from a file,
+# or taken over from the calendar of the platform.
+PERIOD_ORIGINS = ("push", "file", "calendar")
+# How many reservation keys one query names when something is asked for a whole list of
+# stays (`threads`, `document_counts`, `guest_counts`). An SQLite built before 3.32 takes
+# 999 values in a statement; a list of stays is rarely this long, so it is one query.
+KEYS_AT_ONCE = 900
+
+
+def _batches(keys: list[str]) -> Iterable[list[str]]:
+    for start in range(0, len(keys), KEYS_AT_ONCE):
+        yield keys[start:start + KEYS_AT_ONCE]
 
 
 def not_kept(mime_type: str | None) -> str | None:
@@ -287,6 +339,36 @@ class GuestRow:
     updated_at: datetime
 
 
+# How long a command waits for another process that is writing to the database (the
+# scheduled sync and a command run by hand share one file) before it gives up. SQLite's
+# own five seconds are less than one sync may hold it.
+LOCK_WAIT_SECONDS = 30.0
+IN_USE = "the database is in use by another process. Try again in a moment."
+
+
+# A reason an earlier version kept with a picture, with the words of the platform's
+# answer in it: "<backend> API error: HTTP 500 on GET /path (words" and "<backend> API
+# error on GET /path: words", the texts of `ApiClient.decode` and of Beds24's own error.
+# The first group is what this package wrote itself.
+_QUOTED_REASON = re.compile(
+    r"^(\w+ API error(?:: HTTP \d{3})? on [A-Z]+ /[^\s:(]*)(?: \(|: ).*$", re.DOTALL)
+
+
+def database_in_use(exc: sqlite3.OperationalError) -> bool:
+    """Whether SQLite gave up waiting for another process: nothing is wrong with the
+    database, so one line says so. Any other error of SQLite stays loud."""
+    return "locked" in str(exc)
+
+
+@dataclass(frozen=True)
+class CleaningLineRow:
+    """A line of a cleaner's statement where it is stored."""
+
+    month: str  # the statement it belongs to, YYYY-MM
+    idx: int  # its place in that statement
+    line: CleaningLine
+
+
 class Store:
     def __init__(self, path: Path | str) -> None:
         self.path = str(path)
@@ -296,7 +378,8 @@ class Store:
             if not Path(self.path).exists():
                 # Create with owner-only permissions before SQLite touches it.
                 os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
-        self._db = sqlite3.connect(self.path, check_same_thread=False)
+        self._db = sqlite3.connect(self.path, check_same_thread=False,
+                                   timeout=LOCK_WAIT_SECONDS)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(SCHEMA)
         self._migrate()
@@ -304,6 +387,9 @@ class Store:
 
     def _migrate(self) -> None:
         """What changed in a table after a database may already exist."""
+        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(cleaning_lines)")}
+        if "parts" not in columns:
+            self._db.execute("ALTER TABLE cleaning_lines ADD COLUMN parts TEXT")
         columns = {row["name"] for row in self._db.execute("PRAGMA table_info(attachments)")}
         if "attempts" not in columns:
             self._db.execute(
@@ -332,6 +418,72 @@ class Store:
                 "SELECT sha256, res_key, status, scanned_at FROM document_scans_before")
             self._db.execute("DROP TABLE document_scans_before")
             self._db.commit()
+        self._settle_copies()
+        self._settle_reasons()
+
+    def _settle_reasons(self) -> None:
+        """An earlier version kept the reason of a failed download as the whole text of
+        the error, with the words of the platform's answer that the text quoted. The
+        reason is shown on the pages and printed by `docs check`, in a report that is
+        passed on, and a picture that is missed is not tried again, so nothing else
+        would rewrite it. The quote is cut, as `documents.reason` leaves it out today.
+
+        Only the two shapes this package gave such an error. A reason that quotes
+        nothing is left as it is, so this runs at every start. What was cut is written
+        nowhere: the record of it holds a count.
+        """
+        rows = self._db.execute(
+            "SELECT rowid, error FROM attachments WHERE error LIKE '% API error%'").fetchall()
+        cut = 0
+        for row in rows:
+            clean = _QUOTED_REASON.sub(r"\1", row["error"])
+            if clean != row["error"]:
+                self._db.execute("UPDATE attachments SET error = ? WHERE rowid = ?",
+                                 (clean, row["rowid"]))
+                cut += 1
+        if cut:
+            self._db.execute(
+                "INSERT INTO audit (ts, backend, action, detail) VALUES (?,?,?,?)",
+                (_now(), "", "documents.reasons", _json({"count": cut})))
+
+    def _settle_copies(self) -> None:
+        """An earlier version could leave a document that no attachment held as its own,
+        while every attachment that carried it was labelled a copy of it (after an update
+        that looked at a picture again, see `_adopt`): the lists then showed copies of a
+        file and no original. Such a document is given to an attachment of its own
+        backend and stay that carried it: the one it is listed under when that is among
+        them, else the first one noted.
+
+        Rows and labels only: no file is read, written or downloaded. A database without
+        such a document is left as it is, so this runs at every start. A file handed in
+        by the owner is never given to a message (see `claim_document`).
+        """
+        rows = self._db.execute(
+            """
+            SELECT d.id AS doc_id, a.backend, a.message_id, a.idx
+            FROM attachments a JOIN documents d ON d.id = a.document_id
+            WHERE a.status = 'duplicate' AND d.backend != ?
+              AND a.backend = d.backend AND a.res_key = d.res_key
+              AND NOT EXISTS (SELECT 1 FROM attachments s
+                              WHERE s.document_id = d.id AND s.status = 'stored')
+            ORDER BY d.id, (a.message_id = d.message_id AND a.idx = d.idx) DESC, a.rowid
+            """, (MANUAL,)).fetchall()
+        settled: list[int] = []
+        for row in rows:
+            if row["doc_id"] in settled:
+                continue  # the other attachments that carried it stay copies
+            settled.append(row["doc_id"])
+            key = (row["backend"], row["message_id"], row["idx"])
+            self._db.execute(
+                "UPDATE attachments SET status = 'stored' "
+                "WHERE backend = ? AND message_id = ? AND idx = ?", key)
+            self._db.execute(
+                "UPDATE documents SET message_id = ?, idx = ? WHERE id = ?",
+                (row["message_id"], row["idx"], row["doc_id"]))
+        if settled:
+            self._db.execute(
+                "INSERT INTO audit (ts, backend, action, detail) VALUES (?,?,?,?)",
+                (_now(), "", "documents.settle", _json({"documents": settled})))
 
     def close(self) -> None:
         self._db.close()
@@ -802,6 +954,30 @@ class Store:
             "SELECT * FROM messages WHERE res_key = ? ORDER BY (backend = ?) DESC",
             (res_key, prefer_backend or ""),
         ).fetchall()
+        return self._conversation(rows)
+
+    def threads(
+        self, res_keys: Iterable[str], prefer_backend: str | None = None
+    ) -> dict[str, list[Message]]:
+        """The conversations of several reservations, each as `thread` gives it, read
+        together: one query for a list of stays, however long it is (one more for every
+        further KEYS_AT_ONCE of them). Every key asked for is in the answer, with an
+        empty list when nothing is stored for it."""
+        keys = list(dict.fromkeys(res_keys))
+        found: dict[str, list[sqlite3.Row]] = {key: [] for key in keys}
+        for some in _batches(keys):
+            marks = ",".join("?" for _ in some)
+            for row in self._db.execute(
+                f"SELECT * FROM messages WHERE res_key IN ({marks}) "
+                "ORDER BY (backend = ?) DESC", (*some, prefer_backend or ""),
+            ):
+                found[row["res_key"]].append(row)
+        return {key: self._conversation(rows) for key, rows in found.items()}
+
+    def _conversation(self, rows: list[sqlite3.Row]) -> list[Message]:
+        """The stored messages of one reservation as its conversation: without the
+        second copy of a message that two backends hold, in time order. `rows` come with
+        those of the preferred backend first."""
         seen: set[tuple[str, str, str]] = set()
         primary: str | None = None
         result: list[Message] = []
@@ -861,8 +1037,10 @@ class Store:
         `refused` is the platform's answer when it refused this one conversation by
         itself ("HTTP 404"): such tries are counted, and after MAX_REFUSALS of them the
         conversation is put aside (see `refused_threads`). A platform that does not
-        answer says nothing about the conversation and is not counted. Never a text of
-        the platform's own: the answer is shown and logged.
+        answer says nothing about the conversation and is not counted; neither is an
+        HTTP 403 as long as nothing shows that the platform gives other conversations to
+        the same credentials (see `messages.FailedReadings`). Never a text of the
+        platform's own: the answer is shown and logged.
         """
         self._db.execute(
             "INSERT INTO thread_readings (backend, res_key, failed_at, refusals, refused_with) "
@@ -898,6 +1076,33 @@ class Store:
             (backend, MAX_REFUSALS),
         ).fetchall()
         return {row["res_key"]: row["refused_with"] or "refused" for row in rows}
+
+    def refusals(self, backend: str) -> dict[str, tuple[int, str]]:
+        """Every conversation with a refusal counted against it since it was last read,
+        whether or not it was ever read: how many there are, and the last answer."""
+        rows = self._db.execute(
+            "SELECT res_key, refusals, refused_with FROM thread_readings "
+            "WHERE backend = ? AND refusals > 0 ORDER BY res_key", (backend,),
+        ).fetchall()
+        return {row["res_key"]: (row["refusals"], row["refused_with"] or "refused")
+                for row in rows}
+
+    def last_read_threads(self, backend: str) -> list[str]:
+        """The conversations that were read from this backend and have not failed since,
+        the one read last first: the ones a run can ask for to see whether the platform
+        gives conversations at all. Only those whose reservation is still known from this
+        backend."""
+        rows = self._db.execute(
+            """
+            SELECT t.res_key AS res_key FROM thread_readings t
+            WHERE t.backend = ? AND t.read_at IS NOT NULL AND t.failed_at IS NULL
+                AND EXISTS (SELECT 1 FROM reservations r
+                            WHERE r.backend = t.backend AND r.res_key = t.res_key)
+            ORDER BY t.read_at DESC, t.res_key
+            """,
+            (backend,),
+        ).fetchall()
+        return [row["res_key"] for row in rows]
 
     def unchecked_threads(self, backend: str) -> list[str]:
         """Conversations of this backend that hold stored messages and that this version
@@ -1168,6 +1373,41 @@ class Store:
         row = self._db.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         return self._document(row) if row else None
 
+    def document_listed_under(self, row: AttachmentRow) -> DocumentRow | None:
+        """The document on file that is listed under this very attachment: same backend,
+        stay, message and index. A picture that was stored and then set back to be
+        looked at again (see `_adopt`) still has one."""
+        found = self._db.execute(
+            "SELECT * FROM documents WHERE backend = ? AND res_key = ? AND message_id = ? "
+            "AND idx = ? ORDER BY id LIMIT 1",
+            (row.backend, row.res_key, row.message_id, row.idx)).fetchone()
+        return self._document(found) if found else None
+
+    def claim_document(self, doc_id: int, row: AttachmentRow) -> bool:
+        """A stored document that no attachment holds as its own turned out to be the
+        content of this attachment: record it under this attachment's message. Returns
+        whether that was done.
+
+        After an update, a document filed under an id that stood for several messages
+        is left without an attachment that claims it (see `_adopt`), and may be listed
+        under another message than the one that carried it. A document that an
+        attachment holds as stored is left as it is, and so is one of another backend or
+        another stay. A copy of it (the same file sent for another stay, or handed in by
+        the owner) is no claim: with copies only, the document would have no original
+        (the state `_settle_copies` repairs).
+        """
+        claimed = self._db.execute(
+            "SELECT 1 FROM attachments WHERE document_id = ? AND status = 'stored' LIMIT 1",
+            (doc_id,)).fetchone()
+        if claimed:
+            return False
+        cur = self._db.execute(
+            "UPDATE documents SET message_id = ?, idx = ? "
+            "WHERE id = ? AND backend = ? AND res_key = ?",
+            (row.message_id, row.idx, doc_id, row.backend, row.res_key))
+        self._db.commit()
+        return cur.rowcount == 1
+
     def documents(self, res_key: str | None = None) -> list[DocumentRow]:
         """Every document, or those of one reservation: the ones filed under it and the
         ones one of its messages carried again (the same file sent for an earlier stay is
@@ -1185,6 +1425,30 @@ class Store:
         else:
             rows = self._db.execute("SELECT * FROM documents ORDER BY downloaded_at").fetchall()
         return [self._document(row) for row in rows]
+
+    def document_counts(self, res_keys: Iterable[str]) -> dict[str, int]:
+        """How many documents each of these reservations has, counted as
+        `documents(res_key)` lists them, in one query for the whole list (one more for
+        every further KEYS_AT_ONCE keys). A reservation without any is in the answer
+        with 0."""
+        keys = list(dict.fromkeys(res_keys))
+        counts = dict.fromkeys(keys, 0)
+        for some in _batches(keys):
+            marks = ",".join("?" for _ in some)
+            for row in self._db.execute(
+                f"""
+                SELECT res_key, COUNT(*) AS n FROM (
+                    SELECT res_key, id FROM documents WHERE res_key IN ({marks})
+                    UNION
+                    SELECT a.res_key, a.document_id FROM attachments a
+                    JOIN documents d ON d.id = a.document_id
+                    WHERE a.res_key IN ({marks})
+                ) GROUP BY res_key
+                """,
+                (*some, *some),
+            ):
+                counts[row["res_key"]] = row["n"]
+        return counts
 
     def document_keys(self, doc_id: int) -> list[str]:
         """Every reservation one of whose messages carried this document."""
@@ -1298,6 +1562,21 @@ class Store:
             ).fetchall()
         return [self._guest(row) for row in rows]
 
+    def guest_counts(self, res_keys: Iterable[str]) -> dict[str, int]:
+        """How many guests are registered for each of these reservations, in one query
+        for the whole list (one more for every further KEYS_AT_ONCE keys). A reservation
+        without any is in the answer with 0."""
+        keys = list(dict.fromkeys(res_keys))
+        counts = dict.fromkeys(keys, 0)
+        for some in _batches(keys):
+            marks = ",".join("?" for _ in some)
+            for row in self._db.execute(
+                f"SELECT res_key, COUNT(*) AS n FROM guests WHERE res_key IN ({marks}) "
+                "GROUP BY res_key", some,
+            ):
+                counts[row["res_key"]] = row["n"]
+        return counts
+
     def delete_guest(self, guest_id: int) -> None:
         self._db.execute("DELETE FROM guests WHERE id = ?", (guest_id,))
         self._db.commit()
@@ -1365,6 +1644,254 @@ class Store:
                         amount=Decimal(row["amount"]), currency=row["currency"])
             for row in rows
         ]
+
+    # ---------------------------------------------------------- cleaning statements
+
+    def save_cleaning_statement(
+        self, statement: CleaningStatement, *, replace: bool = False
+    ) -> bool:
+        """Store the lines of a month. True when they took the place of lines that were
+        stored for it before.
+
+        Without `replace` a month that is stored already is refused and nothing is
+        written. The old lines go and the new ones come in one transaction: whatever
+        fails in between, the month is left as it was.
+        """
+        month = statement.month
+        try:
+            with self._db:
+                replaced = False
+                if replace:
+                    replaced = self._db.execute(
+                        "DELETE FROM cleaning_statements WHERE month = ?", (month,)
+                    ).rowcount > 0
+                    self._db.execute("DELETE FROM cleaning_lines WHERE month = ?", (month,))
+                self._db.execute(
+                    "INSERT INTO cleaning_statements (month, currency, stated_total, source, "
+                    "imported_at) VALUES (?,?,?,?,?)",
+                    (month, statement.currency,
+                     None if statement.stated_total is None else str(statement.stated_total),
+                     statement.source, _now()),
+                )
+                for idx, line in enumerate(statement.lines):
+                    self._db.execute(
+                        "INSERT INTO cleaning_lines (month, idx, day, amount, guests, note, "
+                        "parts) VALUES (?,?,?,?,?,?,?)",
+                        (month, idx, line.day.isoformat(), str(line.amount), line.guests,
+                         line.note, line.parts),
+                    )
+        except sqlite3.IntegrityError:
+            raise RentalkitError(
+                f"a cleaning statement of {month} is stored already") from None
+        return replaced
+
+    @staticmethod
+    def _cleaning_line(row: sqlite3.Row) -> CleaningLine:
+        return CleaningLine(day=row["day"], amount=Decimal(row["amount"]),
+                            guests=row["guests"], note=row["note"], parts=row["parts"])
+
+    def cleaning_statements(self) -> list[CleaningStatement]:
+        """Every stored statement with its lines, the earliest month first."""
+        lines: dict[str, list[CleaningLine]] = {}
+        for row in self._db.execute("SELECT * FROM cleaning_lines ORDER BY month, idx"):
+            lines.setdefault(row["month"], []).append(self._cleaning_line(row))
+        return [
+            CleaningStatement(
+                month=row["month"], currency=row["currency"],
+                lines=lines.get(row["month"], []),
+                stated_total=None if row["stated_total"] is None
+                else Decimal(row["stated_total"]),
+                source=row["source"], imported_at=row["imported_at"])
+            for row in self._db.execute("SELECT * FROM cleaning_statements ORDER BY month")
+        ]
+
+    def cleaning_statement(self, month: str) -> CleaningStatement | None:
+        return next((found for found in self.cleaning_statements() if found.month == month),
+                    None)
+
+    def cleaning_lines(
+        self, start: date | None = None, end: date | None = None
+    ) -> list[CleaningLineRow]:
+        """The lines of every statement whose day lies in [start, end], in day order;
+        lines of one day in the order of their statements and of their place in them."""
+        where: list[str] = []
+        args: list[str] = []
+        if start is not None:
+            where.append("day >= ?")
+            args.append(start.isoformat())
+        if end is not None:
+            where.append("day <= ?")
+            args.append(end.isoformat())
+        sql = "SELECT * FROM cleaning_lines"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        rows = self._db.execute(sql + " ORDER BY day, month, idx", args).fetchall()
+        return [CleaningLineRow(month=row["month"], idx=row["idx"],
+                                line=self._cleaning_line(row)) for row in rows]
+
+    def delete_cleaning_statement(self, month: str) -> bool:
+        """Remove the statement of a month with its lines. False when none was stored."""
+        with self._db:
+            found = self._db.execute(
+                "DELETE FROM cleaning_statements WHERE month = ?", (month,)).rowcount > 0
+            self._db.execute("DELETE FROM cleaning_lines WHERE month = ?", (month,))
+        return found
+
+    # --------------------------------------------------------------- price periods
+
+    @staticmethod
+    def _period(row: sqlite3.Row) -> SavedPeriod:
+        return SavedPeriod(
+            id=row["id"],
+            name=row["name"],
+            start=row["start_date"],
+            end=row["end_date"],
+            price=Decimal(row["price"]),
+            weekend_price=Decimal(row["weekend_price"]) if row["weekend_price"] else None,
+            min_stay=row["min_stay"],
+            moves=row["moves"],
+            origin=row["origin"],
+            saved_at=datetime.fromisoformat(row["saved_at"]),
+        )
+
+    def save_periods(
+        self, periods: Iterable[PricePeriod], *, origin: str, keep: Iterable[str] = ()
+    ) -> list[SavedPeriod]:
+        """Keep these periods, all of them or (on an error) none.
+
+        The saved periods never share a night: they say what was last written or taken
+        over for each night. So every saved period that shares nights with a new one is
+        cut first: it keeps its nights outside the new one, as no piece, one or two, and
+        each piece keeps its name, prices, minimum stay, `moves`, origin and time. The
+        same holds among the new ones: a later one of the list cuts an earlier one.
+
+        `keep` names what the source of the new periods does not say, `name` or `moves`
+        (a file without such a column): a new period that takes the place of a saved
+        one with exactly its nights keeps that one's value. So what was set on the list
+        by hand is not undone by a source that is silent about it.
+
+        Returns the new periods as they were saved (a later one may have cut them).
+        """
+        if origin not in PERIOD_ORIGINS:
+            raise ValueError(f"origin must be one of {', '.join(PERIOD_ORIGINS)}")
+        keep = set(keep)
+        if not keep <= {"name", "moves"}:
+            raise ValueError("keep takes name and moves")
+        now = _now()
+        ids: list[int] = []
+        with self._db:
+            for period in periods:
+                name, moves = period.name, period.moves
+                was = self._db.execute(
+                    "SELECT name, moves FROM price_periods WHERE start_date = ? "
+                    "AND end_date = ?",
+                    (period.start.isoformat(), period.end.isoformat())).fetchone()
+                if was is not None and "name" in keep:
+                    name = was["name"]
+                if was is not None and "moves" in keep:
+                    moves = was["moves"]
+                self._cut_periods(period.start, period.end)
+                cur = self._db.execute(
+                    "INSERT INTO price_periods (name, start_date, end_date, price, "
+                    "weekend_price, min_stay, moves, origin, saved_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (name, period.start.isoformat(), period.end.isoformat(),
+                     str(period.price),
+                     str(period.weekend_price) if period.weekend_price is not None else None,
+                     period.min_stay, moves, origin, now),
+                )
+                ids.append(int(cur.lastrowid or 0))
+        return self.periods(ids=ids)
+
+    def _cut_periods(self, first: date, last: date) -> None:
+        """Take the nights first..last out of every saved period. Not committed here."""
+        rows = self._db.execute(
+            "SELECT * FROM price_periods WHERE start_date <= ? AND end_date >= ?",
+            (last.isoformat(), first.isoformat()),
+        ).fetchall()
+        for row in rows:
+            start, end = date.fromisoformat(row["start_date"]), date.fromisoformat(row["end_date"])
+            pieces = []
+            if start < first:
+                pieces.append((start, first - timedelta(days=1)))
+            if end > last:
+                pieces.append((last + timedelta(days=1), end))
+            if not pieces:
+                self._db.execute("DELETE FROM price_periods WHERE id = ?", (row["id"],))
+                continue
+            # The row itself becomes the first piece that is left, so that one keeps the id.
+            self._db.execute(
+                "UPDATE price_periods SET start_date = ?, end_date = ? WHERE id = ?",
+                (pieces[0][0].isoformat(), pieces[0][1].isoformat(), row["id"]))
+            for piece in pieces[1:]:
+                self._db.execute(
+                    "INSERT INTO price_periods (name, start_date, end_date, price, "
+                    "weekend_price, min_stay, moves, origin, saved_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (row["name"], piece[0].isoformat(), piece[1].isoformat(), row["price"],
+                     row["weekend_price"], row["min_stay"], row["moves"], row["origin"],
+                     row["saved_at"]))
+
+    def periods(
+        self,
+        *,
+        first: date | None = None,
+        last: date | None = None,
+        name: str | None = None,
+        year: int | None = None,
+        ids: Iterable[int] | None = None,
+    ) -> list[SavedPeriod]:
+        """The saved periods, by first night. All of them, or only those that have a
+        night in `first`..`last` (either end may be left open), that carry `name`
+        (compared without regard to case and surrounding blanks; "" = the ones without
+        a name), whose first night lies in `year`, or that have one of `ids`. What is
+        given holds together."""
+        sql = "SELECT * FROM price_periods WHERE 1 = 1"
+        params: list[Any] = []
+        if first is not None:
+            sql += " AND end_date >= ?"
+            params.append(first.isoformat())
+        if last is not None:
+            sql += " AND start_date <= ?"
+            params.append(last.isoformat())
+        rows = self._db.execute(sql + " ORDER BY start_date, id", params).fetchall()
+        found = [self._period(row) for row in rows]
+        if name is not None:
+            found = [p for p in found if name_key(p.name) == name_key(name)]
+        if year is not None:
+            found = [p for p in found if p.year == year]
+        if ids is not None:
+            wanted = set(ids)
+            found = [p for p in found if p.id in wanted]
+        return found
+
+    def set_periods(
+        self, ids: Iterable[int], *, name: str | None = None, moves: str | None = None
+    ) -> int:
+        """Give the periods with these ids another name (stored without the blanks around
+        it), another way to move to the next year, or both. Returns how many there
+        were."""
+        if moves is not None and moves not in MOVES:
+            raise ValueError(f"moves must be one of {', '.join(MOVES)}")
+        changed = 0
+        with self._db:
+            for period_id in set(ids):
+                found = self._db.execute(
+                    "UPDATE price_periods SET name = COALESCE(?, name), "
+                    "moves = COALESCE(?, moves) WHERE id = ?",
+                    (name.strip() if name is not None else None, moves, period_id))
+                changed += found.rowcount
+        return changed
+
+    def delete_periods(self, ids: Iterable[int]) -> int:
+        """Take the periods with these ids off the list. Returns how many there were.
+        Nothing but the list changes: no platform is touched from here."""
+        deleted = 0
+        with self._db:
+            for period_id in set(ids):
+                deleted += self._db.execute(
+                    "DELETE FROM price_periods WHERE id = ?", (period_id,)).rowcount
+        return deleted
 
     # ------------------------------------------------------------------ audit, meta
 

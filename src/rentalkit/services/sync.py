@@ -8,8 +8,15 @@ from datetime import UTC, datetime
 
 from ..backends.base import RentalBackend
 from ..config import Config
-from ..errors import AuthError, BackendError, NotSupportedError, RateLimitError, RentalkitError
-from ..store import Store
+from ..errors import (
+    AuthError,
+    BackendError,
+    NotSupportedError,
+    RateLimitError,
+    RentalkitError,
+    own_words,
+)
+from ..store import MAX_REFUSALS, Store
 from . import documents, idscan, messages, reservations
 from . import guests as guest_service
 from .documents import Vault
@@ -44,6 +51,10 @@ class SyncReport:
     guests_purged: int = 0
     notes: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # The note about conversations the platform refuses at every run, when there are
+    # any. It is among `notes` too; the log of the web scheduler, which writes no other
+    # note, takes it from here: that log is all its owner has.
+    refused: str = ""
 
     @property
     def ok(self) -> bool:
@@ -151,10 +162,13 @@ class _Stop(Exception):
 
 def _stopped(exc: RentalkitError) -> str:
     """The line for what stopped the run. A rejected token says itself what to do; after
-    a rate limit there is nothing to do, and the line says so."""
+    a rate limit there is nothing to do, and the line says so. Like every error line of
+    a run it is in this package's own words: what the platform wrote into its answer
+    stays out of the log and off the Overview."""
     if isinstance(exc, RateLimitError):
-        return f"{exc}. The run stopped there. Nothing is lost: the next run goes on."
-    return str(exc)
+        return (f"{own_words(exc)}. The run stopped there. Nothing is lost: the next run "
+                "goes on.")
+    return own_words(exc)
 
 
 def _stopped_by(report: SyncReport, line: str) -> None:
@@ -171,19 +185,72 @@ def _failed_step(step: str, exc: RentalkitError) -> str:
     mends_itself = (isinstance(exc, BackendError)
                     and not isinstance(exc, (AuthError, NotSupportedError)))
     if mends_itself:
-        return f"{step}: {str(exc).rstrip('.')}. Nothing is lost: the next run retries."
-    return f"{step}: {exc}"
+        return (f"{step}: {own_words(exc).rstrip('.')}. Nothing is lost: the next run "
+                "retries.")
+    return f"{step}: {own_words(exc)}"
 
 
-def _conversations_read(report: SyncReport, read: messages.MessageSync) -> None:
+def refused_note(backend: RentalBackend, refused: dict[str, str]) -> str:
+    """The sentence about conversations the platform refuses again and again (booking
+    code and answer of each). It promises nothing: every run asks for them, and is
+    refused. Where the backend hands out pictures, one command reads a single
+    conversation and prints what the platform answers in full."""
+    limit = messages.MAX_IDS_NAMED
+    shown = ", ".join(f"{key}: {answer}" for key, answer in list(refused.items())[:limit])
+    more = f" and {len(refused) - limit} more" if len(refused) > limit else ""
+    one = len(refused) == 1
+    text = (f"{len(refused)} conversation(s) cannot be read: {backend.name} refuses "
+            f"{'it' if one else 'each of them'} at every run ({shown}{more}). "
+            f"{'It is' if one else 'They are'} still asked for at each run.")
+    if backend.capabilities().attachments:
+        text += " `rentalkit docs sync --reservation <code>` shows the answer for one."
+    return text
+
+
+def _conversations_read(
+    report: SyncReport, read: messages.MessageSync, store: Store, backend: RentalBackend,
+    *, access: bool = True,
+) -> None:
     """Carry over what the reading of the conversations did, however it ended: what was
-    stored before a stop is stored, and the counts have to say so."""
+    stored before a stop is stored, and the counts have to say so.
+
+    The conversations that could not be read are of three kinds, and each gets the
+    sentence that is true for it. One the platform refuses again and again is a note,
+    not an error: the next run would say the same, and a run that fails for nothing
+    else is a good run. One it refused for the first time is asked for again, and
+    nobody knows yet what the answer will be. The others got no answer, or were not
+    tried: the next run reads them. Not when the credentials were refused (`access`
+    off): then the next run reads nothing until there are new ones.
+
+    A refusal is a note only in a run that was handed a conversation. When every one
+    is refused, nothing shows that each refusal is about its own conversation: the
+    place that hands them out may be at fault, and the run stays an error however often
+    that was the answer.
+    """
     report.threads = read.threads
     report.new_messages = read.new_messages
-    if read.failed:
+    if not read.failed:
+        return
+    refused = messages.refused_in_a_row(store, backend.name, read)
+    for_good = [reservation_id for reservation_id, times in refused.items()
+                if times >= MAX_REFUSALS and read.threads]
+    first = [reservation_id for reservation_id in refused if reservation_id not in for_good]
+    others = [reservation_id for reservation_id in read.failed if reservation_id not in refused]
+    if others:
+        mends = "Nothing is lost: the next run reads them again. " if access else ""
         report.errors.append(
-            f"messages: {len(read.failed)} conversation(s) could not be read. Nothing is "
-            f"lost: the next run reads them again. {read.failures()}")
+            f"messages: {len(others)} conversation(s) could not be read. {mends}"
+            f"{read.failures(others)}")
+    if first:
+        again = "The next run asks for them again. " if access else ""
+        report.errors.append(
+            f"messages: {len(first)} conversation(s) were refused by {backend.name}. "
+            f"{again}{read.failures(first)}")
+    if for_good:
+        report.refused = refused_note(
+            backend, {read.codes[reservation_id]: read.reasons[reservation_id]
+                      for reservation_id in for_good})
+        report.notes.append(report.refused)
 
 
 def _run(
@@ -202,18 +269,20 @@ def _run(
 
     # Filled in as the reading goes: when something stops it, what it had done is known.
     read = messages.MessageSync()
+    access = True
     try:
         messages.sync_messages(backend, store, today=today, days=days, ahead_days=ahead_days,
                                result=read)
     except NotSupportedError as exc:
         report.notes.append(f"messages skipped ({exc})")
     except (AuthError, RateLimitError) as exc:
+        access = not isinstance(exc, AuthError)
         _stopped_by(report, _stopped(exc))
         raise _Stop from exc
     except RentalkitError as exc:
         report.errors.append(_failed_step("messages", exc))
     finally:
-        _conversations_read(report, read)
+        _conversations_read(report, read, store, backend, access=access)
 
     try:
         # A platform that gave no answer for the conversations, or for the list they are
@@ -221,7 +290,8 @@ def _run(
         # waits for one waits for the next run, and none of its tries is used up.
         relists = 0 if read.gave_up else documents.MAX_RELISTS
         docs = documents.sync_documents(backend, store, vault, fresh=read.fresh_attachments,
-                                        relists=relists)
+                                        relists=relists,
+                                        failed_before=set(read.codes.values()))
         report.documents_stored = docs.stored
         report.documents_duplicate = docs.duplicates
         report.documents_missed = docs.missed
@@ -248,7 +318,7 @@ def _run(
                                          apply=True, today=today)
             report.guests_purged = len(erased)
         except RentalkitError as exc:
-            report.errors.append(f"purge: {exc}")
+            report.errors.append(f"purge: {own_words(exc)}")
 
 
 def _finish(store: Store, backend: RentalBackend, report: SyncReport) -> SyncReport:

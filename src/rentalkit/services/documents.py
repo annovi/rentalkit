@@ -16,7 +16,7 @@ import re
 import sqlite3
 import tempfile
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -32,11 +32,19 @@ from ..errors import (
     NotSupportedError,
     RateLimitError,
     RentalkitError,
+    own_words,
 )
 from ..models import Attachment, Reservation
 from ..secrets import DOCUMENTS_KEY, SecretStore
-from ..store import MANUAL, AttachmentRow, DocumentRow, Store, not_kept
-from .messages import THREAD_STATUSES, refusal
+from ..store import MANUAL, MAX_LINK_RETRIES, AttachmentRow, DocumentRow, Store, not_kept
+from .messages import (
+    THREAD_STATUSES,
+    TOO_SOON,
+    FailedReadings,
+    failure_reason,
+    refusal,
+    refused_alone,
+)
 
 log = logging.getLogger("rentalkit.documents")
 
@@ -285,11 +293,12 @@ MAX_ATTEMPTS = 8
 REASON_LIMIT = 200
 # A file of a kind this package does not know is kept, unless it is smaller than this.
 MIN_UNKNOWN_BYTES = 64
-# Conversations read again in one run to get a link that still works. What is left waits
-# for the next run.
+# Conversations read in one run, whatever the reason for the reading: to find the
+# pictures of an earlier stay, or to get a link that still works. What is left waits for
+# the next run.
 MAX_RELISTS = 25
-# After this many conversations in a row that cannot be read again the platform is taken
-# not to be answering: the run stops asking and leaves the rest for the next one.
+# After this many conversations in a row that get no answer the platform is taken not to
+# be answering: the run stops asking and leaves the rest for the next one.
 MAX_UNREAD_IN_A_ROW = 3
 READ_TOO_SOON = ("the platform allows two readings of a conversation a minute; it is read "
                  "again at the next run")
@@ -298,8 +307,9 @@ JUNK_CHECKED_KEY = "documents.junk_checked"
 
 def reason(exc: Exception) -> str:
     """Why a download failed, short enough to store and show. The texts come from this
-    package (message id, HTTP status, error class): never from a document."""
-    return " ".join(str(exc).split())[:REASON_LIMIT] or type(exc).__name__
+    package (message id, HTTP status, error class): never from a document, and without
+    the words of the platform's answer that an error may quote."""
+    return " ".join(own_words(exc).split())[:REASON_LIMIT] or type(exc).__name__
 
 
 def not_a_file(data: bytes) -> str | None:
@@ -388,96 +398,151 @@ def discard_junk(store: Store, vault: Vault) -> int:
 
 
 def _read_again(
-    backend: RentalBackend, store: Store, keys: list[str],
-    fresh: dict[tuple[str, int], Attachment],
-    refused: dict[str, str] | None = None,
-) -> dict[str, str]:
-    """Read these conversations again, so that each waiting picture is asked for with a
-    link (or content) the platform handed out just now, not one stored hours ago.
-    Returns the conversations that could not be read, each with the reason. Those the
-    platform refused by itself are noted in `refused`, with its answer."""
-    unread: dict[str, str] = {}
-    for key in keys:
-        reservation = store.find_reservation(key, backend.name)
-        if reservation is None or reservation.backend != backend.name:
-            unread[key] = "its reservation is not among those synced from this backend"
-            continue
-        try:
-            thread = backend.list_messages(reservation.backend_id)
-        except (AuthError, RateLimitError, NotSupportedError):
-            raise
-        except BackendError as exc:
-            log.warning("conversation of reservation %s not read again: %s",
-                        reservation.backend_id, type(exc).__name__)
-            unread[key] = _why_unread(exc)
-            answer = refusal(backend, exc)
-            if answer and refused is not None:
-                refused[key] = answer
-            continue
-        store.upsert_messages(reservation, thread, attachments=True)
-        for message in thread:
-            for attachment in message.attachments:
-                fresh[(attachment.message_id, attachment.index)] = attachment
-    return unread
+    backend: RentalBackend, store: Store, key: str, rule: FailedReadings, *,
+    link_failed: bool = False,
+) -> tuple[dict[tuple[str, int], Attachment] | None, str]:
+    """Read one conversation again, so that each of its waiting pictures is asked for
+    with a link (or content) the platform handed out just now, not one stored hours ago.
+    Returns what the reading announces; or None and why the conversation could not be
+    read. `rule` is told either way, and raises what ends the run.
 
-
-def _why_unread(exc: BackendError) -> str:
-    """Why a conversation could not be read again, for the picture that waits for it."""
-    if "HTTP 429" in str(exc):
-        # Refused and not waited for: the limit of this one conversation (see the
-        # adapter). Nothing is wrong with the picture, and the owner need not do anything.
-        return READ_TOO_SOON
-    return f"the conversation could not be read again ({type(exc).__name__})"
-
-
-def _read_earlier(
-    backend: RentalBackend, store: Store, limit: int,
-    fresh: dict[tuple[str, int], Attachment], result: DocSync,
-) -> dict[str, str]:
-    """Read again, at most `limit` of them, the conversations that were never checked
-    for attachments (see `Store.unchecked_threads`): an earlier version stored them as
-    text, so nothing here knows of their pictures. Reading one stores the listing, which
-    queues its pictures, and notes the links just handed out in `fresh`.
-
-    One conversation that cannot be read does not stop the others. After some in a row
-    that got no answer the platform is taken not to be answering, and the rest waits for
-    the next run. A conversation the platform refuses by itself is its answer about that
-    one: it does not count towards that, and after `MAX_REFUSALS` such answers the
-    conversation is put aside (`result.earlier_refused`) instead of being announced as
-    still to be read for ever.
-    Returns the conversations that could not be read, each with the reason.
+    `link_failed` says that a link of the reading the caller made a moment ago gave no
+    file. An adapter that hands a reading out again for a while (Hospitable's) is told
+    to ask the platform for this one: the same link would only fail again.
     """
-    unread: dict[str, str] = {}
-    in_a_row = 0
-    for key in store.unchecked_threads(backend.name)[:limit]:
-        refused: dict[str, str] = {}
-        try:
-            problem = _read_again(backend, store, [key], fresh, refused).get(key)
-        except RentalkitError:
+    reservation = store.find_reservation(key, backend.name)
+    if reservation is None or reservation.backend != backend.name:
+        return None, "its reservation is not among those synced from this backend"
+    forget = getattr(backend, "forget_reading", None)
+    if link_failed and callable(forget):
+        forget(reservation.backend_id)
+    try:
+        thread = backend.list_messages(reservation.backend_id)
+    except (RateLimitError, NotSupportedError):
+        raise
+    except BackendError as exc:
+        log.warning("conversation of reservation %s not read again: %s",
+                    reservation.backend_id, type(exc).__name__)
+        if rule.failed(key, exc) == TOO_SOON:
+            # Refused and not waited for: the limit of this one conversation (see the
+            # adapter). Nothing is wrong with the picture, and the owner need not do
+            # anything.
+            return None, READ_TOO_SOON
+        return None, f"the conversation could not be read again ({type(exc).__name__})"
+    rule.given(key)
+    store.upsert_messages(reservation, thread, attachments=True)
+    return {(a.message_id, a.index): a for m in thread for a in m.attachments}, ""
+
+
+def _download(
+    backend: RentalBackend, store: Store, vault: Vault, row: AttachmentRow,
+    attachment: Attachment, result: DocSync, *, final: bool,
+) -> bool:
+    """Ask for one waiting picture and file what comes. Returns whether the picture is
+    dealt with in this run: stored, given up, or left for the next run after a try that
+    failed. False when its link was refused and may simply be old (see `_refused`): the
+    picture still waits, and is asked for once more with the link of a new reading.
+
+    `final` says that the link comes from a reading this run made a moment ago: then a
+    refusal is the answer.
+    """
+    if store.attachment_status(row) != "pending":
+        return True  # another run dealt with it since the list was made
+    unwanted = not_kept(attachment.mime_type)
+    if unwanted:
+        store.set_attachment_status(row, "ignored", error=unwanted)
+        return True
+    # Only a link can be old: content the backend delivered with the reading cannot.
+    final = final or not attachment.url or attachment.inline_data is not None
+    try:
+        data = backend.fetch_attachment(attachment)
+    except AttachmentTooLargeError as exc:
+        # Final, like a video: a new link would only have that much read once more.
+        store.set_attachment_status(row, "ignored", error=reason(exc), attempted=True)
+        return True
+    except AttachmentUnavailableError as exc:
+        return _refused(store, row, reason(exc), final)
+    except (NotSupportedError, AuthError, RateLimitError):
+        raise
+    except BackendError as exc:
+        log.warning("attachment download failed for message %s: %s", row.message_id,
+                    type(exc).__name__)
+        _failed(store, row, reason(exc), result)
+        return True
+    except Exception as exc:  # noqa: BLE001 - one odd answer must not stop the others
+        log.error("attachment of message %s could not be handled: %s", row.message_id,
+                  type(exc).__name__)
+        _failed(store, row, f"unexpected answer ({type(exc).__name__})", result)
+        return True
+    problem = not_a_file(data)
+    if problem:
+        return _refused(store, row, problem, final)
+    digest = hashlib.sha256(data).hexdigest()
+    existing = store.document_by_sha(digest)
+    if existing is not None:
+        _on_file(store, row, existing, result)
+        return True
+    ext, mime = detect_type(data)
+    reservation = store.find_reservation(row.res_key, backend.name)
+    relpath = build_relpath(reservation, row.res_key, row.message_id, row.idx, ext)
+    _file(vault, relpath, data)
+    try:
+        doc_id = store.add_document(
+            sha256=digest, size=len(data), ext=ext, mime_type=mime, path=str(relpath),
+            attachment=row,
+        )
+    except sqlite3.IntegrityError:
+        # Another run (a second command, the scheduled job) filed the same content
+        # between the look-up above and here: the picture is on file, once.
+        existing = store.document_by_sha(digest)
+        if existing is None:
             raise
-        except Exception as exc:  # noqa: BLE001 - one odd conversation must not stop the others
-            log.error("conversation of %s could not be handled: %s", key, type(exc).__name__)
-            problem = f"unexpected answer ({type(exc).__name__})"
-        if problem is None:
-            # Whatever key the reading was filed under, this conversation is dealt with:
-            # it must not be offered again for ever.
-            store.note_reading(backend.name, key)
-            result.earlier_read += 1
-            in_a_row = 0
-            continue
-        store.note_reading_failed(backend.name, key, refused=refused.get(key))
-        unread[key] = problem
-        if key in refused:
-            in_a_row = 0  # the platform is there: this says nothing about the others
-        elif problem != READ_TOO_SOON:
-            in_a_row += 1
-            if in_a_row >= MAX_UNREAD_IN_A_ROW:
-                break
-    aside = store.refused_threads(backend.name)
-    result.earlier_refused = {key: aside[key] for key in unread if key in aside}
-    result.earlier_failed = [key for key in unread if key not in aside]
-    result.earlier_left = len(store.unchecked_threads(backend.name))
-    return unread
+        if existing.path != str(relpath):
+            vault.delete(relpath)
+        _on_file(store, row, existing, result)
+        return True
+    store.set_attachment_status(row, "stored", document_id=doc_id, attempted=True)
+    result.stored += 1
+    log.info("stored document %s from message %s", doc_id, row.message_id)
+    return True
+
+
+def _refused(store: Store, row: AttachmentRow, why: str, final: bool) -> bool:
+    """The storage refused the link of a picture, or answered with something that is no
+    file. Returns whether that is the answer for this run.
+
+    With a link that a reading of this run handed out a moment ago it is: the picture is
+    missed, with the reason. A link the caller handed over may simply be old, because
+    the caller may have read hundreds of conversations before the downloads began. Then
+    the picture is not missed yet: it waits, with the reason and the try counted, to be
+    asked for once more with the link of a new reading of its conversation. Not when
+    this was the last of the MAX_LINK_RETRIES tries a refused picture gets.
+    """
+    last = row.attempts + 1 >= MAX_LINK_RETRIES
+    if last and _still_on_file(store, row):
+        return True
+    final = final or last
+    store.set_attachment_status(row, "missed" if final else "pending", error=why,
+                                attempted=True)
+    return final
+
+
+def _still_on_file(store: Store, row: AttachmentRow) -> bool:
+    """A picture is given up for good. When it was stored before and only set back to be
+    looked at again (after an update, see `Store._adopt`), its document is still on
+    file, listed under this very message: the picture is stored, as it was, and not
+    missing. Returns whether that was so.
+
+    Only when it is given up: until then a download can still show that the document
+    belongs to another message of the stay (`Store.claim_document`).
+    """
+    kept = store.document_listed_under(row)
+    if kept is None:
+        return False
+    store.set_attachment_status(row, "stored", document_id=kept.id, attempted=True)
+    log.info("message %s keeps document %s: it could not be looked at again",
+             row.message_id, kept.id)
+    return True
 
 
 def sync_documents(
@@ -490,115 +555,173 @@ def sync_documents(
     past: bool = False,
     res_key: str | None = None,
     relists: int = MAX_RELISTS,
+    failed_before: Collection[str] = (),
 ) -> DocSync:
     """Download every attachment not stored yet (of one reservation, with `res_key`).
 
-    `fresh` holds attachments from a reading of the conversations that just happened,
-    including content the backend delivered inline. A waiting picture that is not among
-    them has its conversation read again first (at most `relists` conversations in one
-    run): a link handed out earlier may have stopped working, so a stored one is not
-    relied on.
+    A picture is asked for right after the reading that gave its link: a link may stop
+    working within minutes, so a stored one is not relied on, and neither is one that
+    has waited while other conversations were read.
+
+    `fresh` holds attachments from a reading of the conversations that the caller just
+    made, including content the backend delivered inline: these are asked for first. A
+    waiting picture that is not among them has its conversation read again, and is asked
+    for right after that reading, before the next conversation is read. A link from
+    `fresh` that is refused may be old by now: its conversation is read again too, once,
+    and only the link of that reading decides (see `_refused`).
+
     `retry_missed` also takes what could not be had before, `past` what was left out
     because the stay was outside the sync window. With `past` and no `res_key` the
-    conversations an earlier version stored as text are read again first, out of the
-    same `relists`: only then are their pictures known at all. Whatever cannot be stored
-    keeps the reason with it, so the pages can say why.
+    conversations an earlier version stored as text are read first (see
+    `Store.unchecked_threads`): only then are their pictures known at all. Reading one
+    stores the listing, which queues its pictures, and they are asked for at once.
+
+    At most `relists` conversations are read in one run, whatever the reason for the
+    reading; the pictures of the others wait for the next run (`later`), and none of
+    their tries is used. The same holds once the run has stopped asking, because the
+    platform does not answer (see `messages.FailedReadings`, which also says what a
+    conversation that cannot be read counts for): then no try is used for the
+    conversations that were asked and got no answer either. And it holds for a
+    conversation that was only read too often within a minute. A picture whose
+    conversation could not be read for another reason has used a try: the platform
+    refused the conversation, or it gave no answer in a run that went on. When it was
+    the earlier conversations (`past`) that ended the asking, one conversation of a
+    waiting picture is asked for all the same: only if that one gets no answer either
+    is the platform taken not to be answering.
+    Whatever cannot be stored keeps the reason with it, so the pages can say why.
+
+    `failed_before` names the reservations whose conversation the caller's own reading
+    could not read a moment ago (`MessageSync.codes`). One of them is still asked for
+    again here when a picture of it waits, but a refusal is not counted against the
+    conversation a second time in the same run (see `messages.FailedReadings`).
     """
     require(backend, "attachments", "downloading guest attachments")
     vault.require_key()  # before anything is downloaded that could then not be stored
     result = DocSync()
     result.discarded = discard_junk(store, vault)
     store.strand_attachments(backend.name)
-    known = dict(fresh or {})
-    readings = max(relists, 0)
-    unread: dict[str, str] = {}
-    if past and res_key is None:
-        unread = _read_earlier(backend, store, readings, known, result)
-        readings -= result.earlier_read + len(unread)
     again = [status for status, wanted in (("missed", retry_missed), ("skipped", past))
              if wanted]
     if again:
         keys = [res_key] if res_key else store.attachment_keys(backend.name, again)
         for key in keys:
             store.requeue_attachments(backend.name, key, again)
-    waiting = store.attachments(backend.name, ["pending"], res_key=res_key)
-    stale: list[str] = []
-    for row in waiting:
-        if ((row.message_id, row.idx) not in known and row.res_key not in stale
-                and row.res_key not in unread):
-            stale.append(row.res_key)
-    left = stale[readings:]
-    if stale:
-        unread.update(_read_again(backend, store, stale[:readings], known))
-        # Reading again can rename a message (see Store.upsert_messages): start over.
-        waiting = store.attachments(backend.name, ["pending"], res_key=res_key)
-    for row in waiting:
+
+    def waiting(key: str | None = res_key) -> list[AttachmentRow]:
+        return store.attachments(backend.name, ["pending"], res_key=key)
+
+    # What the caller has just read comes first, before anything else is read.
+    known = fresh or {}
+    done: set[tuple[str, int]] = set()  # dealt with in this run
+    old_links: set[tuple[str, int]] = set()  # refused with the caller's link: still waiting
+    for row in waiting() if known else []:
         attachment = known.get((row.message_id, row.idx))
-        if attachment is None and row.res_key in left:
-            result.later += 1  # its conversation is read again at the next run
+        if attachment is None:
             continue
-        if attachment is None and row.res_key in unread:
-            _failed(store, row, unread[row.res_key], result)
-            continue
-        if store.attachment_status(row) != "pending":
-            continue  # another run dealt with it since the list was made
-        attachment = attachment or row.to_attachment()
-        unwanted = not_kept(attachment.mime_type)
-        if unwanted:
-            store.set_attachment_status(row, "ignored", error=unwanted)
-            continue
-        try:
-            data = backend.fetch_attachment(attachment)
-        except AttachmentTooLargeError as exc:
-            # Final, like a video: a new link would only have that much read once more.
-            store.set_attachment_status(row, "ignored", error=reason(exc), attempted=True)
-            continue
-        except AttachmentUnavailableError as exc:
-            store.set_attachment_status(row, "missed", error=reason(exc), attempted=True)
-            continue
-        except (NotSupportedError, AuthError, RateLimitError):
-            raise
-        except BackendError as exc:
-            log.warning("attachment download failed for message %s: %s", row.message_id,
-                        type(exc).__name__)
-            _failed(store, row, reason(exc), result)
-            continue
-        except Exception as exc:  # noqa: BLE001 - one odd answer must not stop the others
-            log.error("attachment of message %s could not be handled: %s", row.message_id,
-                      type(exc).__name__)
-            _failed(store, row, f"unexpected answer ({type(exc).__name__})", result)
-            continue
-        problem = not_a_file(data)
-        if problem:
-            store.set_attachment_status(row, "missed", error=problem, attempted=True)
-            continue
-        digest = hashlib.sha256(data).hexdigest()
-        existing = store.document_by_sha(digest)
-        if existing is not None:
-            _on_file(store, row, existing, result)
-            continue
-        ext, mime = detect_type(data)
-        reservation = store.find_reservation(row.res_key, backend.name)
-        relpath = build_relpath(reservation, row.res_key, row.message_id, row.idx, ext)
-        _file(vault, relpath, data)
-        try:
-            doc_id = store.add_document(
-                sha256=digest, size=len(data), ext=ext, mime_type=mime, path=str(relpath),
-                attachment=row,
-            )
-        except sqlite3.IntegrityError:
-            # Another run (a second command, the scheduled job) filed the same content
-            # between the look-up above and here: the picture is on file, once.
-            existing = store.document_by_sha(digest)
-            if existing is None:
+        settled = _download(backend, store, vault, row, attachment, result, final=False)
+        (done if settled else old_links).add((row.message_id, row.idx))
+
+    rule = FailedReadings(backend, store, limit=MAX_UNREAD_IN_A_ROW, before=failed_before)
+    readings = max(relists, 0)
+    unread: dict[str, str] = {}  # conversations asked for in this run and not read: why
+    asked: set[str] = set()
+
+    def fetch_listed(key: str, links: dict[tuple[str, int], Attachment]) -> None:
+        """Ask for the waiting pictures of a conversation right after its reading. The
+        rows are looked up now: a reading can rename a message (see
+        Store.upsert_messages)."""
+        for row in waiting(key):
+            mark = (row.message_id, row.idx)
+            if mark not in done:
+                _download(backend, store, vault, row, links.get(mark) or row.to_attachment(),
+                          result, final=True)
+                done.add(mark)
+
+    earlier: list[str] = []  # earlier conversations this run could not read
+    if past and res_key is None:
+        # The conversations that were never checked for attachments, each followed by
+        # the download of what it announces. One that cannot be read does not stop the
+        # others.
+        for key in store.unchecked_threads(backend.name):
+            if readings <= 0 or rule.stopped:
+                break
+            readings -= 1
+            asked.add(key)
+            try:
+                links, problem = _read_again(backend, store, key, rule)
+            except RentalkitError:
                 raise
-            if existing.path != str(relpath):
-                vault.delete(relpath)
-            _on_file(store, row, existing, result)
+            except Exception as exc:  # noqa: BLE001 - one odd conversation must not stop the others
+                log.error("conversation of %s could not be handled: %s", key,
+                          type(exc).__name__)
+                rule.failed(key, exc)
+                links, problem = None, f"unexpected answer ({type(exc).__name__})"
+            if links is None:
+                unread[key] = problem
+                earlier.append(key)
+                continue
+            # Whatever key the reading was filed under, this conversation is dealt with:
+            # it must not be offered again for ever.
+            store.note_reading(backend.name, key)
+            result.earlier_read += 1
+            fetch_listed(key, links)
+
+    # The conversations of the pictures that still wait without a link of this run:
+    # first those that had none at all, then those whose link from the caller was
+    # refused.
+    rows = [row for row in waiting() if (row.message_id, row.idx) not in done]
+    stale = list(dict.fromkeys(
+        [row.res_key for row in rows if (row.message_id, row.idx) not in old_links]
+        + [row.res_key for row in rows]))
+    # When the earlier conversations ended the asking, one of these is asked all the
+    # same: three earlier conversations that fail for good are not a platform that does
+    # not answer, and they must not keep these pictures waiting at every run. Handed
+    # out or refused, it shows that the platform is there and the reading goes on;
+    # without an answer, the run stops here.
+    one_more = rule.stopped
+    for key in stale:
+        if key in asked:
+            continue  # never twice in one run
+        if readings <= 0 or (rule.stopped and not one_more):
+            break
+        one_more = False
+        readings -= 1
+        asked.add(key)
+        links, problem = _read_again(
+            backend, store, key, rule,
+            link_failed=any(row.res_key == key and (row.message_id, row.idx) in old_links
+                            for row in rows))
+        if links is None:
+            unread[key] = problem
+        else:
+            fetch_listed(key, links)
+
+    rule.close()
+    # A run that stopped asking takes the platform not to be answering. Then a
+    # conversation that got no answer says nothing about its pictures either.
+    no_answer = rule.unanswered if rule.stopped else set()
+    for row in waiting():
+        mark = (row.message_id, row.idx)
+        if mark in done:
             continue
-        store.set_attachment_status(row, "stored", document_id=doc_id, attempted=True)
-        result.stored += 1
-        log.info("stored document %s from message %s", doc_id, row.message_id)
+        why = unread.get(row.res_key)
+        if why is None or mark in old_links:
+            # Its conversation was not read in this run: it waits for the next one, and
+            # no try is used. One that was asked for with the caller's link has used its
+            # try for this run, and keeps the reason of that.
+            result.later += 1
+        elif why == READ_TOO_SOON or row.res_key in no_answer:
+            # Nothing is wrong with the picture: it waits too, and the reason says why.
+            store.set_attachment_status(row, "pending", error=why)
+            result.later += 1
+        else:
+            _failed(store, row, why, result)
+    if past and res_key is None:
+        # After the rule has closed: a count can come with the control at the end.
+        aside = store.refused_threads(backend.name)
+        result.earlier_refused = {key: aside[key] for key in earlier if key in aside}
+        result.earlier_failed = [key for key in earlier if key not in aside]
+        result.earlier_left = len(store.unchecked_threads(backend.name))
     result.missed = [row.message_id
                      for row in store.attachments(backend.name, ["missed"], res_key=res_key)]
     result.skipped = len(store.attachments(backend.name, ["skipped"], res_key=res_key))
@@ -619,9 +742,13 @@ def _file(vault: Vault, relpath: Path, data: bytes) -> None:
 def _on_file(store: Store, row: AttachmentRow, existing: DocumentRow, result: DocSync) -> None:
     """What was downloaded is on file already. When the document on file was made from
     this very attachment (another run stored it a moment ago), the attachment is stored,
-    not a second copy of something else."""
+    not a second copy of something else. So it is when no attachment claims the document
+    on file: after an update it can be listed under another message of the same stay
+    than the one that carried it (see `Store.claim_document`), and this attachment is
+    that one."""
     own = (existing.backend, existing.message_id, existing.idx) == (
         row.backend, row.message_id, row.idx)
+    own = own or store.claim_document(existing.id, row)
     store.set_attachment_status(row, "stored" if own else "duplicate",
                                 document_id=existing.id, attempted=True)
     if not own:
@@ -631,6 +758,8 @@ def _on_file(store: Store, row: AttachmentRow, existing: DocumentRow, result: Do
 def _failed(store: Store, row: AttachmentRow, why: str, result: DocSync) -> None:
     """A try that may work next time: wait, until it has failed too often."""
     given_up = row.attempts + 1 >= MAX_ATTEMPTS
+    if given_up and _still_on_file(store, row):
+        return
     store.set_attachment_status(row, "missed" if given_up else "pending", error=why,
                                 attempted=True)
     if not given_up:
@@ -650,8 +779,20 @@ def fetch_thread(
             f"run `rentalkit reservations sync` with {backend.name} first")
     try:
         thread = backend.list_messages(reservation.backend_id)
-    except (AuthError, RateLimitError, NotSupportedError):
+    except (RateLimitError, NotSupportedError):
         raise
+    except AuthError as exc:
+        # HTTP 403 can be the platform's answer about this one conversation. It is, when
+        # the platform gives another one to the same credentials: then new credentials
+        # would change nothing, and the error must not ask for them.
+        if not refused_alone(backend, store, reservation.key, exc):
+            raise
+        store.note_reading_failed(backend.name, reservation.key,
+                                  refused=failure_reason(exc))
+        raise BackendError(
+            f"{backend.name} refuses this one conversation (HTTP 403), while it gives "
+            "others with the same credentials: new credentials would not change that"
+        ) from exc
     except BackendError as exc:
         # On record, so that a conversation the platform refuses again and again is
         # named as that instead of being offered for ever (see Store.refused_threads).

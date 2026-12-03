@@ -7,7 +7,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .countries import to_alpha3
 
@@ -178,6 +178,34 @@ class InvoiceLine(BaseModel):
     currency: str
 
 
+class CleaningLine(BaseModel):
+    """One line of the cleaner's statement: a day of cleaning and what is charged for it."""
+
+    day: date
+    amount: Decimal
+    guests: int | None = None  # the number of guests the statement itself gives, if any
+    note: str = ""
+    # An amount written as a sum ("60+15": a fixed part and a part for the guests), as it
+    # was written, so that the statement goes out the way it came in.
+    parts: str | None = None
+
+
+class CleaningStatement(BaseModel):
+    """The lines of one month, as they were handed in."""
+
+    month: str  # YYYY-MM
+    currency: str
+    lines: list[CleaningLine] = Field(default_factory=list)
+    stated_total: Decimal | None = None  # the total the statement itself gives, if any
+    source: str = "csv"  # csv, picture or typed
+    imported_at: datetime | None = None
+
+    @property
+    def total(self) -> Decimal:
+        """What the lines add up to."""
+        return sum((line.amount for line in self.lines), Decimal("0"))
+
+
 class PriceRange(BaseModel):
     start: date
     end: date  # inclusive: the last night at this price
@@ -185,11 +213,93 @@ class PriceRange(BaseModel):
     min_stay: int | None = None  # None = leave unchanged
 
 
+# The fields a price file can have a column for (see `services.prices.read_price_file`).
+PRICE_FILE_FIELDS = ("start_date", "end_date", "date", "price", "weekend_price", "min_stay",
+                     "name", "moves")
+# How a period moves to another year: with its dates, with Easter, or to the weekday its
+# first night had (see `services.periods.move`).
+MOVES = ("date", "easter", "weekday")
+PERIOD_NAME_LIMIT = 80
+# The minimum stays a price file can say, the smallest and the largest.
+MIN_STAY_LIMITS = (1, 30)
+
+
+def weekend_night(day: date) -> bool:
+    """Whether the night that begins on this date is one of the two that take the weekend
+    price: the night of Friday and the night of Saturday."""
+    return day.weekday() in (4, 5)
+
+
+def name_key(name: str) -> str:
+    """What the names of periods are compared by: no regard to case and surrounding
+    blanks."""
+    return name.strip().casefold()
+
+
+class PricePeriod(BaseModel):
+    """A run of nights the owner prices as one: a name, a price for the nights from Sunday
+    to Thursday and, where it differs, one for the nights of Friday and Saturday."""
+
+    start: date
+    end: date  # inclusive: the last night of the period
+    price: Decimal  # per night; with a weekend price: the nights from Sunday to Thursday
+    weekend_price: Decimal | None = None  # the nights of Friday and Saturday; None = `price`
+    min_stay: int | None = None  # None = leave unchanged
+    name: str = ""
+    moves: str = "date"  # one of MOVES
+
+    @field_validator("moves")
+    @classmethod
+    def _moves(cls, value: str) -> str:
+        if value not in MOVES:
+            raise ValueError(f"moves must be one of {', '.join(MOVES)}")
+        return value
+
+    @model_validator(mode="after")
+    def _ordered(self) -> PricePeriod:
+        if self.end < self.start:
+            raise ValueError("the last night is before the first")
+        return self
+
+    @property
+    def nights(self) -> int:
+        return (self.end - self.start).days + 1
+
+    @property
+    def year(self) -> int:
+        """The year a period is listed under: the year of its first night."""
+        return self.start.year
+
+    def price_on(self, day: date) -> Decimal:
+        """What the night that begins on `day` costs in this period."""
+        if self.weekend_price is not None and weekend_night(day):
+            return self.weekend_price
+        return self.price
+
+
+class SavedPeriod(PricePeriod):
+    """A period as the store keeps it."""
+
+    id: int
+    origin: str  # how it got there: push | file | calendar
+    saved_at: datetime
+
+    def period(self) -> PricePeriod:
+        """The period alone, without what the store adds to it."""
+        return PricePeriod(start=self.start, end=self.end, price=self.price,
+                           weekend_price=self.weekend_price, min_stay=self.min_stay,
+                           name=self.name, moves=self.moves)
+
+
 class CalendarDay(BaseModel):
     day: date
     price: Decimal | None = None
     min_stay: int | None = None
     available: bool | None = None
+    # Why the night cannot be booked, where the platform says so: "reserved" or
+    # "blocked". None for a night that can be booked and for a platform that only says
+    # whether it can.
+    reason: str | None = None
 
 
 class Guest(BaseModel):

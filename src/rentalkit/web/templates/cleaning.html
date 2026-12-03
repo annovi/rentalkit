@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block title %}Cleaning · rentalkit{% endblock %}
+{% block content %}
+<h1>Cleaning</h1>
+<p class="muted">The cleaner's monthly statement, checked against the stays: one cleaning after
+each stay, at the fee agreed for the number of guests.</p>
+{% if problem %}<p class="flash error">{% for line in problem %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}</p>{% endif %}
+<div class="panel">
+  <h2>The agreed fee</h2>
+  <p>{{ rule }}</p>
+</div>
+<div class="panel">
+  <h2>Statement of a month</h2>
+  {# Each sentence comes with its kind: a notice is not shown as good news. #}
+  {% for line, kind in told %}<p class="flash {{ kind }}">{{ line }}</p>{% endfor %}
+  {% if unread %}
+  <p>{% if by_model %}Not understood in the model's answer:{% else %}Not understood in the picture:{% endif %}</p>
+  <ul>{% for piece in unread %}<li>{{ piece }}</li>{% endfor %}{% if unread_more %}<li class="muted">and {{ unread_more }} more</li>{% endif %}</ul>
+  {% endif %}
+  <form method="post" action="/cleaning/save" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="source" value="{{ source }}">
+    <p><label for="month">Month (empty: the month most of the lines fall in)</label>
+    <input id="month" type="month" name="month" value="{{ form_month }}" placeholder="YYYY-MM" pattern="[0-9]{4}-(0[1-9]|1[0-2])"></p>
+    <label for="text">The lines, one for each cleaning: <code>date,amount,guests,note</code>, or as
+    the sheet has them, <code>3/11 - 60+15</code>. A row that begins with <code>total</code> is the
+    statement's own total.</label>
+    <textarea id="text" name="text" rows="10" spellcheck="false">{{ text }}</textarea>
+    <label for="statement_file">Or a file: the lines as CSV, or a picture or a PDF of the statement</label>
+    <p><input id="statement_file" type="file" name="statement_file" accept=".csv,.txt,text/csv,text/plain,image/*,application/pdf"></p>
+    {# With a model as the reader, where a picture goes is said here, above the button that sends it. #}
+    {% if no_reader %}<p>A picture cannot be read: {{ no_reader }}.</p>
+    {% elif by_model %}<p>A picture or a PDF is read {{ where }}.</p>{% endif %}
+    <p><label><input type="checkbox" name="replace" value="true"{% if replace %} checked{% endif %}> replace the statement stored for this month</label></p>
+    <button class="plain" type="submit" formaction="/cleaning/read">Read the file</button>
+    <button type="submit">Save and check</button>
+  </form>
+  <p class="muted">Read the file puts the lines of the file into the text box and stores nothing.
+  {% if no_reader %}{% elif by_model %}No copy of a picture is kept here; what is read of it is a proposal, and
+  every line has to be checked against the picture.
+  {% else %}A picture is read {{ where }} and is not kept; what is read of it is a proposal, and every
+  line has to be checked against the picture.{% endif %} Save and check stores the lines of the text box.</p>
+</div>
+<div class="panel scroll">
+  <h2>Stored statements</h2>
+  <table>
+    <thead><tr><th>Month</th><th class="num">Lines</th><th class="num">Total</th><th class="num">Its own total</th><th>From</th><th>Stored</th><th></th><th></th><th></th></tr></thead>
+    <tbody>
+    {% for item in statements %}
+    <tr><td>{{ item.month }}</td><td class="num">{{ item.lines | length }}</td>
+        <td class="num">{{ item.total | money }} {{ item.currency }}</td>
+        <td class="num">{{ item.stated_total | money }}</td><td>{{ item.source }}</td>
+        <td>{{ item.imported_at | stamp }}</td>
+        <td><a href="/cleaning?month={{ item.month }}">Check</a></td>
+        <td><a href="/cleaning?edit={{ item.month }}">Edit</a></td>
+        <td><form class="inline" method="post" action="/cleaning/remove">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="month" value="{{ item.month }}">
+          <button class="plain" type="submit">Remove</button></form></td></tr>
+    {% else %}<tr><td colspan="9" class="muted">No statement is stored yet.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  <p class="muted">Edit puts the stored lines of a month into the text box above, to be corrected
+  and saved in their place.</p>
+</div>
+{% if result %}
+<h2>Check of {{ result.month }}</h2>
+{% for note in result.notes %}<p class="flash warn">{{ note }}</p>{% endfor %}
+{# What the owner compares stands first, in columns that never wrap: the amount, the
+   status, what was expected and the difference. The stays take two lines each. What the
+   statement itself says about a line (its guests, its note) and the remarks of the check
+   stand under the line over the width of the table: they are sentences of any length,
+   and as columns they pushed the table out of the page, to be scrolled sideways. #}
+<div class="panel scroll">
+<table>
+  <thead><tr><th>Day</th><th class="num">Amount</th><th>Status</th><th class="num">Expected</th><th class="num">Difference</th><th>Stay</th><th>Next to arrive</th></tr></thead>
+  <tbody>
+  {% for row in result.rows %}
+  {% set said = row.line.guests is not none or row.line.note %}
+  <tr class="{{ 'dim' if row.status == 'ok' else '' }}{{ ' noted' if row.remarks or said else '' }}">
+    <td>{{ row.line.day }}</td><td class="num">{{ shown_amount(row.line) }}</td>
+    <td><span class="badge {{ badges.get(row.status, 'unread') }}">{{ row.status }}</span></td>
+    <td class="num">{{ row.expected | money }}</td><td class="num">{{ row.difference | money }}</td>
+    <td>{% if row.stay %}{{ row.stay.code }}, {{ row.stay.guests }} guest(s)<br><span class="muted">{{ row.stay.arrival }} to {{ row.stay.departure }}</span>{% endif %}</td>
+    <td>{% if row.arriving %}{{ row.arriving.code }}, {{ row.arriving.guests }} guest(s)<br><span class="muted">{{ row.arriving.arrival }}</span>{% endif %}</td></tr>
+  {% if said %}<tr class="remark{{ ' noted' if row.remarks else '' }}"><td></td><td colspan="6" class="wrap">On the statement: {% if row.line.guests is not none %}{{ row.line.guests }} guest(s){% if row.line.note %}; {% endif %}{% endif %}{% if row.line.note %}note: {{ row.line.note }}{% endif %}</td></tr>{% endif %}
+  {% if row.remarks %}<tr class="remark"><td></td><td colspan="6" class="wrap">{{ row.remarks | join("; ") }}</td></tr>{% endif %}
+  {% endfor %}
+  {# Two rows, because they are sums over two sets of lines. #}
+  <tr class="total"><td>All lines</td><td class="num">{{ result.totals.charged | money }}</td>
+    <td colspan="5" class="wrap muted">what the {{ result.totals.lines }} line(s) charge</td></tr>
+  <tr class="total"><td>Compared</td><td class="num">{{ result.totals.charged_compared | money }}</td><td></td>
+    <td class="num">{{ result.totals.expected | money }}</td><td class="num">{{ result.totals.difference | money }}</td>
+    <td colspan="2" class="wrap muted">the {{ result.totals.compared }} line(s) with an expected fee</td></tr>
+  </tbody>
+</table>
+</div>
+{% if result.missing %}
+<h2>Stays that ended in {{ result.month }} and have no line</h2>
+<div class="panel scroll">
+<table>
+  <thead><tr><th>Stay</th><th class="num">Expected</th><th>Next to arrive</th><th>Remarks</th></tr></thead>
+  <tbody>
+  {% for item in result.missing %}
+  <tr><td>{{ item.stay.code }}, {{ item.stay.guests }} guest(s)<br><span class="muted">{{ item.stay.arrival }} to {{ item.stay.departure }}</span></td>
+    <td class="num">{{ item.expected | money }}</td>
+    <td>{% if item.arriving %}{{ item.arriving.code }}, {{ item.arriving.guests }} guest(s)<br><span class="muted">{{ item.arriving.arrival }}</span>{% endif %}</td>
+    <td class="wrap">{{ item.remarks | join("; ") }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% elif result.totals.stays %}
+<p>Every stay that ended in {{ result.month }} has its line.</p>
+{% endif %}
+<div class="panel">
+  <h2>Totals</h2>
+  {% for sentence in summary %}<p>{{ sentence }}</p>{% endfor %}
+  <p><a href="/cleaning/check.csv?month={{ result.month }}">Download the check as CSV</a></p>
+</div>
+{% endif %}
+{% endblock %}

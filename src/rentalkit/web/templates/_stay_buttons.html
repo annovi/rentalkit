@@ -1,0 +1,12 @@
+{# The three places of one stay as buttons: its conversation, its documents, its guests.
+   `c` is what is on file for the stay (services.reservations.StayCounts); a page that
+   has no counts passes none and gets the buttons without numbers. A stay with nothing
+   on file shows 0 and keeps its buttons. The Messages button is marked `unread` when a
+   guest message waits, counted as the inbox counts it. #}
+{% macro stay_buttons(r, c=none) -%}
+<span class="places">
+<a class="btn messages{{ ' unread' if c and c.unread }}{{ ' none' if c and not c.messages }}" href="/messages/{{ r.key }}"{% if c %} title="{{ c.messages }} message(s){{ ', ' ~ c.unread ~ ' unread' if c.unread }}"{% endif %}><span class="label">Messages</span>{% if c %} <span class="count">{{ c.messages }}</span>{% if c.unread %}<span class="sr"> ({{ c.unread }} unread)</span>{% endif %}{% endif %}</a>
+<a class="btn documents{{ ' none' if c and not c.documents }}" href="/guests/{{ r.key }}#documents"{% if c %} title="{{ c.documents }} document(s) stored"{% endif %}><span class="label">Documents</span>{% if c %} <span class="count">{{ c.documents }}</span>{% endif %}</a>
+<a class="btn guests{{ ' none' if c and not c.registered }}" href="/guests/{{ r.key }}"{% if c %} title="{{ c.registered }} of {{ r.guests }} guest(s) registered"{% endif %}><span class="label">Guests</span>{% if c %} <span class="count">{{ c.registered }}/{{ r.guests }}</span>{% endif %}</a>
+</span>
+{%- endmacro %}

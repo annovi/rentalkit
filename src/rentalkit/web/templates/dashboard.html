@@ -1,13 +1,14 @@
 {% extends "base.html" %}
+{% from "_stay_buttons.html" import stay_buttons %}
 {% block title %}Overview · rentalkit{% endblock %}
 {% block content %}
 <h1>Overview <span class="muted">· {{ today }} at the property</span></h1>
 {% for warning in warnings %}<p class="flash warn">{{ warning }}</p>{% endfor %}
 <div class="tiles">
-  <div class="tile"><div class="n">{{ in_house | length }}</div><div class="l">stays in house today</div></div>
-  <div class="tile"><div class="n">{{ unread | length }}</div><div class="l">threads with unread messages</div></div>
-  <div class="tile"><div class="n">{{ documents }}</div><div class="l">documents stored</div></div>
-  <div class="tile"><div class="n">{{ missed | length }}</div><div class="l">attachments missed</div></div>
+  <div class="tile house"><div class="n">{{ in_house | length }}</div><div class="l">stays in house today</div></div>
+  <div class="tile threads{{ ' waiting' if unread }}"><div class="n">{{ unread | length }}</div><div class="l">threads with unread messages</div></div>
+  <div class="tile stored"><div class="n">{{ documents }}</div><div class="l">documents stored</div></div>
+  <div class="tile lost{{ ' waiting' if missed }}"><div class="n">{{ missed | length }}</div><div class="l">attachments missed</div></div>
 </div>
 <div class="panel">
   <form class="row" method="post" action="/sync">
@@ -24,29 +25,50 @@ The <a href="/documents">Documents</a> page says which and why, and can try them
 {% if waiting %}
 <p class="muted">{{ waiting }} attachment(s) are waiting to be downloaded: the next sync fetches them.</p>
 {% endif %}
-<div class="grid">
+<div class="panel">
+  <h2>Unread messages</h2>
+  <div class="list">
+  {% for t in unread %}
+  <a class="entry" href="/messages/{{ t.res_key }}">
+    <span class="name">{{ t.reservation.guest_name if t.reservation else t.res_key }}</span>
+    <span class="badge unread">{{ t.unread }}</span>
+    <span class="when">{{ t.last.sent_at | stamp }}</span>
+    <span class="text">{{ t.preview }}</span>
+  </a>
+  {% else %}<p class="muted">Nothing unread.</p>{% endfor %}
+  </div>
+</div>
+<div class="grid split">
   <div class="panel">
     <h2>Next arrivals</h2>
-    <table>
-      <thead><tr><th>Arrival</th><th>Guest</th><th class="num">Nights</th><th class="num">Guests</th><th>Register</th></tr></thead>
+    <table class="arrivals">
+      <thead><tr><th>Arrival</th><th>Guest</th><th class="num">Nights</th><th class="num">Guests</th><th>Register</th><th class="acts"></th></tr></thead>
       <tbody>
-      {% for r, registered in upcoming %}
-      <tr><td>{{ r.arrival }}</td><td><a href="/messages/{{ r.key }}">{{ r.guest_name or r.key }}</a></td><td class="num">{{ r.nights }}</td><td class="num">{{ r.guests }}</td>
-          <td><a href="/guests/{{ r.key }}">{{ registered }} of {{ r.guests }}</a></td></tr>
-      {% else %}<tr><td colspan="5" class="muted">No upcoming arrivals in the cache.</td></tr>{% endfor %}
+      {% for r in upcoming %}
+      {% set c = counts.get(r.key) if counts is defined else none %}
+      <tr><td class="day-in">{{ r.arrival }}</td><td class="name"><a href="/messages/{{ r.key }}">{{ r.guest_name or r.key }}</a></td><td class="num nights">{{ r.nights }}<span class="unit"> night{{ "s" if r.nights != 1 }}</span></td><td class="num party">{{ r.guests }}<span class="unit"> guest{{ "s" if r.guests != 1 }}</span></td>
+          <td class="register" data-label="Register"><a href="/guests/{{ r.key }}">{{ c.registered if c else 0 }} of {{ r.guests }}</a></td>
+          <td class="acts">{{ stay_buttons(r, c) }}</td></tr>
+      {% else %}<tr><td colspan="6" class="muted">No upcoming arrivals in the cache.</td></tr>{% endfor %}
       </tbody>
     </table>
   </div>
-  <div class="panel">
-    <h2>Unread messages</h2>
-    <table>
-      <tbody>
-      {% for t in unread %}
-      <tr><td><a href="/messages/{{ t.res_key }}">{{ t.reservation.guest_name if t.reservation else t.res_key }}</a></td>
-          <td class="wrap">{{ t.preview }}</td><td class="muted">{{ t.last.sent_at | stamp }}</td></tr>
-      {% else %}<tr><td class="muted">Nothing unread.</td></tr>{% endfor %}
-      </tbody>
-    </table>
+  <div class="panel occupancy">
+    <h2>Next six weeks</h2>
+    {# A small calendar: a week a row, Monday first. A day stands for the night that
+       follows it. Every mark is a class (a day before today is `gone`: `past` is the
+       class of an earlier answer); the words are in the title of each day. #}
+    <div class="strip">
+      <div class="week names" aria-hidden="true"><span class="month"></span>{% for n in weeks[0] %}<span>{{ n.day.strftime("%a")[:2] }}</span>{% endfor %}</div>
+      {% for week in weeks %}
+      {% set firsts = week | selectattr("day.day", "equalto", 1) | list %}
+      <div class="week">
+        <span class="month">{{ firsts[0].day.strftime("%b") if firsts else (week[0].day.strftime("%b") if loop.first else "") }}</span>
+        {% for n in week %}<span class="day{{ ' night' if n.taken }}{{ ' arrival' if n.arrival }}{{ ' departure' if n.departure }}{{ ' today' if n.today }}{{ ' gone' if n.past }}" title="{{ n.day.strftime('%a') }} {{ n.day.day }} {{ n.day.strftime('%b') }}: {{ n.about }}"><time datetime="{{ n.day }}">{{ n.day.day }}</time><span class="sr">: {{ n.about }}</span></span>{% endfor %}
+      </div>
+      {% endfor %}
+    </div>
+    <p class="legend"><span><span class="key night"></span>night taken</span> <span><span class="key arrival"></span>arrival</span> <span><span class="key departure"></span>departure</span> <span><span class="key today"></span>today</span></p>
   </div>
 </div>
 {% endblock %}

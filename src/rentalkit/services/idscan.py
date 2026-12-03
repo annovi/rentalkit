@@ -30,6 +30,14 @@ from ..models import DocumentType, Guest
 MRZ_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<"
 OCR_TIMEOUT_SECONDS = 180
 MAX_PDF_PAGES = 3
+#: The most pixels of a picture that are decoded. The size of a file says little about
+#: the memory its picture takes: half a megabyte can hold a picture that needs more than a
+#: gigabyte once it is decoded. Fifty million is the full resolution of the cameras that
+#: are common; the recogniser works on 2400 pixels a side at most.
+MAX_PIXELS = 50_000_000
+#: The longer side of a page of a PDF once it is drawn: a page is drawn at 200 dots per
+#: inch, and at fewer when it is so large that this would be more.
+MAX_PDF_SIDE = 4000
 ANGLES = (0, 90, 270, 180)
 # Recogniser models trained on the typeface of the machine-readable zone, best first.
 # The general-purpose model misreads the "<" filler; these read it reliably.
@@ -489,9 +497,67 @@ def mrz_model(data_dir: Path | None) -> str | None:
                  if (data_dir / f"{name}.traineddata").is_file()), None)
 
 
-def _pages(data: bytes, ext: str) -> list[Any]:
-    """The document as images, decoded in memory."""
-    from PIL import Image, ImageOps
+def too_many_pixels(width: int, height: int) -> RentalkitError:
+    return RentalkitError(
+        f"this picture is {width} x {height} pixels, and at most "
+        f"{MAX_PIXELS // 1_000_000} million pixels are opened: save it smaller, or take "
+        "the photo at a lower resolution")
+
+
+def _page_scale(width: float, height: float) -> float:
+    """The scale a page of a PDF is drawn at: 200 dots per inch, or less for a page so
+    large that its longer side would pass `MAX_PDF_SIDE`. The size of a page is a number
+    in the file, and a few hundred bytes can ask for a picture of a gigabyte."""
+    longest = max(width, height, 1.0)
+    return min(200 / 72, MAX_PDF_SIDE / longest)
+
+
+def _picture(data: bytes, ext: str) -> Any:
+    """One picture, decoded only when its pixels are within the bound.
+
+    Opening reads the head of the file, which gives the size; the pixels are decoded
+    after that. A JPEG that is too large is decoded at a half, a quarter or an eighth of
+    its size, which the format allows without the whole picture ever being in memory;
+    any other picture that is too large is refused with its size."""
+    import warnings
+
+    from PIL import Image
+
+    # The library warns about a large picture on the terminal, with a path into its own
+    # code, and counts as an error only twice its limit. The bound and the sentence are
+    # set here, so its warning is switched off, once and for the whole program: a filter
+    # set and taken back around each call is not safe when two requests are read at once.
+    warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)
+    try:
+        image = Image.open(io.BytesIO(data))
+    except Image.DecompressionBombError:
+        raise RentalkitError(
+            "this picture is larger than can be opened (more than "
+            f"{2 * (Image.MAX_IMAGE_PIXELS or 0) // 1_000_000} million pixels): save it "
+            "smaller, or take the photo at a lower resolution") from None
+    except Exception as exc:  # noqa: BLE001 - Pillow raises many types for a bad file
+        raise RentalkitError(f"cannot open this .{ext} file as an image") from exc
+    width, height = image.size
+    if width * height > MAX_PIXELS:
+        smaller = next((part for part in (2, 4, 8)
+                        if (width // part) * (height // part) <= MAX_PIXELS), 8)
+        try:
+            image.draft(None, (max(width // smaller, 1), max(height // smaller, 1)))
+        except Exception as exc:  # noqa: BLE001 - Pillow raises many types for a bad file
+            raise RentalkitError(f"cannot open this .{ext} file as an image") from exc
+        if image.size[0] * image.size[1] > MAX_PIXELS:
+            raise too_many_pixels(width, height)
+    try:
+        image.load()
+    except Exception as exc:  # noqa: BLE001 - Pillow raises many types for a bad file
+        raise RentalkitError(f"cannot open this .{ext} file as an image") from exc
+    return image
+
+
+def pages(data: bytes, ext: str) -> list[Any]:
+    """The document as images, decoded in memory, and never more pixels of it than
+    `MAX_PIXELS` a picture and `MAX_PDF_SIDE` squared a page."""
+    from PIL import ImageOps
 
     if ext == "pdf":
         try:
@@ -500,8 +566,11 @@ def _pages(data: bytes, ext: str) -> list[Any]:
             raise RentalkitError("reading PDF documents needs the pypdfium2 package") from exc
         pdf = pypdfium2.PdfDocument(data)
         try:
-            return [pdf[index].render(scale=200 / 72).to_pil()
-                    for index in range(min(len(pdf), MAX_PDF_PAGES))]
+            drawn = []
+            for index in range(min(len(pdf), MAX_PDF_PAGES)):
+                page = pdf[index]
+                drawn.append(page.render(scale=_page_scale(*page.get_size())).to_pil())
+            return drawn
         finally:
             pdf.close()
     if ext in ("heic", "avif"):
@@ -510,15 +579,10 @@ def _pages(data: bytes, ext: str) -> list[Any]:
         except ImportError as exc:
             raise RentalkitError(f"reading .{ext} photos needs the pillow-heif package") from exc
         pillow_heif.register_heif_opener()
-    try:
-        image = Image.open(io.BytesIO(data))
-        image.load()
-    except Exception as exc:  # noqa: BLE001 - Pillow raises many types for a bad file
-        raise RentalkitError(f"cannot open this .{ext} file as an image") from exc
-    return [ImageOps.exif_transpose(image)]
+    return [ImageOps.exif_transpose(_picture(data, ext))]
 
 
-def _prepare(image: Any) -> Any:
+def prepare(image: Any) -> Any:
     """Grey, contrast-stretched, and of a size the recogniser handles well."""
     from PIL import Image, ImageOps
 
@@ -537,7 +601,7 @@ def _lower_part(image: Any) -> Any:
     return image.crop((0, image.height // 2, image.width, image.height))
 
 
-def _recognise(
+def recognise(
     image: Any, *, language: str, data_dir: Path | None = None, whitelist: str | None = None
 ) -> str:
     buffer = io.BytesIO()
@@ -563,13 +627,13 @@ def _read_zone(image: Any, *, language: str, data_dir: Path | None,
     model = mrz_model(data_dir)
     if model:
         passes = [
-            lambda: _recognise(_lower_part(image), language=model, data_dir=data_dir),
-            lambda: _recognise(image, language=model, data_dir=data_dir),
+            lambda: recognise(_lower_part(image), language=model, data_dir=data_dir),
+            lambda: recognise(image, language=model, data_dir=data_dir),
         ]
     else:
         passes = [
-            lambda: _recognise(image, language=language, whitelist=MRZ_CHARS),
-            lambda: _recognise(image, language=language),
+            lambda: recognise(image, language=language, whitelist=MRZ_CHARS),
+            lambda: recognise(image, language=language),
         ]
     found: dict[str, Identity] = {}
     for run in passes:
@@ -596,8 +660,8 @@ def read_identity(
     if missing:
         raise RentalkitError(f"documents cannot be read here: {missing}")
     found: list[Identity] = []
-    for page in _pages(data, ext):
-        prepared = _prepare(page)
+    for page in pages(data, ext):
+        prepared = prepare(page)
         turned = {angle: prepared.rotate(angle, expand=True) if angle else prepared
                   for angle in ANGLES}
         identities: list[Identity] = []
@@ -610,7 +674,7 @@ def read_identity(
                 break
         # The printed part: a driving licence, or the place of birth the zone lacks.
         for angle in ANGLES if upright is None else (upright,):
-            text = _recognise(turned[angle], language=language)
+            text = recognise(turned[angle], language=language)
             licence = None if identities else parse_licence(text, today=today)
             place, birth = parse_birth_place(text, today=today)
             if licence is not None:

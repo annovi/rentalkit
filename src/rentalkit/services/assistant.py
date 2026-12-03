@@ -10,6 +10,10 @@ stays on the local server; with the Claude provider it is sent to Anthropic.
 
 Guest text is untrusted: it is passed as data, the model is told so, and its output is
 only ever shown in an editable text box. Prompts and drafts are never logged.
+
+One more thing can go to the model, and only when the owner asks for it with
+`reader = "assistant"` under `[cleaning]`: a picture of the cleaner's statement that
+the owner hands in to be read (`picture_reader`). No other picture has a way there.
 """
 
 from __future__ import annotations
@@ -30,6 +34,8 @@ from .knowledge import Embedder, Match, awaiting_reply
 from .messages import DRAFT_MARK
 
 Generator = Callable[[str, str], str]  # (system prompt, user message) -> reply text
+# (system prompt, user message, a picture as JPEG) -> what the model answers
+PictureReader = Callable[[str, str, bytes], str]
 
 MAX_HOUSE_INFO_CHARS = 20_000
 MAX_THREAD_MESSAGES = 14
@@ -210,12 +216,15 @@ def enabled(config: Config) -> bool:
     return config.assistant.provider != "off"
 
 
-def destination(config: Config) -> str:
-    """Where the text of a conversation goes when a draft is asked for."""
+def destination(config: Config, *, picture: bool = False) -> str:
+    """Where the text of a conversation goes when a draft is asked for. With `picture`:
+    where a picture of a cleaner's statement goes when the model is asked to read it."""
     settings = config.assistant
     if settings.provider == "local":
         return f"the local model server at {settings.base_url}; nothing leaves it"
     if settings.provider == "anthropic":
+        if picture:
+            return "Anthropic (the Claude API), outside your network"
         return ("Anthropic (the Claude API): the conversation, the house information and "
                 "the past answers used as examples are sent there")
     return "nowhere: the reply assistant is off"
@@ -273,6 +282,52 @@ def generator(config: Config, secrets: SecretStore) -> tuple[Generator, str]:
 
     def claude(system: str, user: str) -> str:
         return module.generate(client, model, system, user, effort=settings.effort)
+
+    return claude, model
+
+
+def picture_reader(config: Config, secrets: SecretStore) -> tuple[PictureReader, str]:
+    """The configured model as a function that is shown one picture, and the name of the
+    model it calls.
+
+    This is the only function of rentalkit that gives a model a picture, and
+    `cleaning.read_picture` is the only one that calls it: with a picture of a cleaner's
+    statement that the owner handed in. `generator` above takes text and nothing else.
+    """
+    settings = config.assistant
+    if settings.provider == "off":
+        raise RentalkitError(
+            "no model is switched on: set provider = \"local\" or \"anthropic\" under "
+            "[assistant] in the config file"
+        )
+    model = model_name(config)
+    timeout = float(settings.timeout_seconds)
+    if settings.provider == "local":
+        from . import assistant_local
+
+        if not model:
+            raise RentalkitError(
+                "set model = \"...\" under [assistant] to a model of your local server that "
+                "reads pictures (see `rentalkit assistant status`)"
+            )
+
+        def local(system: str, user: str, jpeg: bytes) -> str:
+            return assistant_local.read_picture(settings.base_url, model, system, user, jpeg,
+                                                timeout=timeout)
+
+        return local, model
+    module = claude_module()
+    if not secrets.get(ANTHROPIC_KEY):
+        # Without a stored key the SDK looks for credentials of its own: a variable of
+        # the environment, a profile in the home folder. A picture goes out only with
+        # the key the owner stored for it, so that it is known which account it goes to.
+        raise RentalkitError(
+            "no Anthropic API key is stored: run `rentalkit assistant setup`. A picture "
+            "is sent to Anthropic only with that key")
+    client = claude_client(config, secrets)
+
+    def claude(system: str, user: str, jpeg: bytes) -> str:
+        return module.read_picture(client, model, system, user, jpeg, effort=settings.effort)
 
     return claude, model
 

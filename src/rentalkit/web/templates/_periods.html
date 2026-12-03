@@ -1,0 +1,15 @@
+{# A list of price periods. `ids`: saved ones, with the id and where they came from.
+   `named`: with the name in a column of its own. #}
+{% macro head(ids, named) %}
+<tr>{% if named %}<th>Name</th>{% endif %}{% if ids %}<th class="num">Id</th>{% endif %}<th>First night</th><th>Last night</th><th class="num">Nights</th><th class="num">Price</th><th class="num">Weekend price</th><th class="num">Min stay</th><th>Moves</th>{% if ids %}<th>Origin</th>{% endif %}</tr>
+{% endmacro %}
+{% macro row(p, ids, named) %}
+<tr>
+  {% if named %}<td>{{ p.name or "(no name)" }}</td>{% endif %}
+  {% if ids %}<td class="num">{{ p.id }}</td>{% endif %}
+  <td>{{ p.start }}</td><td>{{ p.end }}</td><td class="num">{{ p.nights }}</td>
+  <td class="num">{{ p.price | money }}</td><td class="num">{{ p.weekend_price | money }}</td>
+  <td class="num">{{ p.min_stay if p.min_stay is not none else "" }}</td><td>{{ p.moves }}</td>
+  {% if ids %}<td>{{ p.origin }}</td>{% endif %}
+</tr>
+{% endmacro %}

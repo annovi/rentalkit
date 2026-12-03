@@ -194,7 +194,8 @@ def test_a_conversation_that_cannot_be_read_is_named_by_its_code_only(site) -> N
     assert client.post("/documents/past", data={"csrf": csrf}).status_code == 303
     listing = client.get("/documents").text
     assert "Read 1 earlier conversation(s) again to find their attachments. 1 could not be " \
-           "read this time (HMSYNTH003): they are tried again at the next press." in listing
+           "read this time (HMSYNTH003): they are tried again after the others have been " \
+           "read." in listing
     assert "still to be read: press" not in listing
     assert "1 stored conversation(s) have no reading on record" in listing
 

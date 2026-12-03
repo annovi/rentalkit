@@ -131,13 +131,43 @@ def test_a_try_says_when_the_conversation_gives_nothing(backend, store, monkeypa
 
     monkeypatch.setattr(backend, "list_messages", down)
     unread = diagnose.Prober(backend, store).probe(rows(store)["m1"])
-    assert unread.startswith("reading the conversation again gave: GET /messages failed")
+    assert unread.startswith("reading the conversation again gave: HTTP 502; ")
 
     def gone_for_good(attachment: Attachment) -> bytes:
         raise AttachmentUnavailableError("the link of message m1 answered HTTP 404")
 
     monkeypatch.setattr(backend, "fetch_attachment", gone_for_good)
     assert "HTTP 404" in diagnose.Prober(backend, store).probe(rows(store)["m1"])
+
+
+def test_a_try_gives_the_status_of_an_answer_and_never_the_platforms_words(
+        backend, store, monkeypatch) -> None:
+    """The report is passed on when asking for help, and nobody knows what a platform
+    writes into an error answer: the status is given, as in the log of the sync."""
+    words = "No conversation for the guest Zed Private"
+    backend.threads["1"] = [message("m1", link("m1", OLD))]
+    messages.sync_messages(backend, store, today=TODAY)
+
+    def refused(reservation_id: str) -> list[Message]:
+        raise BackendError(f"fake API error: HTTP 404 on GET /reservations/1/messages ({words})")
+
+    def no_file(attachment: Attachment) -> bytes:
+        raise BackendError(f"fake API error: HTTP 500 on GET /files ({words})")
+
+    monkeypatch.setattr(backend, "list_messages", refused)
+    monkeypatch.setattr(backend, "fetch_attachment", no_file)
+    said = diagnose.Prober(backend, store).probe(rows(store)["m1"])
+    assert said == ("reading the conversation again gave: HTTP 404; asking the platform for "
+                    "the file gave: HTTP 500")
+
+    def unreachable(reservation_id: str) -> list[Message]:
+        raise BackendError("network error (ConnectError)") from ConnectionError(words)
+
+    monkeypatch.setattr(backend, "list_messages", unreachable)
+    said = diagnose.Prober(backend, store).probe(rows(store)["m1"])
+    assert said.startswith("reading the conversation again gave: no usable answer "
+                           "(ConnectionError); ")
+    assert words not in said
 
 
 def test_stored_documents_are_opened_and_problems_named_without_paths(

@@ -56,6 +56,15 @@ def test_the_note_on_reading_names_the_third_reading(notes) -> None:
             "are left") in notes["read_messages"]
 
 
+def test_the_note_on_rule_sets_says_that_they_are_listed_and_deleted_only_there(notes) -> None:
+    """They are not part of the published API: nothing here lists or deletes them."""
+    assert notes["price_rules"] == (
+        "Rule-sets made in Hospitable's calendar change the price of their dates by a "
+        "percentage and can be listed and deleted only there: they are not part of the "
+        "public API.")
+    assert not any("rule" in name.lower() for name in dir(HospitableBackend))
+
+
 def test_backend_info_prints_the_notes_as_they_are(tmp_path, monkeypatch, notes) -> None:
     config = tmp_path / "config.toml"
     config.write_text(
@@ -71,5 +80,6 @@ def test_backend_info_prints_the_notes_as_they_are(tmp_path, monkeypatch, notes)
     result = runner.invoke(cli.app, ["backend", "info"])
     assert result.exit_code == 0
     shown = " ".join(result.output.split())
-    for name in ("send_messages", "attachments", "read_messages"):
+    for name in ("send_messages", "attachments", "read_messages", "calendar_defaults",
+                 "price_rules"):
         assert " ".join(notes[name].split()) in shown

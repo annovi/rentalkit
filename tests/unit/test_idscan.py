@@ -206,7 +206,7 @@ def test_a_sideways_photo_is_turned_and_the_printed_place_is_added(monkeypatch) 
         return zone if whitelist else "Place of birth / Lieu de naissance\nSPRINGFIELD\n"
 
     monkeypatch.setattr(idscan, "availability", lambda: None)
-    monkeypatch.setattr(idscan, "_recognise", recognise)
+    monkeypatch.setattr(idscan, "recognise", recognise)
     picture = io.BytesIO()
     Image.new("RGB", (400, 200), "white").save(picture, format="PNG")
 

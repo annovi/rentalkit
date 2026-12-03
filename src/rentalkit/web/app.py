@@ -15,19 +15,26 @@ import json
 import logging
 import re
 import secrets as pysecrets
+import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse, RedirectResponse, Response
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.datastructures import FormData
+from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ..backends.base import RentalBackend
 from ..backends.factory import build_backend
@@ -39,25 +46,30 @@ from ..errors import (
     NotSupportedError,
     RateLimitError,
     RentalkitError,
+    own_words,
 )
-from ..models import DocumentType, Guest, ReservationStatus
+from ..models import MOVES, DocumentType, Guest, ReservationStatus, SavedPeriod
 from ..secrets import SecretStore, default_secrets
 from ..services import (
     assistant,
+    cleaning,
     documents,
     exports,
     idscan,
     invoices,
     knowledge,
+    ledger,
     messages,
+    periods,
     prices,
     reports,
     reservations,
+    saved_periods,
 )
 from ..services import guests as guest_service
 from ..services import sync as sync_service
 from ..services.documents import Vault
-from ..store import MAX_REFUSALS, Store, not_kept
+from ..store import IN_USE, MAX_REFUSALS, Store, database_in_use, not_kept
 from .auth import WEB_PASSWORD, LoginThrottle, session_secret, verify_password
 
 log = logging.getLogger("rentalkit.web")
@@ -65,6 +77,13 @@ log = logging.getLogger("rentalkit.web")
 HERE = Path(__file__).resolve().parent
 PENDING_TTL_SECONDS = 900
 MAX_CSV_BYTES = 200_000
+# Of the pieces of text a reading of a picture did not understand, and of the rows of a
+# file that cannot be read yet, this many are shown.
+MAX_PIECES_SHOWN = 20
+# How many nights from today on the saved periods are compared with the calendar, unless
+# the form says otherwise, and the longest span the calendar is read for at one press.
+CHECK_DAYS = 365
+MAX_SPAN_DAYS = 1100
 MAX_UPLOAD_FILES = 10
 EMBEDDINGS_RETRY_SECONDS = 120
 GUEST_FIELDS = ("surname", "given_names", "sex", "birth_date", "birth_country", "birth_place",
@@ -81,6 +100,103 @@ CSP = ("default-src 'none'; style-src 'self'; img-src 'self'; object-src 'self';
        "frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'")
 
 
+@dataclass(frozen=True)
+class PendingRemoval:
+    """Periods to take out of the calendar, as they were previewed: the request waits
+    for the typed word."""
+
+    at: float
+    ids: tuple[int, ...]
+    options: dict[str, Any]  # what the form gave: price, weekend price, minimum stay
+    periods: tuple[SavedPeriod, ...]  # as they were saved when the preview was made
+    written: str  # the ranges the preview showed, as text
+
+
+# How a session begins and ends: these two take a request that changes something
+# without a login.
+OPEN_PATHS = ("/login", "/logout")
+READING_METHODS = ("GET", "HEAD", "OPTIONS")
+# What a form takes besides its files: the boundaries, the names and the small fields.
+FORM_SLACK = 100_000
+# The body of a request that carries no file: a few fields of text.
+MAX_FORM_BYTES = 1_000_000
+MAX_LOGIN_BYTES = 10_000
+# The two forms of the Cleaning page: a picture of a statement, and the text box.
+CLEANING_FORMS = ("/cleaning/read", "/cleaning/save")
+MAX_CLEANING_FORM_BYTES = documents.MAX_UPLOAD_BYTES + cleaning.MAX_TEXT_BYTES + FORM_SLACK
+
+
+def body_cap(path: str) -> int:
+    """How many bytes the body of a request to this path may have: what the route takes
+    at most, and a little for the form around it."""
+    if path == "/login":
+        return MAX_LOGIN_BYTES
+    if path in CLEANING_FORMS:
+        return MAX_CLEANING_FORM_BYTES
+    if path == "/exports/install":
+        return exports.MAX_BUNDLE_BYTES + FORM_SLACK
+    if path in ("/prices/preview", "/prices/periods/import"):
+        return MAX_CSV_BYTES + FORM_SLACK
+    if path.startswith("/guests/") and path.endswith("/upload"):
+        return MAX_UPLOAD_FILES * documents.MAX_UPLOAD_BYTES + FORM_SLACK
+    return MAX_FORM_BYTES
+
+
+class BodyGate:
+    """Decides about a request that changes something before any of its body is read.
+
+    A route reads its form before it checks the login: without this, anybody who reaches
+    the port could make the server write as much as they send into a temporary file. So
+    the question is asked here, of the headers alone. `refuse` gets the scope and gives
+    the answer to send in place of the route's, or None to let the request through.
+    """
+
+    def __init__(self, app: ASGIApp, refuse: Callable[[Scope], Response | None]) -> None:
+        self.app = app
+        self.refuse = refuse
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"] not in READING_METHODS:
+            response = self.refuse(scope)
+            if response is not None:
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+class _InMemoryParser(MultiPartParser):
+    """Reads the files of a form into memory, whatever their size: the usual reader
+    moves a file of more than 1 MB into a temporary file on disk. The gate has bounded
+    the body before, so no file can be larger than this."""
+
+    spool_max_size = MAX_CLEANING_FORM_BYTES
+
+
+class _InMemoryRequest(Request):
+    async def _get_form(self, **limits: Any) -> FormData:
+        if self._form is None and self.headers.get("content-type", "").lower().startswith(
+                "multipart/form-data"):
+            try:
+                self._form = await _InMemoryParser(self.headers, self.stream(), **limits).parse()
+            except MultiPartException as exc:
+                raise HTTPException(status_code=400, detail=exc.message) from None
+        return await super()._get_form(**limits)
+
+
+class InMemoryUploads(APIRoute):
+    """A route whose uploaded files never touch the disk: for a picture of a cleaning
+    statement, which is handled in memory only. tests/unit/test_cleaning_web.py holds it
+    to that, so that a change of the libraries underneath does not undo it unseen."""
+
+    def get_route_handler(self) -> Callable[[Request], Any]:
+        handler = super().get_route_handler()
+
+        async def in_memory(request: Request) -> Response:
+            return await handler(_InMemoryRequest(request.scope, request.receive))
+
+        return in_memory
+
+
 class WebState:
     """What the routes share: configuration, secret store, one backend instance."""
 
@@ -95,6 +211,7 @@ class WebState:
         self.sync_ahead: int | None = None
         self.login_throttle = LoginThrottle()
         self.pending_prices: dict[str, tuple[float, bytes]] = {}
+        self.pending_removals: dict[str, PendingRemoval] = {}
         # Reads guest data from a document. None = the local reader, when one is installed.
         self.reader: guest_service.Reader | None = None
         self._knowledge: tuple[str, knowledge.KnowledgeBase, dict[str, list[float]]] | None = None
@@ -175,6 +292,37 @@ def _notice_size(text: str) -> int:
 
 def create_app(state: WebState) -> FastAPI:
     app = FastAPI(title="rentalkit", docs_url=None, redoc_url=None, openapi_url=None)
+
+    def refuse_body(scope: Scope) -> Response | None:
+        """What to answer to a request that changes something, from its headers alone:
+        without a login the way to the login, and for a body that is larger than its
+        route takes a sentence. Nothing of the body has been read then."""
+        request = Request(scope)
+        path = scope["path"]
+        if path not in OPEN_PATHS and not request.session.get("user"):
+            return RedirectResponse("/login", status_code=303)
+        # A body sent in pieces has no length to judge it by, also when a length is
+        # given beside it: the pieces are what a server reads then.
+        if "transfer-encoding" in request.headers:
+            return render(request, "error.html", status_code=411,
+                          message="the request does not say how long it is, so it was not "
+                                  "read. A browser always says so: send the form again")
+        declared = request.headers.get("content-length")
+        if declared is None:
+            return None  # a request without a body
+        cap = body_cap(path)
+        if not declared.isascii() or not declared.isdecimal():
+            return PlainTextResponse("Content-Length is not a number", status_code=400)
+        if int(declared) > cap:
+            size = (f"{cap // 1_000_000} MB" if cap >= 1_000_000 else f"{cap // 1000} kB")
+            return render(request, "error.html", status_code=413,
+                          message=f"what was sent is larger than this page takes ({size} "
+                                  "at most), so nothing of it was read. Choose a smaller "
+                                  "file")
+        return None
+
+    # Added first, so that it runs inside the session: it asks whether there is a login.
+    app.add_middleware(BodyGate, refuse=refuse_body)
     app.add_middleware(
         SessionMiddleware,
         secret_key=session_secret(state.secrets),
@@ -276,6 +424,21 @@ def create_app(state: WebState) -> FastAPI:
             status = 400
         return render(request, "error.html", status_code=status, message=str(exc))
 
+    def unquoted(exc: AuthError) -> AuthError:
+        """What ends a reading of conversations, for the error page of a picture button:
+        the status, the request and the advice, as a sync says it, never the platform's
+        words (nobody knows what a platform writes into an answer about a conversation)."""
+        return AuthError(own_words(exc))
+
+    @app.exception_handler(sqlite3.OperationalError)
+    def on_database_error(request: Request, exc: sqlite3.OperationalError) -> Response:
+        """Another process held the database for longer than a page waits (a sync run by
+        hand, say): one sentence instead of a server error. Anything else stays one."""
+        if not database_in_use(exc):
+            raise exc
+        return render(request, "error.html", status_code=503,
+                      message=IN_USE[0].upper() + IN_USE[1:])
+
     # -------------------------------------------------------------------- login
 
     @app.get("/healthz", include_in_schema=False)
@@ -325,13 +488,17 @@ def create_app(state: WebState) -> FastAPI:
         last_error = store.get_meta(sync_service.LAST_ERROR_KEY, state.backend.name)
         if any(item["text"] == last_error for item in request.session.get("flash", [])):
             last_error = None
+        upcoming = reservations.upcoming(store, today, 5)
         return render(
             request,
             "dashboard.html",
             today=today,
             in_house=reservations.in_house(store, today),
-            upcoming=[(r, len(store.guests(r.key)))
-                      for r in reservations.upcoming(store, today, 5)],
+            upcoming=upcoming,
+            # What is on file for each of them: the numbers on the buttons of a row.
+            counts=reservations.stay_counts(store, upcoming, state.backend.name),
+            # The weeks ahead as a small calendar, from what the store holds.
+            weeks=reservations.occupancy(store, today),
             unread=messages.inbox(store, state.backend.name, unread_only=True),
             missed=store.attachments(state.backend.name, ["missed"]),
             waiting=len(store.attachments(state.backend.name, ["pending"])),
@@ -372,7 +539,8 @@ def create_app(state: WebState) -> FastAPI:
         statuses = None if show_all else reservations.ACTIVE
         rows = reservations.list_reservations(store, first, last, statuses=statuses)
         return render(request, "reservations.html", rows=rows, start=first, end=last,
-                      show_all=show_all, today=today)
+                      show_all=show_all, today=today,
+                      counts=reservations.stay_counts(store, rows, state.backend.name))
 
     # ----------------------------------------------------------------- messages
 
@@ -393,6 +561,9 @@ def create_app(state: WebState) -> FastAPI:
         return dict(
             reservation=reservation,
             thread=thread,
+            # The numbers on the two tabs of the stay, as its row in a list has them.
+            counts=reservations.stay_counts(store, [reservation],
+                                            state.backend.name)[reservation.key],
             unread=messages.unread_count(thread),
             # What each message announces and what became of it, by message id.
             pictures=pictures,
@@ -488,8 +659,10 @@ def create_app(state: WebState) -> FastAPI:
         reservation = reservations.resolve(store, key, state.backend.name)
         try:
             result = documents.fetch_thread(state.backend, store, state.vault, reservation)
-        except (AuthError, RateLimitError, NotSupportedError):
+        except (RateLimitError, NotSupportedError):
             raise
+        except AuthError as exc:
+            raise unquoted(exc) from None
         except BackendError as exc:
             # One conversation that cannot be read is no reason for an error page: say
             # what the platform answered (its status, never its words) and stay here.
@@ -544,41 +717,77 @@ def create_app(state: WebState) -> FastAPI:
 
     # ------------------------------------------------------------------- prices
 
+    def prices_context(store: Store, **shown: Any) -> dict[str, Any]:
+        """What the page Prices always shows, and on top what one of its readings adds."""
+        year = state.config.today().year + 1
+        context: dict[str, Any] = dict(
+            calendar=None, start=None, end=None, guards=state.config.prices,
+            groups=periods.by_name_and_year(store.periods()), moves=MOVES,
+            check=dict(days=CHECK_DAYS, base="", weekend_base=""),
+            reuse=dict(first=date(year, 1, 1), last=date(year, 12, 31), years=1,
+                       raise_pct="0", round_to="1"),
+        )
+        context.update(shown)
+        return context
+
     @app.get("/prices", dependencies=auth)
-    def prices_page(request: Request, start: str = "", end: str = "") -> Response:
+    def prices_page(request: Request, start: str = "", end: str = "",
+                    store: Store = Depends(get_store)) -> Response:
         calendar = None
         first, last = _parse_day(start), _parse_day(end)
         if first and last:
             if (last - first).days > 400:
                 raise RentalkitError("choose a span of at most 400 days")
             calendar = state.backend.get_calendar(first, last)
-        return render(request, "prices.html", calendar=calendar, start=first, end=last,
-                      guards=state.config.prices)
+        return render(request, "prices.html",
+                      **prices_context(store, calendar=calendar, start=first, end=last))
 
-    def read_plan(raw: bytes, store: Store) -> prices.PricePlan:
+    def uploaded(csv_file: UploadFile) -> bytes:
+        raw = csv_file.file.read(MAX_CSV_BYTES + 1)
+        if len(raw) > MAX_CSV_BYTES:
+            raise RentalkitError("the CSV file is too large")
+        return raw
+
+    def read_file(raw: bytes, *, past: bool = False) -> prices.PriceFile:
+        """The periods of an uploaded price file. With `past`, first nights that are over
+        are allowed: the file is only taken over, not written."""
         try:
             text = raw.decode("utf-8-sig")
         except UnicodeDecodeError:
             raise RentalkitError("the file is not UTF-8") from None
-        ranges = prices.parse_price_csv(
-            text, today=state.config.today(), min_price=state.config.prices.min_price,
-            max_price=state.config.prices.max_price)
-        return prices.make_plan(state.backend, store, ranges, today=state.config.today())
+        return prices.read_price_file(
+            text, today=None if past else state.config.today(),
+            min_price=state.config.prices.min_price, max_price=state.config.prices.max_price,
+            columns=state.config.prices.columns)
+
+    def read_plan(raw: bytes, store: Store) -> tuple[prices.PriceFile, prices.PricePlan]:
+        found = read_file(raw)
+        return found, prices.make_plan(state.backend, store, prices.expand(found.periods),
+                                       today=state.config.today())
+
+    def save_file(store: Store, found: prices.PriceFile) -> str:
+        """Put the periods of a file that the calendar holds on the list. Returns what
+        to say about it."""
+        saved = saved_periods.save_file(store, found, origin="push")
+        count = len(saved.periods)
+        return " ".join([
+            f"{count} period{'' if count == 1 else 's'} of the file "
+            f"{'is' if count == 1 else 'are'} saved: see Saved periods below.",
+            *saved.notes])
 
     @app.post("/prices/preview", dependencies=write)
     def prices_preview(request: Request, csv_file: UploadFile = File(...),
                        store: Store = Depends(get_store)) -> Response:
-        raw = csv_file.file.read(MAX_CSV_BYTES + 1)
-        if len(raw) > MAX_CSV_BYTES:
-            raise RentalkitError("the CSV file is too large")
-        plan = read_plan(raw, store)
+        raw = uploaded(csv_file)
+        found, plan = read_plan(raw, store)
         now = time.monotonic()
         for token in [t for t, (at, _) in state.pending_prices.items()
                       if now - at > PENDING_TTL_SECONDS]:
             del state.pending_prices[token]
         token = pysecrets.token_urlsafe(16)
         state.pending_prices[token] = (now, raw)
-        return render(request, "prices_preview.html", plan=plan, token=token)
+        return render(request, "prices_preview.html", plan=plan, token=token,
+                      reading=prices.describe_reading(found))
 
     @app.post("/prices/apply", dependencies=write)
     def prices_apply(request: Request, token: str = Form(...), confirm: str = Form(""),
@@ -590,23 +799,279 @@ def create_app(state: WebState) -> FastAPI:
         if pending is None or time.monotonic() - pending[0] > PENDING_TTL_SECONDS:
             raise RentalkitError("this preview has expired; upload the CSV again")
         raw = pending[1]
-        plan = read_plan(raw, store)  # re-read the live calendar just before writing
+        found, plan = read_plan(raw, store)  # re-read the live calendar just before writing
         if plan.dates_changed == 0:
-            flash(request, "Nothing to change.", "warn")
+            # The calendar holds what the file says, so the list may say it too.
+            flash(request, f"Nothing to change: {state.backend.name} already shows these "
+                           f"prices. {save_file(store, found)}", "warn")
             return back("/prices")
         done = prices.apply_plan(state.backend, store, plan,
                                  csv_sha256=hashlib.sha256(raw).hexdigest())
+        saved = save_file(store, found)
         if done.verified:
             flash(request, f"{plan.dates_changed} date(s) written and verified. "
-                           f"Audit record {done.audit_id}.")
+                           f"Audit record {done.audit_id}. {saved}")
         else:
             flash(request,
                   f"{state.backend.name} took the {plan.dates_changed} date(s) and applies "
                   f"them in the background: after {done.waited_seconds} s {len(done.unseen)} "
                   "did not show the new values yet. Nothing was refused. Look at the calendar "
                   "again in a few minutes before you write a second time. "
-                  f"Audit record {done.audit_id}.", "warn")
+                  f"Audit record {done.audit_id}. {saved}", "warn")
         return back("/prices")
+
+    # ------------------------------------------------------------ price periods
+
+    def counted(number: int, what: str = "period") -> str:
+        return f"{number} {what}{'' if number == 1 else 's'}"
+
+    def amount(value: str, what: str) -> Decimal | None:
+        """A price typed into a form, or None for a field left empty."""
+        if not value.strip():
+            return None
+        number = periods.number(value.strip(), what)
+        if number <= 0:
+            raise RentalkitError(f"{what} must be greater than 0.")
+        return number
+
+    def whole(value: str, what: str, default: int | None = None) -> int | None:
+        """A whole number typed into a form, or `default` for a field left empty."""
+        if not value.strip():
+            return default
+        try:
+            return int(value.strip())
+        except ValueError:
+            raise RentalkitError(f"{what} {value.strip()!r} is not a whole number.") from None
+
+    def period_ids(text: str) -> list[int]:
+        """The ids a form of the page Prices carries for the periods it is about."""
+        try:
+            return [int(part) for part in text.replace(",", " ").split()]
+        except ValueError:
+            raise RentalkitError("the ids of the periods must be numbers") from None
+
+    def check_days(value: str) -> int:
+        days = whole(value, "The number of nights", CHECK_DAYS)
+        if days is None or not 1 <= days <= MAX_SPAN_DAYS:
+            raise RentalkitError(f"choose between 1 and {MAX_SPAN_DAYS} nights")
+        return days
+
+    def run_check(store: Store, days: str, base: str, weekend_base: str) -> saved_periods.Check:
+        today = state.config.today()
+        return saved_periods.check(
+            state.backend, store, first=today,
+            last=today + timedelta(days=check_days(days) - 1),
+            nightly=amount(base, "The ordinary price"),
+            weekend=amount(weekend_base, "The ordinary price of Friday and Saturday"))
+
+    @app.get("/prices/check", dependencies=auth)
+    def prices_check(request: Request, days: str = "", base: str = "", weekend_base: str = "",
+                     store: Store = Depends(get_store)) -> Response:
+        """What the calendar holds: the saved periods against it, and its other prices.
+        A reading of the platform; nothing is changed."""
+        found = run_check(store, days, base, weekend_base)
+        asked = dict(days=check_days(days), base=base.strip(),
+                     weekend_base=weekend_base.strip())
+        return render(request, "prices.html", **prices_context(
+            store, found=found, check=asked,
+            rules=state.backend.capabilities().notes.get("price_rules")))
+
+    @app.post("/prices/periods/adopt", dependencies=write)
+    def periods_adopt(
+        request: Request, first: str = Form(""), last: str = Form(""), name: str = Form(""),
+        days: str = Form(""), base: str = Form(""), weekend_base: str = Form(""),
+        store: Store = Depends(get_store),
+    ) -> Response:
+        """Save the prices the calendar shows for one span as periods."""
+        start, end = _parse_day(first), _parse_day(last)
+        if not start or not end:
+            raise RentalkitError("give the first and the last night of the span")
+        if (end - start).days >= MAX_SPAN_DAYS:
+            raise RentalkitError(f"choose a span of at most {MAX_SPAN_DAYS} nights")
+        saved = saved_periods.adopt(state.backend, store, start, end, name=name)
+        if saved:
+            flash(request, f"{counted(len(saved))} taken over from the calendar of "
+                           f"{state.backend.name} ({start} to {end}). Nothing was written.")
+        else:
+            flash(request, f"{state.backend.name} shows no price between {start} and {end}: "
+                           "nothing was saved.", "warn")
+        if days.strip():
+            # Back to the reading the form was on, for the next run of nights.
+            return back("/prices/check?" + urlencode(dict(
+                days=check_days(days), base=base.strip(), weekend_base=weekend_base.strip())))
+        return back("/prices")
+
+    @app.post("/prices/periods/adopt-other", dependencies=write)
+    def periods_adopt_other(
+        request: Request, days: str = Form(""), base: str = Form(""),
+        weekend_base: str = Form(""), name: str = Form(""), store: Store = Depends(get_store),
+    ) -> Response:
+        """Save every run of "other prices" as periods. The calendar is read again: the
+        list may have changed since the page was made."""
+        found = run_check(store, days, base, weekend_base)
+        saved = saved_periods.save_other(store, found, name=name)
+        if saved:
+            flash(request, f"{counted(len(saved))} taken over from the calendar of "
+                           f"{state.backend.name} ({found.first} to {found.last}). Nothing was "
+                           "written.")
+        else:
+            flash(request, f"{state.backend.name} shows no other price between {found.first} "
+                           f"and {found.last}: nothing was saved.", "warn")
+        return back("/prices")
+
+    @app.post("/prices/periods/import", dependencies=write)
+    def periods_import(request: Request, csv_file: UploadFile = File(...),
+                       store: Store = Depends(get_store)) -> Response:
+        """Take the periods of a price file onto the list. Nothing is written to the
+        platform."""
+        found = read_file(uploaded(csv_file), past=True)
+        saved = saved_periods.save_file(store, found, origin="file")
+        flash(request, " ".join([
+            f"{counted(len(saved.periods))} taken over from the file: see Saved periods below.",
+            *saved.notes, f"Nothing was written to {state.backend.name}."]))
+        reading = prices.describe_reading(found, limit=6)
+        if reading:
+            flash(request, " ".join(reading))
+        return back("/prices")
+
+    @app.post("/prices/periods/set", dependencies=write)
+    def periods_set(request: Request, ids: str = Form(""), name: str = Form(""),
+                    moves: str = Form(""), store: Store = Depends(get_store)) -> Response:
+        chosen = saved_periods.select(store, ids=period_ids(ids))
+        # The form always sends the name: one that is the same as before is no change.
+        new_name = None if all(period.name == name.strip() for period in chosen) else name
+        if new_name is None and not moves:
+            flash(request, "Nothing was changed: write another name, or choose how the "
+                           "periods move to another year.", "warn")
+            return back("/prices")
+        count = saved_periods.change(store, chosen, name=new_name, moves=moves or None)
+        flash(request, f"{counted(count)} changed. Only the list changed: the calendar was "
+                       "not touched.")
+        return back("/prices")
+
+    @app.post("/prices/periods/forget", dependencies=write)
+    def periods_forget(request: Request, ids: str = Form(""),
+                       store: Store = Depends(get_store)) -> Response:
+        chosen = saved_periods.select(store, ids=period_ids(ids))
+        count = saved_periods.forget(store, chosen)
+        flash(request, f"{counted(count)} taken off the list. The calendar of "
+                       f"{state.backend.name} was not touched: the prices on these nights "
+                       "stay as they are there.")
+        return back("/prices")
+
+    def removal_plan(store: Store, chosen: list[SavedPeriod],
+                     options: dict[str, Any]) -> prices.PricePlan:
+        return saved_periods.removal(
+            state.backend, store, chosen, today=state.config.today(),
+            min_price=state.config.prices.min_price, max_price=state.config.prices.max_price,
+            **options)
+
+    @app.post("/prices/periods/remove", dependencies=write)
+    def periods_remove(
+        request: Request, ids: str = Form(""), price: str = Form(""),
+        weekend_price: str = Form(""), min_stay: str = Form(""),
+        keep_min_stay: bool = Form(False), store: Store = Depends(get_store),
+    ) -> Response:
+        """Show what taking these periods out of the calendar would write. Nothing is
+        written: the request waits under a token for the typed word."""
+        chosen = saved_periods.select(store, ids=period_ids(ids))
+        options: dict[str, Any] = {}
+        plan = token = problem = None
+        try:
+            options = dict(
+                price=price.strip() or None, weekend_price=weekend_price.strip() or None,
+                min_stay=whole(min_stay, "The minimum stay"), keep_min_stay=keep_min_stay)
+            plan = removal_plan(store, chosen, options)
+        except BackendError:
+            raise
+        except RentalkitError as exc:
+            # Something the fields of this page can put right (a price the platform does
+            # not say, say): shown with them, not on a page of its own.
+            problem = str(exc)
+        now = time.monotonic()
+        for old in [t for t, waiting in state.pending_removals.items()
+                    if now - waiting.at > PENDING_TTL_SECONDS]:
+            del state.pending_removals[old]
+        if plan is not None and plan.dates_changed:
+            token = pysecrets.token_urlsafe(16)
+            state.pending_removals[token] = PendingRemoval(
+                at=now, ids=tuple(period.id for period in chosen), options=options,
+                periods=tuple(chosen), written=saved_periods.ranges_text(plan.ranges))
+        return render(
+            request, "prices_remove.html", status_code=400 if problem else 200, chosen=chosen,
+            ids=",".join(str(period.id) for period in chosen), plan=plan, token=token,
+            problem=problem, given=dict(price=price.strip(), weekend_price=weekend_price.strip(),
+                                        min_stay=min_stay.strip(), keep_min_stay=keep_min_stay))
+
+    @app.post("/prices/periods/remove/apply", dependencies=write)
+    def periods_remove_apply(request: Request, token: str = Form(...), confirm: str = Form(""),
+                             store: Store = Depends(get_store)) -> Response:
+        if confirm.strip() != "apply":
+            flash(request, "Nothing was changed: type the word apply to confirm.", "warn")
+            return back("/prices")
+        pending = state.pending_removals.pop(token, None)
+        if pending is None or time.monotonic() - pending.at > PENDING_TTL_SECONDS:
+            raise RentalkitError("this preview has expired; choose the periods again on the "
+                                 "page Prices")
+        chosen = store.periods(ids=pending.ids)
+        if tuple(chosen) != pending.periods:
+            raise RentalkitError("The saved periods have changed since this preview, so "
+                                 "nothing was written. Choose them again on the page Prices.")
+        # The live calendar is read again just before writing. What is written must be
+        # what the preview showed.
+        plan = removal_plan(store, chosen, pending.options)
+        if saved_periods.ranges_text(plan.ranges) != pending.written:
+            raise RentalkitError(
+                "What would be written is no longer what this preview showed (the ordinary "
+                f"price of {state.backend.name} has changed, or the day), so nothing was "
+                "written. Choose the periods again on the page Prices.")
+        done = saved_periods.apply_removal(state.backend, store, plan, chosen)
+        gone = f"{counted(len(chosen))} taken off the list."
+        if done is None:
+            flash(request, f"Nothing to change: {state.backend.name} already shows the "
+                           f"ordinary price on every night, so nothing was written. {gone}",
+                  "warn")
+        elif done.verified:
+            flash(request, f"{plan.dates_changed} date(s) written and verified. "
+                           f"Audit record {done.audit_id}. {gone}")
+        else:
+            flash(request,
+                  f"{state.backend.name} took the {plan.dates_changed} date(s) and applies "
+                  f"them in the background: after {done.waited_seconds} s {len(done.unseen)} "
+                  "did not show the new values yet. Nothing was refused. Look at the calendar "
+                  "again in a few minutes before you write a second time. "
+                  f"Audit record {done.audit_id}. {gone}", "warn")
+        return back("/prices")
+
+    @app.get("/prices/periods/reuse", dependencies=auth)
+    def periods_reuse(
+        request: Request, first: str = "", last: str = "", years: str = "",
+        raise_pct: str = "", round_to: str = "", show: bool = False,
+        store: Store = Depends(get_store),
+    ) -> Response:
+        """The saved periods as a price file for another span: a download, or with `show`
+        the periods and the notes about them on the page. Nothing is changed."""
+        start, end = _parse_day(first), _parse_day(last)
+        if not start or not end:
+            raise RentalkitError("give the first and the last night of the span")
+        asked = dict(first=start, last=end, years=whole(years, "The number of years", 1),
+                     raise_pct=raise_pct.strip() or "0", round_to=round_to.strip() or "1")
+        saved = store.periods()
+        result = periods.reuse(
+            saved, start, end, years=asked["years"], raise_pct=asked["raise_pct"],
+            round_to=asked["round_to"], today=state.config.today(),
+            min_price=state.config.prices.min_price, max_price=state.config.prices.max_price)
+        nothing = (None if result.periods
+                   else periods.nothing_to_reuse(saved, start, end, asked["years"]))
+        if show:
+            return render(request, "prices.html", **prices_context(
+                store, reuse=asked, reused=result, nothing=nothing,
+                reuse_query=urlencode(asked)))
+        if nothing:
+            raise RentalkitError(nothing)
+        return Response(
+            periods.write_csv(result.periods), media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="prices_{start}_{end}.csv"'})
 
     # ---------------------------------------------------------------- documents
 
@@ -660,9 +1125,10 @@ def create_app(state: WebState) -> FastAPI:
             parts.append(f"{waiting} {'more ' if result.earlier_read else ''}earlier "
                          "conversation(s) are still to be read: press the button again.")
         if failed:
+            # Not "at the next press": they come after all the others.
             parts.append(f"{failed} could not be read this time "
-                         f"({', '.join(result.earlier_failed)}): they are tried again at the "
-                         "next press.")
+                         f"({', '.join(result.earlier_failed)}): they are tried again after "
+                         "the others have been read.")
         aside = result.earlier_refused
         if aside:
             parts.append(f"{len(aside)} conversation(s) are put aside, because "
@@ -679,6 +1145,8 @@ def create_app(state: WebState) -> FastAPI:
         try:
             result = documents.sync_documents(state.backend, store, state.vault,
                                               retry_missed=True)
+        except AuthError as exc:
+            raise unquoted(exc) from None
         finally:
             state.sync_lock.release()
         flash(request, *fetched(result))
@@ -695,6 +1163,8 @@ def create_app(state: WebState) -> FastAPI:
         try:
             result = documents.sync_documents(state.backend, store, state.vault, past=True,
                                               relists=documents.MAX_RELISTS)
+        except AuthError as exc:
+            raise unquoted(exc) from None
         finally:
             state.sync_lock.release()
         if result.earlier_read or result.earlier_left or result.earlier_refused:
@@ -789,6 +1259,8 @@ def create_app(state: WebState) -> FastAPI:
         return dict(
             reservation=reservation,
             stay=stay,
+            counts=reservations.stay_counts(store, [reservation],
+                                            state.backend.name)[reservation.key],
             # How the reading of each document for the guests of this stay ended.
             documents=[(doc, store.document_scan(doc.sha256, reservation.key))
                        for doc in docs],
@@ -1075,6 +1547,72 @@ def create_app(state: WebState) -> FastAPI:
             destination=assistant.destination(state.config),
         )
 
+    # ------------------------------------------------------------------- ledger
+
+    def ledger_period(year: int, month: str, by: str) -> tuple[ledger.Period, str]:
+        """The period a page of the ledger is about: one month, else one year, else the
+        current year. With it, the same choice as the query of a link."""
+        if by not in ledger.BY:
+            raise RentalkitError("by is arrival or departure")
+        if month.strip():
+            period = ledger.month_period(month)
+            return period, urlencode({"month": period.label, "by": by})
+        period = ledger.year_period(year) if year else ledger.default_period(state.config)
+        return period, urlencode({"year": period.label, "by": by})
+
+    @app.get("/ledger", dependencies=auth)
+    def ledger_page(request: Request, year: int = 0, month: str = "", by: str = "arrival",
+                    store: Store = Depends(get_store)) -> Response:
+        period, query = ledger_period(year, month, by)
+        ledger.fill_from_stored(state.backend, store)
+        book = ledger.build(store, state.config, period, by=by, backend=state.backend)
+        can_read = state.backend.capabilities().invoices
+        to_read = len(ledger.pending(store, state.backend.name, period, by=by)[0])
+        years = sorted({*ledger.years(store, by=by), period.first.year})
+        return render(
+            request, "ledger.html", book=book, period=period, by=by, query=query,
+            years=years, month=period.label if month.strip() else "", can_read=can_read,
+            to_read=to_read, shown=[name for name in ("payout", "cleaning_cost", "left")
+                                    if name in book.money_columns],
+            coverage=ledger.coverage, unassigned=ledger.unassigned_sentence,
+            labels=ledger.LABELS, empty=ledger.no_stay(period, by),
+            max_read=ledger.MAX_REFRESH)
+
+    @app.get("/ledger.csv", dependencies=auth)
+    def ledger_csv(year: int = 0, month: str = "", by: str = "arrival",
+                   store: Store = Depends(get_store)) -> Response:
+        period, _ = ledger_period(year, month, by)
+        ledger.fill_from_stored(state.backend, store)
+        book = ledger.build(store, state.config, period, by=by, backend=state.backend)
+        ledger.record_export(store, state.backend.name, book, names=True, where="download")
+        name = f"ledger-{period.label}.csv"
+        return Response(
+            ledger.to_csv(book), media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{name}"',
+                     "Cache-Control": "no-store"})
+
+    @app.post("/ledger/refresh", dependencies=write)
+    def ledger_refresh(request: Request, year: int = Form(0), month: str = Form(""),
+                       by: str = Form("arrival"),
+                       store: Store = Depends(get_store)) -> Response:
+        """Ask the platform for the money of the stays of the period that have none."""
+        period, query = ledger_period(year, month, by)
+        url = f"/ledger?{query}"
+        if not state.backend.capabilities().invoices:
+            flash(request, "Reading the money of the stays is not supported by "
+                           f"{state.backend.name}.", "warn")
+            return back(url)
+        if not state.sync_lock.acquire(blocking=False):
+            flash(request, "A sync is running: try again when it has finished.", "warn")
+            return back(url)
+        try:
+            result = ledger.refresh(state.backend, store, period, by=by)
+        finally:
+            state.sync_lock.release()
+        flash(request, " ".join(result.sentences()),
+              "warn" if result.failed or result.empty else "ok")
+        return back(url)
+
     # ----------------------------------------------------------------- invoices
 
     @app.get("/invoices", dependencies=auth)
@@ -1097,6 +1635,190 @@ def create_app(state: WebState) -> FastAPI:
         invoices.write_csv(records, buffer)
         return Response(buffer.getvalue(), media_type="text/csv",
                         headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
+
+    # ----------------------------------------------------------------- cleaning
+
+    def cleaning_view(request: Request, store: Store, *, month: str = "", text: str = "",
+                      form_month: str = "", source: str = "typed", replace: bool = False,
+                      problem: str = "", told: tuple[tuple[str, str], ...] = (),
+                      unread: tuple[str, ...] = (), status_code: int = 200) -> Response:
+        """The page: the rule, the form with what it holds at the moment, the stored
+        statements and the check of one month. An error is a sentence on it, and what the
+        owner had typed stays in the form. `told`: what is said above the form, each
+        sentence with its kind, "ok" or "warn": a notice is not shown as good news."""
+        config = state.config
+        statements = store.cleaning_statements()
+        chosen = month.strip() or (statements[-1].month if statements else "")
+        # Who reads a picture and where it goes for that: on the page before a file is
+        # chosen. With the model as the reader and no model switched on, the page says so.
+        try:
+            where, no_reader = cleaning.where_read(config), ""
+        except RentalkitError as exc:
+            where, no_reader = "", str(exc)
+        result = None
+        if chosen:
+            try:
+                result = cleaning.check(store, config, chosen)
+            except RentalkitError as exc:
+                if not problem:
+                    problem, status_code = str(exc), 400
+        return render(
+            request, "cleaning.html", status_code=status_code,
+            rule=cleaning.rule_in_words(config), where=where, no_reader=no_reader,
+            by_model=cleaning.read_by_model(config),
+            statements=statements[::-1], result=result,
+            summary=cleaning.summary(result) if result else [],
+            text=text, form_month=form_month, source=source, replace=replace,
+            problem=problem.splitlines(), told=told, unread=unread[:MAX_PIECES_SHOWN],
+            unread_more=max(len(unread) - MAX_PIECES_SHOWN, 0),
+            shown_amount=cleaning.shown_amount,
+            badges={cleaning.OK: "yes", cleaning.DIFFERS: "no", cleaning.NO_STAY: "no"})
+
+    @app.get("/cleaning", dependencies=auth)
+    def cleaning_page(request: Request, month: str = "", edit: str = "",
+                      store: Store = Depends(get_store)) -> Response:
+        """With `edit`: the stored lines of that month in the text box, as `rentalkit
+        cleaning show` prints them, to be corrected and saved in their place."""
+        if not edit.strip():
+            return cleaning_view(request, store, month=month)
+        statement = cleaning.stored_statement(store, edit)
+        return cleaning_view(
+            request, store, month=statement.month, form_month=statement.month,
+            text=cleaning.statement_csv(statement.lines, statement.stated_total),
+            source=statement.source, replace=True,
+            told=((f"The {len(statement.lines)} line(s) stored for {statement.month} are in "
+                   "the text box. Correct them, then press Save and check: they take the "
+                   "place of the stored statement. Nothing is changed before that.", "ok"),))
+
+    def cleaning_read(request: Request, month: str = Form(""), text: str = Form(""),
+                      replace: str = Form(""), source: str = Form("typed"),
+                      statement_file: UploadFile | None = File(None),
+                      store: Store = Depends(get_store)) -> Response:
+        """The lines of a file into the text box. Nothing is stored: a text file may need
+        a correction, and what is read of a picture is a proposal."""
+        config = state.config
+        month = month.strip()
+        told: list[tuple[str, str]] = []
+        unread: tuple[str, ...] = ()
+
+        def report(lines: int, total: Decimal, stated: Decimal | None, name: str) -> None:
+            """How many lines and what total: good news, unless the lines do not add up
+            to the statement's own total."""
+            said = cleaning.reading_report(lines, total, stated, name, config.currency)
+            told.append((said[0], "ok"))
+            told.extend((sentence, "ok" if stated == total else "warn")
+                        for sentence in said[1:])
+        try:
+            data = (statement_file.file.read(documents.MAX_UPLOAD_BYTES + 1)
+                    if statement_file is not None else b"")
+            if not data:
+                raise RentalkitError("choose a file first: the lines as CSV, or a picture or "
+                                     "a PDF of the statement")
+            if len(data) > documents.MAX_UPLOAD_BYTES:
+                raise RentalkitError("the file is larger than "
+                                     f"{documents.MAX_UPLOAD_BYTES // 1_000_000} MB")
+            if cleaning.picture_type(data) is None:
+                if len(data) > cleaning.MAX_TEXT_BYTES:
+                    raise RentalkitError(
+                        f"the file is larger than {cleaning.MAX_TEXT_BYTES // 1000} kB: a "
+                        "statement is a few lines of a few words")
+                text, not_utf8 = cleaning.decode_text(data)
+                source = "csv"
+                draft, issues = cleaning.read_statement(
+                    text, month=month or None, day_first=config.cleaning.day_first,
+                    today=config.today(), currency=config.currency)
+                report(len(draft.lines), draft.total, draft.stated_total, draft.month)
+                told += [(notice, "warn") for notice in
+                         (*([not_utf8] if not_utf8 else []), *draft.notices)]
+                told += [(f"Cannot be read yet, {issue}", "warn")
+                         for issue in issues[:MAX_PIECES_SHOWN]]
+                if len(issues) > MAX_PIECES_SHOWN:
+                    told.append((f"And {len(issues) - MAX_PIECES_SHOWN} more row(s) that "
+                                 "cannot be read yet.", "warn"))
+                told.append(("The lines of the file are in the text box. Nothing is stored "
+                             "yet: look them over, then press Save and check.", "ok"))
+            else:
+                cleaning.where_read(config)  # refuses a model that is off
+                reading = cleaning.read_picture(
+                    data, config=config, secrets=state.secrets, month=month or None,
+                    today=config.today())
+                unread = reading.unread
+                told.append((f"The picture was read {cleaning.where_read(config, done=True)}. "
+                             + ("No copy of it is kept here."
+                                if cleaning.read_by_model(config) else "It is not kept."),
+                             "ok"))
+                if reading.lines:
+                    text = cleaning.statement_csv(reading.lines, reading.stated_total)
+                    source = "picture"
+                    month = month or reading.month
+                    report(len(reading.lines), reading.total, reading.stated_total,
+                           reading.month)
+                    told += [(notice, "warn") for notice in reading.notices]
+                    told.append((f"{cleaning.caution(config)} before you press Save and "
+                                 "check. Nothing is stored yet.", "warn"))
+                else:
+                    told.append(("No line of a statement was found in the picture. Type the "
+                                 "lines into the text box instead, one for each cleaning, "
+                                 "as date, amount, guests, note.", "warn"))
+        except RentalkitError as exc:
+            return cleaning_view(request, store, text=text, form_month=month, source=source,
+                                 replace=replace == "true", problem=str(exc), status_code=400)
+        return cleaning_view(request, store, text=text, form_month=month, source=source,
+                             replace=replace == "true", told=tuple(told), unread=unread)
+
+    def cleaning_save(request: Request, month: str = Form(""), text: str = Form(""),
+                      replace: str = Form(""), source: str = Form("typed"),
+                      statement_file: UploadFile | None = File(None),
+                      store: Store = Depends(get_store)) -> Response:
+        """Store the lines of the text box, then show the check of their month."""
+        config = state.config
+        try:
+            if not text.strip() and statement_file is not None and statement_file.filename:
+                # A file is never stored unseen: its lines go through the text box.
+                raise RentalkitError("the text box is empty. Press Read the file first: the "
+                                     "lines of a file are looked over before they are stored")
+            draft = cleaning.parse_statement(
+                text, month=month.strip() or None, day_first=config.cleaning.day_first,
+                today=config.today(), currency=config.currency)
+            stored, replaced = cleaning.save_statement(
+                store, config, draft, source=source if source in cleaning.SOURCES else "typed",
+                replace=replace == "true")
+        except RentalkitError as exc:
+            return cleaning_view(request, store, text=text, form_month=month.strip(),
+                                 source=source, replace=replace == "true", problem=str(exc),
+                                 status_code=400)
+        flash(request, f"Stored the statement of {stored.month}"
+                       + (", in the place of the one that was stored" if replaced else "")
+                       + f": {len(stored.lines)} line(s), {prices.money(stored.total)} "
+                         f"{stored.currency} in all.")
+        for notice in draft.notices:
+            flash(request, notice, "warn")
+        return back(f"/cleaning?month={stored.month}")
+
+    # The two forms that may carry a picture of a statement: read into memory only.
+    for path, endpoint in (("/cleaning/read", cleaning_read), ("/cleaning/save", cleaning_save)):
+        app.router.add_api_route(path, endpoint, methods=["POST"], dependencies=write,
+                                 route_class_override=InMemoryUploads)
+
+    @app.post("/cleaning/remove", dependencies=write)
+    def cleaning_remove(request: Request, month: str = Form(""),
+                        store: Store = Depends(get_store)) -> Response:
+        lines = cleaning.remove_statement(store, month)
+        flash(request, f"Removed the statement of {cleaning.month_name(month)}: {lines} "
+                       "line(s).")
+        return back("/cleaning")
+
+    @app.get("/cleaning/check.csv", dependencies=auth)
+    def cleaning_check_csv(month: str = "", store: Store = Depends(get_store)) -> Response:
+        name = month.strip() or cleaning.latest_month(store)
+        if name is None:
+            raise RentalkitError("no cleaning statement is stored yet: there is no check "
+                                 "to download")
+        result = cleaning.check(store, state.config, name)
+        return Response(
+            cleaning.check_csv(result), media_type="text/csv",
+            headers={"Content-Disposition":
+                     f'attachment; filename="cleaning-check-{result.month}.csv"'})
 
     # ------------------------------------------------------------------ backend
 
@@ -1121,6 +1843,9 @@ def log_report(report: sync_service.SyncReport) -> None:
     log.log(level, "scheduled sync %s %s", "ok" if report.ok else "FAILED", report.summary())
     for error in report.errors:
         log.error("sync error: %s", error)
+    if report.refused:
+        # No error any more, so the run counts as a good one: still said at every run.
+        log.warning("%s", report.refused)
     if report.documents_missed:
         log.warning("%s", report.missed_line())
 

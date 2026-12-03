@@ -222,3 +222,37 @@ def test_hospitable_a_price_write_whose_answer_was_lost_is_not_called_refused(ro
         f"have been carried out: look on hospitable before you repeat it. {BACKGROUND} "
         "(audit record 1)")
     assert write.call_count == 1
+
+
+def test_hospitable_says_why_a_night_cannot_be_booked(router, store) -> None:
+    """The calendar tells a reserved night from a blocked one, and the dry run passes it
+    on for the nights that no reservation stored here covers."""
+    h = HospitableHarness()
+    states = {FIRST: ("RESERVED", False), FIRST + timedelta(days=1): ("RESERVED", False),
+              FIRST + timedelta(days=5): ("BLOCKED", False)}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        start = date.fromisoformat(request.url.params["start_date"])
+        end = date.fromisoformat(request.url.params["end_date"])
+        days = []
+        for day in daterange(start, end):
+            reason, available = states.get(day, ("AVAILABLE", True))
+            days.append({"date": day.isoformat(), "price": {"amount": 12000, "currency": "EUR"},
+                         "min_stay": 2, "status": {"reason": reason, "available": available}})
+        return httpx.Response(200, json={"data": {"days": days}})
+
+    router.get(f"{HOSP}/properties/{h.prop}/calendar").mock(side_effect=answer)
+    backend = h.backend()
+    read = {day.day: (day.available, day.reason) for day in backend.get_calendar(FIRST, LAST)}
+    assert read[FIRST] == (False, "reserved")
+    assert read[FIRST + timedelta(days=5)] == (False, "blocked")
+    assert read[FIRST + timedelta(days=2)] == (True, None)
+
+    plan = prices.make_plan(backend, store, wanted(), today=TODAY)
+    assert plan.warnings == [
+        "2 night(s) of the file are reserved on the calendar of hospitable and belong to no "
+        "reservation stored here (2027-04-04..2027-04-05): the new price does not change "
+        "what was booked. `rentalkit reservations sync` reads the reservations.",
+        "1 night(s) of the file are blocked on the calendar of hospitable (2027-04-09): the "
+        "price is written and the nights stay blocked.",
+    ]

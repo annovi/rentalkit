@@ -17,6 +17,8 @@ build/
 *.csv
 # the example code tables, and nothing else: an export file written next to them is ignored
 !docs/examples/exports/*-example.csv
+# the example of a cleaner's statement, and no other file of that folder
+!docs/examples/cleaning/statement-example.csv
 # export files that `rentalkit export run` writes into the folder it is run from: the top
 # of the checkout, or the folder of the examples (a profile's file ends in .json, .csv or .txt)
 /*.json

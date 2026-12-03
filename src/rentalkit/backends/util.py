@@ -60,6 +60,8 @@ def daterange(start: date, end: date) -> Iterator[date]:
     day = start
     while day <= end:
         yield day
+        if day == date.max:
+            return  # 9999-12-31, written for "from now on": there is no day after it
         day += timedelta(days=1)
 
 

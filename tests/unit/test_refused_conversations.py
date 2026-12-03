@@ -178,7 +178,11 @@ def test_the_limit_of_readings_a_minute_is_no_refusal_and_does_not_end_the_run(
     backend = Platform(6, TODAY)
     earlier(store, backend)
     backend.too_soon = {"6", "5", "4"}
-    for _ in range(3):
+    first = past(backend, store, vault)
+    assert backend.readings == ["6", "5", "4", "3", "2", "1"], \
+        "three in a row that ask to wait do not end the run"
+    assert (first.earlier_read, first.earlier_refused) == (3, {})
+    for _ in range(2):
         result = past(backend, store, vault)
         assert result.earlier_refused == {}
     assert sorted(backend.readings) == ["4", "5", "6"], "the first run read the other three"
@@ -303,7 +307,10 @@ def test_the_command_for_earlier_stays_comes_to_an_end_and_names_what_it_put_asi
     assert first.exit_code == 0, first.output
     said = flat(first.output)
     assert "Read 3 earlier conversation(s) again to find their attachments." in said
-    assert "1 earlier conversation(s) could not be read this time: HMSYNTH003." in said
+    assert ("1 earlier conversation(s) could not be read this time: HMSYNTH003. They are "
+            "tried again after the others have been read; `rentalkit docs sync --reservation "
+            "<code>` reads one of them and says what the platform answers.") in said
+    assert "next run" not in said, "they come last, which need not be at the next run"
     assert "put aside" not in said
 
     second = run("docs", "sync", "--past")
@@ -317,8 +324,8 @@ def test_the_command_for_earlier_stays_comes_to_an_end_and_names_what_it_put_asi
     folder.readings.clear()
     third = run("docs", "sync", "--past")
     assert third.exit_code == 0 and folder.readings == []
-    assert "put aside" not in third.output and "docs sync --past` again" not in third.output, \
-        "said by the run that put it aside; the check goes on naming it"
+    assert ASIDE in flat(third.output), "named at every run, not only by the one that put it aside"
+    assert "docs sync --past` again" not in third.output
 
     check = flat(run("docs", "check").output)
     assert ASIDE in check
@@ -328,6 +335,32 @@ def test_the_command_for_earlier_stays_comes_to_an_end_and_names_what_it_put_asi
             "(HTTP 404). `rentalkit docs sync --reservation HMSYNTH003` asks for it again; a "
             "picture saved from the booking platform is filed with `rentalkit docs add "
             "HMSYNTH003 <files>`.") in one
+
+
+def test_the_command_for_earlier_stays_names_a_conversation_another_command_put_aside(
+    folder,
+) -> None:
+    """A stay whose conversation was never read is not read by `docs sync --past` at all:
+    `messages sync --days N` is, and that is where it is refused twice. The command for
+    the pictures of earlier stays must still say that one of them is out of reach."""
+    store = Store(load_config().db_path)
+    store._db.execute("DELETE FROM messages WHERE res_key = 'HMSYNTH003'")
+    store._db.commit()
+    store.close()
+    first = flat(run("messages", "sync", "--days", "400").output)
+    assert "put aside" not in first
+    assert ("1 conversation(s) could not be read: HTTP 404 (reservation HMSYNTH003). Nothing "
+            "is lost: run the command again. `rentalkit docs check` names the stays whose "
+            "conversation was never read.") in first
+    assert "next scheduled sync" not in first, "the scheduled sync does not reach these days"
+
+    second = flat(run("messages", "sync", "--days", "400").output)
+    assert ASIDE in second, "said by the run that put it aside"
+    assert "could not be read" not in second and "run the command again" not in second
+
+    said = flat(run("docs", "sync", "--past").output)
+    assert ASIDE in said
+    assert "their conversations were never read" not in said
 
 
 def test_asking_for_that_one_says_what_the_platform_answers_and_works_once_it_does(
@@ -444,3 +477,21 @@ def test_a_file_left_out_for_its_size_is_listed_on_the_documents_page_and_a_vide
             "than the 50 MB that are downloaded). If one of them is a document you need, save "
             "it from the booking platform and add it on the guest page of the stay.") in listing
     assert "HMSYNTH001 (" not in listing, "a video is left out for its kind, and not listed"
+
+
+def test_the_documents_page_says_how_large_a_file_added_by_hand_may_be(
+    site, monkeypatch
+) -> None:
+    """A file left out for being over 50 MB is sent to the upload, which takes 25 MB:
+    the page must say so before the owner saves the file and is refused."""
+    client, backend, csrf = site
+    backend.gone.clear()
+
+    def too_large(attachment: Attachment) -> bytes:
+        raise AttachmentTooLargeError("the file is larger than the 50 MB that are downloaded")
+
+    monkeypatch.setattr(backend, "fetch_attachment", too_large)
+    assert client.post("/documents/past", data={"csrf": csrf}).status_code == 303
+    assert documents.MAX_UPLOAD_BYTES == 25_000_000
+    assert ("add it on the guest page of the stay. A file added by hand can be up to 25 MB: "
+            "make a larger one smaller first.") in page(client, "/documents")

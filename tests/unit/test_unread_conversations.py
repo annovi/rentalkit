@@ -94,7 +94,7 @@ def test_an_unexpected_error_is_kept_before_a_conversation_that_failed(
     failing(backend, {"2": server_error("2"), "3": KeyError(PLATFORM_WORDS)})
     report = sync_all(backend, store, vault, config, reader=nothing_to_read)
     assert report.errors[0].startswith("unexpected error (KeyError); run the step by itself")
-    assert "HTTP 500 (reservation 2)" in report.errors[1] and len(report.errors) == 2
+    assert "HTTP 500 (reservation HMSYNTH002)" in report.errors[1] and len(report.errors) == 2
     kept = store.get_meta(LAST_ERROR_KEY, "fake")
     assert kept == report.errors[0] and MENDS_ITSELF not in kept
     assert PLATFORM_WORDS not in " ".join(report.errors)
@@ -151,7 +151,7 @@ def test_kb_build_says_which_conversations_it_could_not_read_and_why(commands) -
     failing(backend, {"2": server_error("2", 503)})
     code, text = run("kb", "build", "--history", "365")
     assert code == 0 and "Fetched 2 thread(s)" in text
-    assert "1 conversation(s) could not be read: HTTP 503 (reservation 2)." in text
+    assert "1 conversation(s) could not be read: HTTP 503 (reservation HMSYNTH002)." in text
     assert "run the command again" in text
     assert PLATFORM_WORDS not in text
 
@@ -175,7 +175,8 @@ def test_kb_build_does_not_ask_a_platform_again_that_does_not_answer(commands) -
     asked = failing(backend, down)
     code, text = run("kb", "build", "--history", "365")
     assert asked == ["1", "2", "3"], "the conversation of the picture is not asked for again"
-    assert "3 conversation(s) could not be read: HTTP 503 (reservations 1, 2, 3)." in text
+    assert ("3 conversation(s) could not be read: HTTP 503 (reservations HMSYNTH001, "
+            "HMSYNTH002, HMSYNTH003).") in text
     assert "1 attachment(s) wait for the next run" in text
 
     down.clear()

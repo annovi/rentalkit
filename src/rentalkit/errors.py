@@ -14,6 +14,28 @@ class ConfigError(RentalkitError):
 class BackendError(RentalkitError):
     """The channel manager returned an error or could not be reached."""
 
+    # The same text without the words of the platform's answer, when the text quotes
+    # any. Whoever puts such words into an error says so with `quoting`.
+    unquoted: str | None = None
+
+
+def quoting[E: BackendError](kind: type[E], before: str, words: str, after: str = "") -> E:
+    """An error of this kind whose text quotes the platform's own `words` between
+    `before` and `after`. The words tell the owner why a login or a price was refused,
+    so a command run by hand prints them. They are kept apart because nobody knows what
+    a platform writes into an answer (see `own_words`)."""
+    error = kind(f"{before}{words}{after}")
+    error.unquoted = f"{before}{after}"
+    return error
+
+
+def own_words(exc: BaseException) -> str:
+    """What an error says, without the words of the platform's answer that its text may
+    quote: for the lines of the scheduled job, which go into a log and onto the Overview
+    and must hold no guest data."""
+    unquoted = getattr(exc, "unquoted", None)
+    return str(exc) if unquoted is None else unquoted
+
 
 class AuthError(BackendError):
     """Credentials are missing, expired or rejected."""

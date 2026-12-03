@@ -7,10 +7,11 @@ import functools
 import hashlib
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -19,31 +20,36 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from .backends.base import RentalBackend
 from .backends.factory import build_backend
 from .config import BACKENDS, Config, config_path, load_config, write_default_config
 from .countries import country_name
 from .errors import RentalkitError
-from .models import DocumentType, Guest, Reservation, ReservationStatus, Sender
+from .models import DocumentType, Guest, Reservation, ReservationStatus, SavedPeriod, Sender
 from .secrets import ANTHROPIC_KEY, SecretStore, default_secrets
 from .services import (
     assistant,
+    cleaning,
     diagnose,
     documents,
     exports,
     idscan,
     invoices,
     knowledge,
+    ledger,
     messages,
+    periods,
     prices,
     reports,
     reservations,
+    saved_periods,
 )
 from .services import guests as guest_service
 from .services import sync as sync_service
 from .services.documents import Vault
-from .store import MAX_REFUSALS, Store
+from .store import IN_USE, MAX_REFUSALS, Store, database_in_use
 
 app = typer.Typer(no_args_is_help=True, add_completion=False,
                   help="Short-term rental toolkit on top of a channel-manager API.")
@@ -62,13 +68,15 @@ kb_app = typer.Typer(no_args_is_help=True,
 assistant_app = typer.Typer(no_args_is_help=True,
                             help="Reply suggestions. Drafts only: nothing is ever sent.")
 invoices_app = typer.Typer(no_args_is_help=True, help="Invoice data.")
+cleaning_app = typer.Typer(
+    no_args_is_help=True, help="The cleaner's monthly statement, checked against the stays.")
 web_app = typer.Typer(no_args_is_help=True, help="Web interface.")
 for name, sub in (
     ("auth", auth_app), ("backend", backend_app), ("config", config_app),
     ("reservations", reservations_app), ("report", report_app), ("prices", prices_app),
     ("messages", messages_app), ("docs", docs_app), ("guests", guests_app),
     ("export", export_app), ("kb", kb_app), ("assistant", assistant_app),
-    ("invoices", invoices_app), ("web", web_app),
+    ("invoices", invoices_app), ("cleaning", cleaning_app), ("web", web_app),
 ):
     app.add_typer(sub, name=name)
 
@@ -85,6 +93,11 @@ def guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
             return fn(*args, **kwargs)
         except RentalkitError as exc:
             err.print(f"[bold red]error:[/bold red] {escape(str(exc))}")
+            raise typer.Exit(1) from None
+        except sqlite3.OperationalError as exc:
+            if not database_in_use(exc):
+                raise
+            err.print(f"[bold red]error:[/bold red] {IN_USE}")
             raise typer.Exit(1) from None
 
     return wrapper
@@ -212,12 +225,12 @@ def backend_info() -> None:
     table.add_column("supported")
     table.add_column("note")
     for name in ("set_prices", "set_min_stay", "read_messages", "send_messages", "mark_read",
-                 "attachments", "invoices", "guest_country"):
+                 "attachments", "invoices", "guest_country", "calendar_defaults"):
         supported = getattr(caps, name)
         mark = "[green]yes[/green]" if supported else "[red]no[/red]"
         table.add_row(name, mark, escape(caps.notes.get(name, "")))
     out.print(table)
-    for key in ("general", "auth"):
+    for key in ("general", "auth", "price_rules"):
         if key in caps.notes:
             out.print(f"[dim]{key}:[/dim] {escape(caps.notes[key])}")
 
@@ -384,45 +397,28 @@ def _print_plan(plan: prices.PricePlan) -> None:
         err.print(f"[yellow]warning:[/yellow] {escape(warning)}")
 
 
-@prices_app.command("push")
-@guarded
-def prices_push(
-    csv_file: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
-    apply: bool = typer.Option(False, "--apply", help="Really write. Default is a dry run."),
-) -> None:
-    """Show what a price CSV would change; write it only with --apply."""
-    ctx = Ctx()
-    raw = csv_file.read_bytes()
+def _read_file(path: Path) -> tuple[bytes, str]:
+    """A price file as it is on disk (for its hash) and as text. One that cannot be read
+    is one line, not a stack trace."""
     try:
-        text = raw.decode("utf-8-sig")
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise RentalkitError(f"cannot read {path}: {exc.strerror or exc}") from None
+    try:
+        return raw, raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        raise RentalkitError(f"{csv_file} is not UTF-8") from None
-    ranges = prices.parse_price_csv(
-        text, today=ctx.config.today(), min_price=ctx.config.prices.min_price,
-        max_price=ctx.config.prices.max_price,
-    )
-    backend = ctx.backend()
-    plan = prices.make_plan(backend, ctx.store, ranges, today=ctx.config.today())
-    _print_plan(plan)
-    if not apply:
-        out.print("[bold]Dry run:[/bold] nothing was changed. Re-run with --apply to push.")
-        return
-    if plan.dates_changed == 0:
-        out.print("Nothing to change.")
-        return
-    answer = typer.prompt(
-        f"Type 'apply' to push {plan.dates_changed} changed date(s) to {backend.name}"
-    )
-    if answer.strip() != "apply":
-        out.print("Cancelled: nothing was changed.")
-        raise typer.Exit(1)
-    settle = backend.capabilities().write_settle_seconds
-    if settle:
-        # Said before the wait, so that a silent minute is not taken for a hang.
-        out.print(f"Writing. {backend.name} applies a change in the background, so the "
-                  f"check after it can take up to {settle} s. Let it finish.")
-    done = prices.apply_plan(backend, ctx.store, plan,
-                             csv_sha256=hashlib.sha256(raw).hexdigest())
+        raise RentalkitError(f"{path} is not UTF-8") from None
+
+
+def _print_reading(found: prices.PriceFile) -> None:
+    """Which column of a price file was read as what, and which were left alone. Nothing
+    for a file with the header of the first version."""
+    for line in prices.describe_reading(found):
+        out.print(line, markup=False, highlight=False)
+
+
+def _print_written(backend: RentalBackend, plan: prices.PricePlan, done: prices.Applied) -> None:
+    """What became of a price write that the platform took."""
     if done.verified:
         out.print(f"[green]Prices written and verified on every date.[/green] Audit record "
                   f"{done.audit_id}.")
@@ -435,6 +431,68 @@ def prices_push(
         f"{' ...' if len(done.unseen) > 3 else ''}). Nothing was refused: look again in a few "
         f"minutes with `rentalkit prices show --from {low} --to {high}` before you write a "
         f"second time. Audit record {done.audit_id}.")
+
+
+def _say_settle(backend: RentalBackend) -> None:
+    """Said before the wait for a write, so that a silent minute is not taken for a hang."""
+    settle = backend.capabilities().write_settle_seconds
+    if settle:
+        out.print(f"Writing. {backend.name} applies a change in the background, so the "
+                  f"check after it can take up to {settle} s. Let it finish.")
+
+
+def _save_file(store: Store, found: prices.PriceFile) -> None:
+    """Put the periods of a file that the calendar holds on the list, and say so."""
+    saved = saved_periods.save_file(store, found, origin="push")
+    count = len(saved.periods)
+    out.print(" ".join([
+        f"{count} period{'' if count == 1 else 's'} of the file "
+        f"{'is' if count == 1 else 'are'} saved: `rentalkit prices periods` lists them.",
+        *saved.notes]))
+
+
+@prices_app.command("push")
+@guarded
+def prices_push(
+    csv_file: Path = typer.Argument(..., help="A price file (see the README, \"Prices from "
+                                              "CSV\")."),
+    apply: bool = typer.Option(False, "--apply", help="Really write. Default is a dry run."),
+) -> None:
+    """Show what a price CSV would change; write it only with --apply.
+
+    After a write the platform took, the periods of the file are saved:
+    `rentalkit prices periods` lists them.
+    """
+    ctx = Ctx()
+    raw, text = _read_file(csv_file)
+    today = ctx.config.today()
+    found = prices.read_price_file(
+        text, today=today, min_price=ctx.config.prices.min_price,
+        max_price=ctx.config.prices.max_price, columns=ctx.config.prices.columns,
+    )
+    _print_reading(found)
+    backend = ctx.backend()
+    plan = prices.make_plan(backend, ctx.store, prices.expand(found.periods), today=today)
+    _print_plan(plan)
+    if not apply:
+        out.print("[bold]Dry run:[/bold] nothing was changed. Re-run with --apply to push.")
+        return
+    if plan.dates_changed == 0:
+        # The calendar holds what the file says, so the list may say it too.
+        out.print(f"Nothing to change: {backend.name} already shows these prices.")
+        _save_file(ctx.store, found)
+        return
+    answer = typer.prompt(
+        f"Type 'apply' to push {plan.dates_changed} changed date(s) to {backend.name}"
+    )
+    if answer.strip() != "apply":
+        out.print("Cancelled: nothing was changed.")
+        raise typer.Exit(1)
+    _say_settle(backend)
+    done = prices.apply_plan(backend, ctx.store, plan,
+                             csv_sha256=hashlib.sha256(raw).hexdigest())
+    _print_written(backend, plan, done)
+    _save_file(ctx.store, found)
 
 
 @prices_app.command("show")
@@ -457,6 +515,439 @@ def prices_show(
     out.print(table)
 
 
+# ------------------------------------------------------------------ price periods
+
+periods_app = typer.Typer(invoke_without_command=True,
+                          help="The saved price periods. Without a command: the list.")
+prices_app.add_typer(periods_app, name="periods")
+
+NO_PERIODS = ("No period is saved yet. Periods get on this list with `rentalkit prices push "
+              "FILE --apply` (the periods of a file that was written), `rentalkit prices "
+              "periods import FILE` (a file, without writing it) and `rentalkit prices periods "
+              "adopt` (the prices the calendar shows).")
+CHECK_DAYS = 365
+_PERIOD_NAME = typer.Argument(None, metavar="NAME",
+                              help="The periods with this name (case does not matter).")
+_PERIOD_IDS = typer.Option(None, "--id", metavar="N",
+                           help="A period by its id from the list. Can be given several times.")
+_PERIOD_YEAR = typer.Option(None, "--year",
+                            help="Only the periods listed under this year (the year of the "
+                                 "first night).")
+_BASE = typer.Option(None, "--base", metavar="PRICE",
+                     help="The ordinary price of a night, where the platform does not say it.")
+_WEEKEND_BASE = typer.Option(None, "--weekend-base", metavar="PRICE",
+                             help="The ordinary price of the nights of Friday and Saturday.")
+
+
+def _amount(value: str | None, option: str) -> Any:
+    """A price given with an option, or None when it was not given."""
+    if value is None:
+        return None
+    amount = periods.number(value, option)
+    if amount <= 0:
+        raise RentalkitError(f"{option} must be greater than 0.")
+    return amount
+
+
+def _count(number: int, what: str = "period") -> str:
+    return f"{number} {what}{'' if number == 1 else 's'}"
+
+
+def _periods_table(found: list[Any], title: str) -> Table:
+    """Periods as they are listed: by name, then by year. Saved ones with their id and
+    where they came from."""
+    saved = all(isinstance(period, SavedPeriod) for period in found)
+    table = Table(title=title)
+    for column in ("name", "year", *(("id",) if saved else ()), "from", "to"):
+        table.add_column(column)
+    for column in ("nights", "price", "weekend price", "min stay"):
+        table.add_column(column, justify="right")
+    for column in ("moves", *(("origin",) if saved else ())):
+        table.add_column(column)
+    for name, year, group in periods.by_name_and_year(found):
+        for index, period in enumerate(group):
+            first = index == 0
+            table.add_row(
+                (escape(name) or "[dim](no name)[/dim]") if first else "",
+                str(year) if first else "",
+                *((str(period.id),) if saved else ()),
+                period.start.isoformat(), period.end.isoformat(), str(period.nights),
+                _money(period.price), _money(period.weekend_price),
+                "" if period.min_stay is None else str(period.min_stay), period.moves,
+                *((period.origin,) if saved else ()),
+                end_section=index == len(group) - 1,
+            )
+    return table
+
+
+@periods_app.callback()
+@guarded
+def periods_list(
+    context: typer.Context,
+    year: int = typer.Option(None, "--year",
+                             help="The list: only the periods listed under this year (the "
+                                  "year of the first night)."),
+    name: str = typer.Option(None, "--name", help="The list: only the periods with this name."),
+) -> None:
+    """The saved price periods, by name and year. Nothing is read from the platform.
+
+    The two options are for the list. The options of a command stand after its name.
+    """
+    command = context.invoked_subcommand
+    if command is not None:
+        # An option before the name of a command is one of the list: the command would
+        # run without it, on the periods of every year.
+        given = [option for option, value in (("--year", year), ("--name", name))
+                 if value is not None]
+        if given:
+            both = len(given) > 1
+            raise RentalkitError(
+                f"{' and '.join(given)} stand{'' if both else 's'} before the command "
+                f"`{command}`: there {'they only choose' if both else 'it only chooses'} what "
+                f"the list shows, and `{command}` would not see {'them' if both else 'it'}. "
+                "Write the options of a command after its name; `rentalkit prices periods "
+                f"{command} --help` lists them.")
+        return
+    ctx = Ctx()
+    if not ctx.store.periods():
+        out.print(NO_PERIODS)
+        return
+    if name is not None and name.strip():
+        found = saved_periods.select(ctx.store, name=name, year=year)
+    else:
+        found = ctx.store.periods(year=year, name=name)
+    if not found:
+        listed = ", ".join(str(number) for number in periods.years_of(ctx.store.periods()))
+        raise RentalkitError(
+            (f"No saved period is without a name{'' if year is None else f' in {year}'}. "
+             if name is not None else f"No saved period is listed under {year}. ")
+            + f"There are saved periods under {listed}.")
+    out.print(_periods_table(found, "Saved price periods"))
+    nights = sum(period.nights for period in found)
+    out.print(f"{_count(len(found))}, {_count(nights, 'night')}. The year of a period is the "
+              "year of its first night.")
+    out.print("[dim]Change a name or how a period moves to another year with `prices periods "
+              "set`; take one out of the calendar with `prices periods remove`, off this "
+              "list only with `prices periods forget`.[/dim]")
+
+
+def _run_text(run: saved_periods.Run) -> str:
+    span = str(run.start) if run.start == run.end else f"{run.start}..{run.end}"
+    stay = "" if run.min_stay is None else f", min stay {run.min_stay}"
+    return f"{span}: {_money(run.price)}{stay}"
+
+
+def _print_check(found: saved_periods.Check) -> None:
+    out.print(f"The calendar of {found.backend} from {found.first} to {found.last}.",
+              highlight=False)
+    if found.nightly is not None:
+        weekend = ("" if found.weekend in (None, found.nightly)
+                   else f", {_money(found.weekend)} on the nights of Friday and Saturday")
+        out.print(f"Ordinary price: {_money(found.nightly)} a night{weekend}.", highlight=False)
+    if found.periods:
+        table = Table(title="Saved periods against the calendar")
+        for column in ("name", "id", "from", "to"):
+            table.add_column(column)
+        for column in ("price", "weekend price", "min stay", "nights here"):
+            table.add_column(column, justify="right")
+        table.add_column("state")
+        table.add_column("the calendar shows")
+        for item in found.periods:
+            period = item.period
+            if item.off:
+                state = (f"[yellow]{item.off} of {_count(item.nights, 'night')} differ, first "
+                         f"{item.first_off}[/yellow]")
+            elif item.unpriced == item.nights:
+                state = "[yellow]no price on any night[/yellow]"
+            else:
+                state = "[green]as saved[/green]"
+            if 0 < item.unpriced < item.nights:
+                state += f"; {_count(item.unpriced, 'night')} without a price left out"
+            shown = "; ".join(_run_text(run) for run in item.shown)
+            if item.more_runs:
+                shown += f"; and {_count(item.more_runs, 'more run')}"
+            table.add_row(
+                escape(period.name) or "[dim](no name)[/dim]", str(period.id),
+                period.start.isoformat(), period.end.isoformat(), _money(period.price),
+                _money(period.weekend_price),
+                "" if period.min_stay is None else str(period.min_stay), str(item.nights),
+                state, shown)
+        out.print(table)
+    else:
+        out.print("No saved period has a night in this span.")
+    if found.other:
+        table = Table(title="Other prices: nights outside every saved period"
+                            + ("" if found.nightly is None
+                               else " that do not cost the ordinary price"))
+        table.add_column("from")
+        table.add_column("to")
+        for column in ("nights", "price", "min stay"):
+            table.add_column(column, justify="right")
+        for run in found.other:
+            table.add_row(run.start.isoformat(), run.end.isoformat(), str(run.nights),
+                          _money(run.price), "" if run.min_stay is None else str(run.min_stay))
+        out.print(table)
+        if found.nightly is not None:
+            out.print("`rentalkit prices periods adopt --other` saves these as periods; "
+                      "`rentalkit prices periods adopt --from A --to B` the prices of one "
+                      "span.")
+    elif found.nightly is not None:
+        out.print("No other prices: outside the saved periods the calendar shows the ordinary "
+                  "price only.")
+    for note in found.notes:
+        err.print(f"[yellow]note:[/yellow] {escape(note)}", highlight=False)
+
+
+@periods_app.command("check")
+@guarded
+def periods_check(
+    days: int = typer.Option(CHECK_DAYS, "--days", min=1, max=1100,
+                             help="How many nights from today on."),
+    base: str = _BASE,
+    weekend_base: str = _WEEKEND_BASE,
+) -> None:
+    """Compare the saved periods with the live calendar. Nothing is changed.
+
+    For every saved period: how many of its nights do not show its price, and what they
+    show. Then the other prices: the nights outside every saved period that do not cost
+    the ordinary price.
+    """
+    ctx = Ctx()
+    backend = ctx.backend()
+    today = ctx.config.today()
+    found = saved_periods.check(
+        backend, ctx.store, first=today, last=today + timedelta(days=days - 1),
+        nightly=_amount(base, "--base"), weekend=_amount(weekend_base, "--weekend-base"))
+    _print_check(found)
+    rules = backend.capabilities().notes.get("price_rules")
+    if rules:
+        out.print(rules, markup=False, highlight=False)
+
+
+@periods_app.command("import")
+@guarded
+def periods_import(
+    csv_file: Path = typer.Argument(..., help="A price file (see the README, \"Prices from "
+                                              "CSV\"). First nights in the past are allowed."),
+) -> None:
+    """Take the periods of a price file onto the list. Nothing is written anywhere else."""
+    ctx = Ctx()
+    _, text = _read_file(csv_file)
+    found = prices.read_price_file(
+        text, min_price=ctx.config.prices.min_price, max_price=ctx.config.prices.max_price,
+        columns=ctx.config.prices.columns)
+    _print_reading(found)
+    saved = saved_periods.save_file(ctx.store, found, origin="file")
+    out.print(_periods_table(saved.periods, "Taken over from the file"))
+    out.print(" ".join([
+        f"{_count(len(saved.periods))} saved.", *saved.notes,
+        "Nothing was written to the platform: its calendar is as it was. `rentalkit prices "
+        "periods check` compares the list with it."]))
+
+
+@periods_app.command("adopt")
+@guarded
+def periods_adopt(
+    from_: str = typer.Option(None, "--from", help="The first night of a span, YYYY-MM-DD."),
+    to: str = typer.Option(None, "--to", help="Its last night, YYYY-MM-DD."),
+    name: str = typer.Option("", "--name", help="The name the new periods get."),
+    other: bool = typer.Option(
+        False, "--other",
+        help="Instead of a span: every price that `prices periods check` lists under other "
+             "prices."),
+    days: int = typer.Option(None, "--days", min=1, max=1100,
+                             help=f"With --other: how many nights from today on (default "
+                                  f"{CHECK_DAYS})."),
+    base: str = _BASE,
+    weekend_base: str = _WEEKEND_BASE,
+) -> None:
+    """Take prices the calendar shows over as saved periods. The platform is only read."""
+    ctx = Ctx()
+    start, end = _day(from_, "--from"), _day(to, "--to")
+    if other == bool(start or end) or bool(start) != bool(end):
+        raise RentalkitError(
+            "Say what to take over: the prices of one span with --from and --to, or with "
+            "--other every price that `rentalkit prices periods check` lists under other "
+            "prices.")
+    backend = ctx.backend()
+    if start and end:
+        if days is not None or base is not None or weekend_base is not None:
+            raise RentalkitError(
+                "--days, --base and --weekend-base go with --other, not with --from and --to.")
+        saved = saved_periods.adopt(backend, ctx.store, start, end, name=name)
+        nothing = f"{backend.name} shows no price between {start} and {end}"
+    else:
+        today = ctx.config.today()
+        found = saved_periods.check(
+            backend, ctx.store, first=today,
+            last=today + timedelta(days=(days or CHECK_DAYS) - 1),
+            nightly=_amount(base, "--base"), weekend=_amount(weekend_base, "--weekend-base"))
+        # Why the platform could not say its ordinary price, before the refusal for it.
+        for problem in (found.defaults.problems if found.defaults else ()):
+            err.print(f"[yellow]note:[/yellow] {escape(problem)}", highlight=False)
+        saved = saved_periods.save_other(ctx.store, found, name=name)
+        nothing = (f"{backend.name} shows no other price between {found.first} and "
+                   f"{found.last}")
+    if not saved:
+        out.print(f"{nothing}: nothing was saved.", highlight=False)
+        return
+    out.print(_periods_table(saved, f"Taken over from the calendar of {backend.name}"))
+    out.print(f"{_count(len(saved))} saved. {backend.name} was only read: nothing was written.")
+
+
+@periods_app.command("set")
+@guarded
+def periods_set(
+    period_name: str = _PERIOD_NAME,
+    ids: list[int] = _PERIOD_IDS,
+    year: int = _PERIOD_YEAR,
+    new_name: str = typer.Option(None, "--name", help="The new name."),
+    moves: str = typer.Option(
+        None, "--moves",
+        help="How the periods move to another year: date (the same dates), easter (the same "
+             "distance from Easter Sunday) or weekday (the same weekday near the same date)."),
+) -> None:
+    """Give saved periods another name or another way to move to the next year.
+
+    Only the list changes.
+    """
+    ctx = Ctx()
+    chosen = saved_periods.select(ctx.store, name=period_name, ids=ids or (), year=year)
+    count = saved_periods.change(ctx.store, chosen, name=new_name, moves=moves)
+    out.print(_periods_table(ctx.store.periods(ids=[period.id for period in chosen]),
+                             "Changed"))
+    out.print(f"{_count(count)} changed. Only the list changed: the calendar was not touched.")
+
+
+@periods_app.command("reuse")
+@guarded
+def periods_reuse(
+    year: int = typer.Option(None, "--year",
+                             help="The year to make the file for: all its nights."),
+    from_: str = typer.Option(None, "--from", help="Or a span: its first night, YYYY-MM-DD."),
+    to: str = typer.Option(None, "--to", help="Its last night, YYYY-MM-DD."),
+    years: int = typer.Option(
+        1, "--years", help="By how many years the saved periods are moved: 1 takes those of "
+                           "the year before the span."),
+    raise_: str = typer.Option("0", "--raise", metavar="PERCENT",
+                               help="Raise every price by this many per cent."),
+    round_: str = typer.Option("1", "--round", metavar="STEP",
+                               help="Round every price to a whole multiple of this: 1, 5, "
+                                    "0.5; 0.01 leaves the prices as they are."),
+    out_file: Path = typer.Option(..., "--out", help="The price file to write."),
+) -> None:
+    """Write a price file for another span, made of the saved periods.
+
+    Nothing is written to the platform: the file is for `rentalkit prices push`.
+    """
+    ctx = Ctx()
+    start, end = _day(from_, "--from"), _day(to, "--to")
+    if (year is None) == (start is None and end is None) or (start is None) != (end is None):
+        raise RentalkitError(
+            "Say which nights the file is for: a whole year with --year, or a span with "
+            "--from and --to.")
+    if year is not None:
+        if not date.min.year <= year <= date.max.year:
+            raise RentalkitError(f"--year {year} is not a year.")
+        start, end = date(year, 1, 1), date(year, 12, 31)
+    assert start and end
+    saved = ctx.store.periods()
+    result = periods.reuse(
+        saved, start, end, years=years, raise_pct=raise_, round_to=round_,
+        today=ctx.config.today(), min_price=ctx.config.prices.min_price,
+        max_price=ctx.config.prices.max_price)
+    if not result.periods:
+        raise RentalkitError(f"{periods.nothing_to_reuse(saved, start, end, years)} No file "
+                             "was written.")
+    replaced = out_file.exists()
+    try:
+        out_file.write_text(periods.write_csv(result.periods), encoding="utf-8", newline="")
+    except OSError as exc:
+        raise RentalkitError(f"cannot write {out_file}: {exc.strerror or exc}") from None
+    out.print(_periods_table(result.periods, f"Periods for {start} .. {end}"))
+    out.print(f"Wrote {_count(len(result.periods))} to {escape(str(out_file))}"
+              f"{', in place of the file that was there' if replaced else ''}.",
+              highlight=False, soft_wrap=True)
+    for note in result.notes:
+        err.print(f"[yellow]note:[/yellow] {escape(note)}", highlight=False)
+    out.print("Nothing was written to the platform. Look at the file, then see what it would "
+              f"change: `rentalkit prices push {escape(str(out_file))}` (a dry run).",
+              highlight=False, soft_wrap=True)
+
+
+@periods_app.command("remove")
+@guarded
+def periods_remove(
+    period_name: str = _PERIOD_NAME,
+    ids: list[int] = _PERIOD_IDS,
+    year: int = _PERIOD_YEAR,
+    price: str = typer.Option(
+        None, "--price", metavar="PRICE",
+        help="The ordinary price to write back, where the platform does not say it."),
+    weekend_price: str = typer.Option(
+        None, "--weekend-price", metavar="PRICE",
+        help="The ordinary price for the nights of Friday and Saturday."),
+    min_stay: int = typer.Option(
+        None, "--min-stay", metavar="NIGHTS",
+        help="The minimum stay to write on the nights of periods that had one. Default: "
+             "what the platform says its default is."),
+    keep_min_stay: bool = typer.Option(False, "--keep-min-stay",
+                                       help="Leave the minimum stay as the calendar has it."),
+    apply: bool = typer.Option(False, "--apply", help="Really write. Default is a dry run."),
+) -> None:
+    """Take saved periods out of the calendar. Default is a dry run.
+
+    No platform can clear a price through its API, so the ordinary price is written back
+    as a fixed price over the nights of the periods from today on. With --apply, after
+    the typed word, the write and the check, the periods are taken off the list.
+    """
+    ctx = Ctx()
+    chosen = saved_periods.select(ctx.store, name=period_name, ids=ids or (), year=year)
+    backend = ctx.backend()
+    plan = saved_periods.removal(
+        backend, ctx.store, chosen, today=ctx.config.today(),
+        min_price=ctx.config.prices.min_price, max_price=ctx.config.prices.max_price,
+        price=price, weekend_price=weekend_price, min_stay=min_stay,
+        keep_min_stay=keep_min_stay)
+    out.print(_periods_table(chosen, "Periods to take out of the calendar"))
+    _print_plan(plan)
+    if not apply:
+        out.print("[bold]Dry run:[/bold] nothing was changed. Re-run with --apply to write "
+                  "the ordinary price back and take the periods off the list.")
+        return
+    gone = f"{_count(len(chosen))} taken off the list."
+    if plan.dates_changed == 0:
+        saved_periods.apply_removal(backend, ctx.store, plan, chosen)
+        out.print(f"Nothing to change: {backend.name} already shows the ordinary price on "
+                  f"every night, so nothing was written. {gone}")
+        return
+    answer = typer.prompt(f"Type 'apply' to write the ordinary price back on "
+                          f"{plan.dates_changed} date(s) on {backend.name}")
+    if answer.strip() != "apply":
+        out.print("Cancelled: nothing was changed.")
+        raise typer.Exit(1)
+    _say_settle(backend)
+    done = saved_periods.apply_removal(backend, ctx.store, plan, chosen)
+    assert done is not None
+    _print_written(backend, plan, done)
+    out.print(gone)
+
+
+@periods_app.command("forget")
+@guarded
+def periods_forget(
+    period_name: str = _PERIOD_NAME,
+    ids: list[int] = _PERIOD_IDS,
+    year: int = _PERIOD_YEAR,
+) -> None:
+    """Take saved periods off the list. The calendar is not touched."""
+    ctx = Ctx()
+    chosen = saved_periods.select(ctx.store, name=period_name, ids=ids or (), year=year)
+    count = saved_periods.forget(ctx.store, chosen)
+    out.print(f"{_count(count)} taken off the list. The calendar of the platform was not "
+              "touched: the prices on these nights stay as they are there.")
+
+
 # ----------------------------------------------------------------------- messages
 
 # Which conversations a sync reads: said the same way by every command that reads them.
@@ -465,12 +956,36 @@ AHEAD_HELP = ("Read the conversations of the stays that do not begin after this 
               "from now.")
 
 
-def _print_unread(result: messages.MessageSync) -> None:
-    """Say which conversations could not be read and why: ids and status codes only."""
-    if result.failed:
-        err.print(f"[yellow]warning:[/yellow] {len(result.failed)} conversation(s) could not "
-                  f"be read: {escape(result.failures())}. Nothing is lost: run the command "
-                  "again, or leave them to the next scheduled sync.", highlight=False)
+def _print_unread(ctx: Ctx, backend: RentalBackend, result: messages.MessageSync) -> None:
+    """Say which conversations could not be read and why: booking codes and status codes
+    only. The advice is to run the command again, not to wait for the scheduled sync,
+    which may not reach the days this command was asked for. One the platform refuses
+    again and again gets the sentence that is true for it: asking again changes nothing."""
+    if not result.failed:
+        return
+    refused = messages.refused_in_a_row(ctx.store, backend.name, result)
+    for_good = {result.codes[reservation_id]: result.reasons[reservation_id]
+                for reservation_id, times in refused.items() if times >= MAX_REFUSALS}
+    others = [reservation_id for reservation_id in result.failed
+              if result.codes.get(reservation_id) not in for_good]
+    if others:
+        err.print(f"[yellow]warning:[/yellow] {len(others)} conversation(s) could not be "
+                  f"read: {escape(result.failures(others))}. Nothing is lost: run the command "
+                  "again. `rentalkit docs check` names the stays whose conversation was "
+                  "never read.", highlight=False)
+    # Never read and refused again: put aside by this run or an earlier one. Only where
+    # the backend hands out pictures: that sentence is about them, and the command it
+    # names is refused elsewhere, where every run still asks for the conversation.
+    aside = (ctx.store.refused_threads(backend.name)
+             if backend.capabilities().attachments else {})
+    put_aside = {key: answer for key, answer in for_good.items() if key in aside}
+    read_before = {key: answer for key, answer in for_good.items() if key not in aside}
+    if put_aside:
+        err.print(f"[yellow]warning:[/yellow] {escape(_put_aside(put_aside))}",
+                  highlight=False)
+    if read_before:
+        err.print("[yellow]warning:[/yellow] "
+                  f"{escape(sync_service.refused_note(backend, read_before))}", highlight=False)
 
 
 def _relists(result: messages.MessageSync) -> int:
@@ -493,7 +1008,8 @@ MANUAL_RELISTS = 300
 
 def _print_earlier(result: documents.DocSync) -> None:
     """What a run with --past did about the conversations an earlier version stored as
-    text: how many it read again, how many are left, and which could not be read."""
+    text: how many it read again, how many are left, and which could not be read. The
+    ones that are put aside are named by the command itself (see `docs_sync`)."""
     failed = result.earlier_failed
     waiting = result.earlier_left - len(failed)
     if result.earlier_read:
@@ -507,12 +1023,11 @@ def _print_earlier(result: documents.DocSync) -> None:
                   "to be read to find their attachments: run `rentalkit docs sync --past` "
                   "again.")
     if failed:
+        # Not "at the next run": they come after all the others (Store.unchecked_threads).
         err.print(f"[yellow]warning:[/yellow] {len(failed)} earlier conversation(s) could not "
-                  f"be read this time: {escape(', '.join(failed))}. The next run of this "
-                  "command tries them again; `rentalkit docs sync --reservation <code>` reads "
-                  "one of them and says what the platform answers.")
-    if result.earlier_refused:
-        err.print(f"[yellow]warning:[/yellow] {escape(_put_aside(result.earlier_refused))}")
+                  f"be read this time: {escape(', '.join(failed))}. They are tried again "
+                  "after the others have been read; `rentalkit docs sync --reservation "
+                  "<code>` reads one of them and says what the platform answers.")
 
 
 def _put_aside(refused: dict[str, str], limit: int = 10) -> str:
@@ -616,11 +1131,12 @@ def messages_sync(
     result = messages.sync_messages(backend, ctx.store, today=ctx.config.today(), days=days,
                                     ahead_days=ahead)
     out.print(f"Synced {result.threads} thread(s), {result.new_messages} new message(s).")
-    _print_unread(result)
+    _print_unread(ctx, backend, result)
     if backend.capabilities().attachments:
         _print_doc_sync(documents.sync_documents(backend, ctx.store, ctx.vault,
                                                  fresh=result.fresh_attachments,
-                                                 relists=_relists(result)))
+                                                 relists=_relists(result),
+                                                 failed_before=set(result.codes.values())))
     else:
         out.print(f"[dim]Documents skipped: downloading guest attachments is not supported by "
                   f"{backend.name}.[/dim]")
@@ -782,9 +1298,17 @@ def docs_sync(
     _print_doc_sync(documents.sync_documents(backend, ctx.store, ctx.vault,
                                              retry_missed=retry_missed, past=past,
                                              relists=MANUAL_RELISTS))
+    if not past:
+        return
+    # Every conversation that is put aside, at every run: this run reads none of them,
+    # whichever command put them aside, and the owner must not take the pictures of
+    # earlier stays for complete. Said where `docs check` says it, next to the hint.
+    aside = ctx.store.refused_threads(backend.name)
+    if aside:
+        out.print(_put_aside(aside), highlight=False, markup=False)
     # A stay whose conversation was never read has no picture on record to ask for: this
     # command cannot get at it, so it names the ones that can.
-    hint = _never_read_hint(ctx, backend.name) if past else None
+    hint = _never_read_hint(ctx, backend.name)
     if hint:
         out.print(hint, highlight=False, markup=False)
 
@@ -1266,7 +1790,7 @@ def _cannot_write(target: Path, exc: OSError) -> RentalkitError:
         f"cannot write {target}: {exc.strerror or type(exc).__name__}. {WRITE_ELSEWHERE}")
 
 
-def _write_private(target: Path, text: str) -> None:
+def _write_owner_only(target: Path, text: str) -> None:
     """Write a file that only its owner can read, from the first byte on: one made with
     the usual rights and closed afterwards could be read in between."""
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1552,13 +2076,13 @@ def kb_build(
                   "Attachments of past stays were not downloaded: `rentalkit docs sync "
                   "--reservation <code>` fetches those of one stay, `rentalkit docs sync "
                   "--past` those of all.")
-        _print_unread(result)
+        _print_unread(ctx, ctx.backend(), result)
         if ctx.backend().capabilities().attachments:
             # The pictures of recent stays were queued by this reading: fetch them now,
             # while the links it came with still work.
             _print_doc_sync(documents.sync_documents(
                 ctx.backend(), ctx.store, ctx.vault, fresh=result.fresh_attachments,
-                relists=_relists(result)))
+                relists=_relists(result), failed_before=set(result.codes.values())))
     kb = knowledge.load(ctx.store, ctx.config.backend)
     out.print(f"{len(kb)} answered question(s) found in {len(ctx.store.thread_keys())} stored "
               "thread(s).")
@@ -1612,7 +2136,7 @@ def kb_topics(
     topics = kb.topics(vectors=vectors, min_count=min_count)
     if out_file is not None:
         try:
-            _write_private(out_file, knowledge.topics_markdown(topics, limit))
+            _write_owner_only(out_file, knowledge.topics_markdown(topics, limit))
         except OSError as exc:
             raise _cannot_write(out_file, exc) from exc
         out.print(f"Wrote {min(limit, len(topics))} topic(s) to {out_file}. It holds text "
@@ -1649,6 +2173,16 @@ def assistant_status(
     table.add_row("text goes to", assistant.destination(ctx.config))
     if settings.provider != "off":
         table.add_row("model", assistant.model_name(ctx.config) or "[red]not set[/red]")
+    # The one other thing a model can be given, and only when the owner writes so.
+    if cleaning.read_by_model(ctx.config) and not assistant.enabled(ctx.config):
+        picture = ('is not read: the reply assistant is off, and reader = "assistant" under '
+                   "[cleaning] gives a picture to its model")
+    elif cleaning.read_by_model(ctx.config):
+        picture = (f"goes to {assistant.destination(ctx.config, picture=True)} "
+                   '(reader = "assistant" under [cleaning])')
+    else:
+        picture = 'is read on this machine (reader = "ocr" under [cleaning])'
+    table.add_row("a picture of a cleaning statement", escape(picture))
     info = assistant.house_information(settings.house_info)
     table.add_row("house information",
                   f"{settings.house_info} ({len(info)} characters)" if info
@@ -1781,6 +2315,365 @@ def invoices_export(
         out.print(f"Wrote {len(records)} reservation(s) to {out_file}.")
 
 
+# ----------------------------------------------------------------------- cleaning
+
+MAX_PIECES_SHOWN = 20
+
+
+def _plain(text: str, *, console: Console | None = None) -> None:
+    """A sentence as it is: no markup, no colours for numbers, no cut at the right edge."""
+    (console or out).print(text, highlight=False, markup=False, soft_wrap=True)
+
+
+def _write_for_owner(path: Path, text: str, *, overwrite: bool) -> None:
+    """A file of the cleaning commands, readable by its owner only, and an error of the
+    file system as a sentence. Its name is its own: another helper of this module that
+    writes a file must not be replaced by it when two branches meet."""
+    try:
+        cleaning.write_private(path, text, overwrite=overwrite)
+    except FileExistsError:
+        raise RentalkitError(f"{path} exists already and is not overwritten: give another "
+                             "name, or delete it first") from None
+    except OSError as exc:
+        raise RentalkitError(f"{path} cannot be written ({type(exc).__name__})") from None
+
+
+def _refuse_existing(path: Path) -> None:
+    """Refuse a file to write that is there already, before any work is done for it. A
+    link counts as being there wherever it leads, also nowhere: nothing is written
+    through one."""
+    if os.path.lexists(path):
+        raise RentalkitError(f"{path} exists already and is not overwritten: give another "
+                             "name, or delete it first")
+
+
+def _statement_text(path: Path) -> tuple[str, str | None]:
+    """The text of a statement file, and a notice when it was not written in UTF-8. A
+    picture is not imported: what is read of it is a proposal, and nothing counts before
+    the owner has looked the lines over."""
+    with path.open("rb") as handle:
+        raw = handle.read(cleaning.MAX_TEXT_BYTES + 1)
+    if cleaning.picture_type(raw) is not None:
+        raise RentalkitError(
+            f"{path} is a picture or a PDF, and a reading has to be looked over before it "
+            f"counts. Read it into lines first with `rentalkit cleaning read {path} --out "
+            "lines.csv`, check them against the picture, then import that file")
+    if len(raw) > cleaning.MAX_TEXT_BYTES:
+        raise RentalkitError(f"{path} is larger than {cleaning.MAX_TEXT_BYTES // 1000} kB: a "
+                             "statement is a few lines of a few words")
+    try:
+        return cleaning.decode_text(raw)
+    except RentalkitError as exc:
+        raise RentalkitError(f"{path}: {exc}") from None
+
+
+def _stay_words(stay: cleaning.Stay | None, *, dates: bool = True) -> str:
+    if stay is None:
+        return ""
+    return f"{stay.code}, {stay.arrival} to {stay.departure}" if dates else (
+        f"{stay.code}, {stay.arrival}")
+
+
+def _stay_cell(stay: cleaning.Stay | None, *, dates: bool = True) -> str:
+    """A stay as the cell of a table. Its code comes from a platform and is text like
+    any other: a square bracket in it is no markup."""
+    return escape(_stay_words(stay, dates=dates))
+
+
+#: The narrowest a column of words is printed: a stay with its dates on three lines, a
+#: remark or a note as a narrow paragraph. It is the same for every such column: the
+#: table library narrows the widest of them first, so with one least width for all none
+#: is taken below it while the table fits.
+_WORDS_WIDTH = 20
+
+
+def _fits(table: Table) -> bool:
+    """Whether a table can be printed on this console with every column that is never
+    cut at its whole width and every column of words at its least width or more.
+
+    The table library does not answer this: its own measure of a table counts a column
+    that must not wrap as one that can be cut, and it cuts the days and the amounts with
+    a "…" before it gives up. So the widths are added up here. A column of words that
+    holds less than its least width is not made wider than what it holds."""
+    wide = out.options.update(max_width=10_000)
+    # A rule before each column and one after the last, and a space on each side of a cell.
+    needed = 3 * len(table.columns) + 1
+    for column in table.columns:
+        natural = max((out.measure(cell, options=wide).maximum
+                       for cell in (column.header, *column.cells)), default=0)
+        if not column.no_wrap:
+            column.min_width = min(natural, column.min_width or 1)
+        needed += natural if column.no_wrap else column.min_width
+    return needed <= out.width
+
+
+def _check_blocks(result: cleaning.Check) -> None:
+    """The lines of a check, each as a few short lines of words: for a console too
+    narrow for the table. Nothing is cut: a long line is wrapped by the terminal."""
+    _plain(f"Cleaning statement of {result.month} ({result.currency}), line by line:")
+    for row in result.rows:
+        line = row.line
+        _plain(f"{line.day.isoformat()}  {cleaning.shown_amount(line)}  {row.status}")
+        if row.expected is not None:
+            _plain(f"    expected {_money(row.expected)}, difference {_money(row.difference)}")
+        if row.stay is not None:
+            _plain(f"    stay {_stay_words(row.stay)}, {row.stay.guests} guest(s)")
+        if row.arriving is not None:
+            _plain(f"    next to arrive {_stay_words(row.arriving, dates=False)}, "
+                   f"{row.arriving.guests} guest(s)")
+        on_it = [f"{line.guests} guest(s)"] if line.guests is not None else []
+        if line.note:
+            on_it.append(f"note: {line.note}")
+        if on_it:
+            _plain(f"    on the statement: {'; '.join(on_it)}")
+        for remark in row.remarks:
+            _plain(f"    {remark}")
+
+
+def _missing_blocks(result: cleaning.Check) -> None:
+    _plain(f"Stays that ended in {result.month} and have no line:")
+    for item in result.missing:
+        _plain(f"{_stay_words(item.stay)}, {item.stay.guests} guest(s)")
+        if item.expected is not None:
+            _plain(f"    expected {_money(item.expected)}")
+        if item.arriving is not None:
+            _plain(f"    next to arrive {_stay_words(item.arriving, dates=False)}, "
+                   f"{item.arriving.guests} guest(s)")
+        for remark in item.remarks:
+            _plain(f"    {remark}")
+
+
+def _print_cleaning_check(result: cleaning.Check) -> None:
+    """The check of a month: the rule, the lines next to their stays, the stays without
+    a line, the totals."""
+    _plain(result.rule)
+    said = any(row.line.guests is not None for row in result.rows)
+    noted = any(row.line.note for row in result.rows)
+    # The day, the amounts, the status and the numbers of guests are never cut and never
+    # folded; the columns of words fold, down to a least width. A console too narrow for
+    # that gets the lines as blocks of words, in which nothing is cut either.
+    table = Table(title=f"Cleaning statement of {result.month} ({result.currency})")
+    table.add_column("Day", no_wrap=True)
+    table.add_column("Amount", justify="right", no_wrap=True)
+    if said:
+        table.add_column("Guests said", justify="right", no_wrap=True)
+    if noted:
+        table.add_column("Note", overflow="fold", min_width=_WORDS_WIDTH)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Stay", overflow="fold", min_width=_WORDS_WIDTH)
+    table.add_column("Guests", justify="right", no_wrap=True)
+    table.add_column("Next to arrive", overflow="fold", min_width=_WORDS_WIDTH)
+    table.add_column("Guests", justify="right", no_wrap=True)
+    table.add_column("Expected", justify="right", no_wrap=True)
+    table.add_column("Difference", justify="right", no_wrap=True)
+    table.add_column("Remarks", overflow="fold", min_width=_WORDS_WIDTH)
+    for row in result.rows:
+        line = row.line
+        cells = [line.day.isoformat(), cleaning.shown_amount(line)]
+        if said:
+            cells.append("" if line.guests is None else str(line.guests))
+        if noted:
+            cells.append(escape(line.note))
+        cells += [
+            row.status, _stay_cell(row.stay), "" if row.stay is None else str(row.stay.guests),
+            _stay_cell(row.arriving, dates=False),
+            "" if row.arriving is None else str(row.arriving.guests),
+            _money(row.expected), _money(row.difference), escape("; ".join(row.remarks)),
+        ]
+        table.add_row(*cells, style=None if row.status != cleaning.OK else "dim")
+    if _fits(table):
+        out.print(table)
+    else:
+        _check_blocks(result)
+    if result.missing:
+        table = Table(title=f"Stays that ended in {result.month} and have no line")
+        words = ("Stay", "Next to arrive", "Remarks")
+        for name in ("Stay", "Guests", "Next to arrive", "Guests", "Expected", "Remarks"):
+            table.add_column(name, justify="right" if name in ("Guests", "Expected") else "left",
+                             no_wrap=name not in words, overflow="fold",
+                             min_width=_WORDS_WIDTH if name in words else None)
+        for item in result.missing:
+            table.add_row(
+                _stay_cell(item.stay), str(item.stay.guests),
+                _stay_cell(item.arriving, dates=False),
+                "" if item.arriving is None else str(item.arriving.guests),
+                _money(item.expected), escape("; ".join(item.remarks)))
+        if _fits(table):
+            out.print(table)
+        else:
+            _missing_blocks(result)
+    elif result.totals.stays:
+        _plain(f"Every stay that ended in {result.month} has its line.")
+    for sentence in (*cleaning.summary(result), *result.notes):
+        _plain(sentence)
+
+
+@cleaning_app.command("import")
+@guarded
+def cleaning_import(
+    file: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True,
+                                help="The lines as text: date, amount, guests, note."),
+    month: str = typer.Option(
+        None, "--month", help="YYYY-MM. Default: the month most of the lines fall in."),
+    replace: bool = typer.Option(
+        False, "--replace", help="Put the lines in the place of the statement that is stored "
+                                 "for the month."),
+) -> None:
+    """Store the statement of a month and check it against the stays."""
+    ctx = Ctx()
+    config = ctx.config
+    text, not_utf8 = _statement_text(file)
+    draft = cleaning.parse_statement(
+        text, month=month, day_first=config.cleaning.day_first, today=config.today(),
+        currency=config.currency)
+    for notice in (*([not_utf8] if not_utf8 else []), *draft.notices):
+        err.print(f"[yellow]note:[/yellow] {escape(notice)}")
+    stored, replaced = cleaning.save_statement(ctx.store, config, draft, source="csv",
+                                               replace=replace)
+    _plain(f"Stored the statement of {stored.month}"
+           + (", in the place of the one that was stored" if replaced else "")
+           + f": {len(stored.lines)} line(s), {_money(stored.total)} {stored.currency} in all.")
+    # Whether the lines add up to the statement's own total is said with the totals.
+    _print_cleaning_check(cleaning.check(ctx.store, config, stored.month))
+
+
+@cleaning_app.command("read")
+@guarded
+def cleaning_read(
+    picture: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True,
+                                   help="A photo, a screenshot or a PDF of the statement."),
+    month: str = typer.Option(
+        None, "--month", help="YYYY-MM. Default: the month most of the lines fall in."),
+    out_file: Path = typer.Option(
+        None, "--out", help="Write the lines to this CSV file (default: standard output). "
+                            "A file that exists is not overwritten."),
+) -> None:
+    """Read a picture of a statement into lines, to be checked and then imported."""
+    ctx = Ctx()
+    config = ctx.config
+    if out_file is not None:
+        # Before the picture is read: with a model as the reader, before it is sent.
+        _refuse_existing(out_file)
+    # Who reads the picture, and where it goes for that. A model that is switched off is
+    # refused here, before the file is opened.
+    where = cleaning.where_read(config)
+    with picture.open("rb") as handle:
+        data = handle.read(documents.MAX_UPLOAD_BYTES + 1)
+    # Without --out the lines are the standard output, so what is said goes beside it.
+    console = err if out_file is None else out
+    # Said before the picture is read: with a model as the reader, before it is sent.
+    _plain(f"The picture is read {where}.", console=console)
+    reading = cleaning.read_picture(data, config=config, secrets=ctx.secrets, month=month,
+                                    today=config.today())
+    if reading.unread:
+        _plain(f"{len(reading.unread)} piece(s) of text were not understood:", console=console)
+        for piece in reading.unread[:MAX_PIECES_SHOWN]:
+            _plain(f"  {piece}", console=console)
+        if len(reading.unread) > MAX_PIECES_SHOWN:
+            _plain(f"  and {len(reading.unread) - MAX_PIECES_SHOWN} more", console=console)
+    if not reading.lines:
+        raise RentalkitError(
+            "no line of a statement was found in the picture, so nothing was written. Type "
+            "the lines into a file instead, one for each cleaning, as date, amount, guests, "
+            "note")
+    text = cleaning.statement_csv(reading.lines, reading.stated_total)
+    if out_file is None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    else:
+        _write_for_owner(out_file, text, overwrite=False)
+    for sentence in (*cleaning.reading_report(len(reading.lines), reading.total,
+                                              reading.stated_total, reading.month,
+                                              config.currency), *reading.notices):
+        _plain(sentence, console=console)
+    target = f"`rentalkit cleaning import {out_file}`" if out_file else (
+        "`rentalkit cleaning import FILE`")
+    if out_file is not None:
+        _plain(f"Wrote the lines to {out_file}. Nothing is stored yet.", console=console)
+    _plain(f"{cleaning.caution(config)} before the file is imported with {target}.",
+           console=console)
+
+
+@cleaning_app.command("check")
+@guarded
+def cleaning_check(
+    month: str = typer.Option(
+        None, "--month", help="YYYY-MM. Default: the latest statement that is stored."),
+    csv_file: Path = typer.Option(
+        None, "--csv", help="Also write the check to this CSV file. A file that exists is "
+                            "not overwritten."),
+) -> None:
+    """Compare the statement of a month with the stays."""
+    ctx = Ctx()
+    if csv_file is not None:
+        _refuse_existing(csv_file)
+    name = month or cleaning.latest_month(ctx.store)
+    if name is None:
+        raise RentalkitError("no cleaning statement is stored yet. Import one with "
+                             "`rentalkit cleaning import FILE`, or on the Cleaning page")
+    result = cleaning.check(ctx.store, ctx.config, name)
+    _print_cleaning_check(result)
+    if csv_file is not None:
+        _write_for_owner(csv_file, cleaning.check_csv(result), overwrite=False)
+        _plain(f"Wrote the check to {csv_file}.")
+
+
+@cleaning_app.command("list")
+@guarded
+def cleaning_list() -> None:
+    """The statements that are stored."""
+    ctx = Ctx()
+    statements = ctx.store.cleaning_statements()
+    if not statements:
+        _plain("No statement is stored yet. Import one with `rentalkit cleaning import FILE`.")
+        return
+    table = Table(title="Cleaning statements")
+    for name in ("Month", "Lines", "Total", "Its own total", "From", "Stored"):
+        table.add_column(name, justify="right" if name in ("Lines", "Total",
+                                                            "Its own total") else "left")
+    for statement in statements:
+        table.add_row(
+            statement.month, str(len(statement.lines)),
+            f"{_money(statement.total)} {statement.currency}", _money(statement.stated_total),
+            statement.source,
+            # The day as the page shows it: in the time of the property.
+            "" if statement.imported_at is None
+            else statement.imported_at.astimezone(ctx.config.tz).strftime("%Y-%m-%d"))
+    out.print(table)
+
+
+@cleaning_app.command("show")
+@guarded
+def cleaning_show(month: str = typer.Option(..., "--month", help="YYYY-MM.")) -> None:
+    """The stored lines of a month as CSV, to correct and import again with --replace."""
+    statement = cleaning.stored_statement(Ctx().store, month)
+    sys.stdout.write(cleaning.statement_csv(statement.lines, statement.stated_total))
+
+
+@cleaning_app.command("remove")
+@guarded
+def cleaning_remove(month: str = typer.Option(..., "--month", help="YYYY-MM.")) -> None:
+    """Delete the stored statement of a month."""
+    lines = cleaning.remove_statement(Ctx().store, month)
+    _plain(f"Removed the statement of {cleaning.month_name(month)}: {lines} line(s).")
+
+
+@cleaning_app.command("fees")
+@guarded
+def cleaning_fees() -> None:
+    """The agreed fee in words, and for 1 to 8 guests."""
+    config = Ctx().config
+    _plain(cleaning.rule_in_words(config))
+    if not config.cleaning.has_rule:
+        return
+    table = Table(title=f"Fee of one cleaning ({config.currency})")
+    table.add_column("Guests", justify="right")
+    table.add_column("Fee", justify="right")
+    for number, fee in cleaning.fees(config):
+        table.add_row(str(number), _money(fee))
+    out.print(table)
+
+
 # --------------------------------------------------------------------------- sync
 
 
@@ -1811,6 +2704,200 @@ def sync(
         err.print(f"error: {escape(error)}", highlight=False)
     if not report.ok:
         raise typer.Exit(1)
+
+
+# ------------------------------------------------------------------------- ledger
+
+# What stands where a number is not known: never a zero.
+BLANK = "—"
+# The guest's name is the one column of the ledger that is shortened, down to this.
+MIN_NAME_WIDTH = 8
+LEDGER_NAME = "Guest"
+# The money columns the table of a month shows; the total of the period shows them all.
+LEDGER_SHOWN = {"payout": "Payout", "cleaning_cost": "Cleaning", "left": "Left"}
+
+
+def _refused(text: str) -> typer.Exit:
+    """Options that exclude each other: one sentence and exit status 2."""
+    err.print(f"[bold red]error:[/bold red] {escape(text)}")
+    return typer.Exit(2)
+
+
+def _ledger_amount(value: Any) -> str:
+    return BLANK if value is None else _money(value)
+
+
+def _ledger_period(ctx: Ctx, year: int | None, month: str | None, from_: str | None,
+                   to: str | None) -> ledger.Period:
+    if year is not None:
+        return ledger.year_period(year)
+    if month is not None:
+        return ledger.month_period(month)
+    first, last = _day(from_, "--from"), _day(to, "--to")
+    if first and last:
+        return ledger.dates_period(first, last)
+    return ledger.default_period(ctx.config)
+
+
+def _ledger_table(title: str, header: list[str], lines: list[tuple[list[str], str | None]],
+                  totals: list[list[str]]) -> tuple[Table, bool]:
+    """A table of the ledger, and whether it is wider than the terminal. Every column is
+    as wide as what it holds, and only the guest's name is shortened to make the table
+    fit: a code or an amount is never cut. A table that does not fit even so is printed
+    wider than the terminal."""
+    cells = [line for line, _ in lines] + totals
+    widths = [max(Text(name).cell_len, *(Text(line[at]).cell_len for line in cells))
+              for at, name in enumerate(header)]
+    borders = 3 * len(header) + 1
+    if LEDGER_NAME in header:
+        at = header.index(LEDGER_NAME)
+        room = out.width - borders - (sum(widths) - widths[at])
+        widths[at] = max(min(widths[at], room), min(widths[at], MIN_NAME_WIDTH))
+    wide = sum(widths) + borders > out.width
+    table = Table(title=title, width=sum(widths) + borders if wide else None)
+    for name, width in zip(header, widths, strict=True):
+        table.add_column(
+            name, width=width, no_wrap=True,
+            overflow="ellipsis" if name == LEDGER_NAME else "fold",
+            justify="left" if name in ("Code", "Arrival", LEDGER_NAME, "Cur") else "right")
+    for line, style in lines:
+        table.add_row(*(Text(cell) for cell in line), style=style)
+    table.add_section()
+    for line in totals:
+        table.add_row(*(Text(cell) for cell in line), style="bold")
+    return table, wide
+
+
+def _print_ledger(book: ledger.Ledger, *, names: bool) -> None:
+    """A table for each month with its total line, then the total of the period and the
+    notes."""
+    several = len(book.total) > 1
+    shown = [name for name in LEDGER_SHOWN if name in book.money_columns]
+    header = ["Code", "Arrival", "Nts", *([LEDGER_NAME] if names else []), "Guests", "Docs",
+              *(LEDGER_SHOWN[name] for name in shown), *(["Cur"] if several else [])]
+    _plain(f"Ledger of {book.period.label}, by {book.by}. Guests: how many are in the "
+           f"guest register, of how many were booked. {BLANK} is a number that is not "
+           "known.")
+    for month in sorted({total.label for total in book.months}):
+        rows = book.of_month(month)
+        lines = [
+            ([row.code, row.arrival.isoformat(), str(row.nights),
+              *([row.guest_name] if names else []), f"{row.registered} of {row.guests}",
+              str(row.documents), *(_ledger_amount(getattr(row, name)) for name in shown),
+              *([row.currency] if several else [])],
+             None if row.money_stored else "dim")
+            for row in rows]
+        totals = [total for total in book.months if total.label == month]
+        table, wide = _ledger_table(month, header, lines, [
+            ["total", f"{total.stays} stay(s)", str(total.nights), *([""] if names else []),
+             str(total.guests), "",
+             *(_ledger_amount(getattr(total, name).amount) for name in shown),
+             *([total.currency] if several else [])]
+            for total in totals])
+        out.print(table, crop=not wide)
+        for row in rows:
+            if row.remarks:
+                _plain(f"  {row.code}: {'; '.join(row.remarks)}")
+        for total in totals:
+            said = [*ledger.coverage(total, shown), ledger.unassigned_sentence(total)]
+            said = [sentence for sentence in said if sentence]
+            if said:
+                unit = f" ({total.currency})" if several else ""
+                _plain(f"  {month}{unit}: {'; '.join(said)}.")
+    for total in book.total:
+        table = Table(title=f"Total of {total.label} ({total.currency})")
+        table.add_column("")
+        table.add_column("", justify="right")
+        table.add_column("Covers", justify="right")
+        for name, count in (("stays", total.stays), ("nights", total.nights),
+                            ("guests", total.guests)):
+            table.add_row(name, str(count), "")
+        unit = "stays" if total.rows == total.stays else "rows"
+        for name in book.money_columns:
+            found = getattr(total, name)
+            table.add_row(ledger.LABELS[name], _ledger_amount(found.amount),
+                          f"{found.rows} of {total.rows} {unit}")
+        out.print(table)
+        sentence = ledger.unassigned_sentence(total)
+        if sentence:
+            _plain(f"  {sentence}.")
+    for note in (*book.currency_notes, *book.notes):
+        _plain(note)
+
+
+@app.command("ledger")
+@guarded
+def ledger_command(
+    year: int = typer.Option(None, "--year", help="A year, as 2026. Default: this year."),
+    month: str = typer.Option(None, "--month", help="A month, as YYYY-MM."),
+    from_: str = typer.Option(None, "--from", help="YYYY-MM-DD, together with --to."),
+    to: str = typer.Option(None, "--to", help="YYYY-MM-DD, the last day of the period."),
+    by: str = typer.Option(
+        "arrival", "--by", help="arrival or departure: the date that decides which period "
+                                "and which month a stay falls in."),
+    out_file: Path = typer.Option(
+        None, "--out", help="Write the rows to this CSV file, readable by its owner only."),
+    no_names: bool = typer.Option(
+        False, "--no-names", help="Leave the guests' names out: for a file that is handed "
+                                  "to somebody else."),
+    refresh: bool = typer.Option(
+        False, "--refresh",
+        help=f"First ask the platform for the money of the stays that have none stored, "
+             f"at most {ledger.MAX_REFRESH} stays in one run."),
+    all_cleaning: bool = typer.Option(
+        False, "--all-cleaning", help="Take the cleaning lines that belong to no stay off "
+                                      "what is left in the totals."),
+    as_json: bool = typer.Option(
+        False, "--json", help="The rows, the totals and the notes as JSON."),
+) -> None:
+    """One row per stay: income, guests, documents and cleaning cost, with totals.
+
+    Read from what is stored: run `rentalkit sync --all` first. A number that is not
+    known is left blank, never written as zero.
+    """
+    if year is not None and month is not None:
+        raise _refused("--year and --month exclude each other: give one period.")
+    if (from_ is None) != (to is None):
+        raise _refused("--from and --to go together: give both days of the period.")
+    if from_ is not None and (year is not None or month is not None):
+        raise _refused("--from and --to exclude --year and --month: give one period.")
+    if out_file is not None and as_json:
+        raise _refused("--out writes a CSV file and --json prints JSON: give one of them.")
+    if by not in ledger.BY:
+        raise _refused("--by is arrival or departure.")
+    ctx = Ctx()
+    period = _ledger_period(ctx, year, month, from_, to)
+    backend = ctx.backend()
+    # What is not the ledger itself goes to the error stream when the output is JSON.
+    said = err if as_json else out
+    filled = ledger.fill_from_stored(backend, ctx.store)
+    if filled:
+        _plain(f"The money lines of {filled} stay(s) were taken from the reservation data "
+               "that was stored already.", console=said)
+    if refresh:
+        for sentence in ledger.refresh(backend, ctx.store, period, by=by).sentences():
+            _plain(sentence, console=said)
+    book = ledger.build(ctx.store, ctx.config, period, by=by, all_cleaning=all_cleaning,
+                        backend=backend)
+    if as_json:
+        sys.stdout.write(ledger.to_json(book, names=not no_names) + "\n")
+    if not book.rows:
+        _plain(ledger.no_stay(period, by), console=said)
+        return
+    if as_json:
+        return
+    if out_file is None:
+        _print_ledger(book, names=not no_names)
+        return
+    try:
+        _write_owner_only(out_file, ledger.to_csv(book, names=not no_names))
+    except OSError as exc:
+        raise _cannot_write(out_file, exc) from exc
+    ledger.record_export(ctx.store, backend.name, book, names=not no_names, where="file")
+    _plain(f"Wrote {len(book.rows)} row(s) to {out_file}"
+           f"{', without the names of the guests' if no_names else ''}.")
+    for note in (*book.currency_notes, *book.notes):
+        _plain(note)
 
 
 # ---------------------------------------------------------------------------- web

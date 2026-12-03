@@ -3,16 +3,16 @@
 {% block content %}
 <h1>Active backend: {{ backend_name }}</h1>
 <div class="panel scroll">
-<table>
+<table class="fold">
   <thead><tr><th>Capability</th><th>Supported</th><th>Note</th></tr></thead>
   <tbody>
-  {% for name in ["set_prices", "set_min_stay", "read_messages", "send_messages", "mark_read", "attachments", "invoices", "guest_country"] %}
+  {% for name in ["set_prices", "set_min_stay", "read_messages", "send_messages", "mark_read", "attachments", "invoices", "guest_country", "calendar_defaults"] %}
   {% set on = caps | attr(name) %}
   <tr><td>{{ name }}</td><td><span class="badge {{ 'yes' if on else 'no' }}">{{ "yes" if on else "no" }}</span></td><td class="wrap">{{ caps.notes.get(name, "") }}</td></tr>
   {% endfor %}
   </tbody>
 </table>
-{% for key in ["general", "auth"] %}{% if key in caps.notes %}<p class="muted">{{ key }}: {{ caps.notes[key] }}</p>{% endif %}{% endfor %}
+{% for key in ["general", "auth", "price_rules"] %}{% if key in caps.notes %}<p class="muted">{{ key }}: {{ caps.notes[key] }}</p>{% endif %}{% endfor %}
 </div>
 <div class="panel">
   <h2>Credentials</h2>

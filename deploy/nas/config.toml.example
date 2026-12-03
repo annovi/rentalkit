@@ -23,6 +23,26 @@ embeddings_model = ""         # optional: a local embeddings model, for search b
 [prices]
 min_price = 50
 max_price = 500
+# [prices.columns]            # other header names of a price file (README, "Prices from CSV")
+# price = ["nightly_rate", "price"]
+
+[cleaning]                    # the cleaner's monthly statement (README, "Cleaning statement")
+# The agreed fee of one cleaning. Without it the statement is still checked, against the
+# fee charged most often. Take the "#" away from the lines that describe your agreement:
+# base = 50                   # for up to included_guests guests
+# included_guests = 2         # 0: base plus per_extra_guest for every guest
+# per_extra_guest = 10        # added for each guest beyond them
+counts = "departing"          # departing | arriving: whose number of guests sets the fee
+infants = false               # whether infants count as guests
+tolerance = 0                 # a difference up to this amount is not reported
+day_first = true              # 03/11/2026 is the 3rd of November; false: the 11th of March
+reader = "ocr"                # who reads a picture of a statement: ocr = this machine;
+                              # assistant = the model of [assistant], and the picture is
+                              # sent to it (README, "Cleaning statement")
+# Or a fee for each size of party, "up to N guests", instead of base:
+# [cleaning.by_guests]
+# 2 = 50
+# 4 = 60
 
 [beds24]
 property_id = 0

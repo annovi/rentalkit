@@ -13,13 +13,13 @@ Retention: {{ (retention ~ " day(s)") if retention else "no automatic purge" }}.
 {% if missed %}
 <div class="panel scroll">
 <h2>Attachments that could not be downloaded</h2>
-<table>
+<table class="fold">
   <thead><tr><th>Reservation</th><th>Message</th><th class="num">Tries</th><th>Why</th><th></th></tr></thead>
   <tbody>
   {% for m in missed %}
-  <tr><td><a href="/messages/{{ m.res_key }}">{{ m.res_key }}</a>{{ " (" ~ m.backend ~ ")" if m.backend != backend_name }}</td><td>{{ m.message_id }}</td>
-      <td class="num">{{ m.attempts }}</td><td class="wrap">{{ m.error or "no reason recorded" }}</td>
-      <td><form method="post" action="/documents/dismiss">
+  <tr><td><a href="/messages/{{ m.res_key }}">{{ m.res_key }}</a>{{ " (" ~ m.backend ~ ")" if m.backend != backend_name }}</td><td data-label="Message">{{ m.message_id }}</td>
+      <td class="num" data-label="Tries">{{ m.attempts }}</td><td class="wrap">{{ m.error or "no reason recorded" }}</td>
+      <td class="acts"><form method="post" action="/documents/dismiss">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <input type="hidden" name="key" value="{{ m.res_key }}">
         <input type="hidden" name="message" value="{{ m.message_id }}">
@@ -71,7 +71,8 @@ To read them all at once, run <code>rentalkit docs sync --past</code>: it names 
 {% if too_large %}
 <p class="muted">{{ too_large | length }} attachment(s) were left out for their size:
 {% for a in too_large[:10] %}<a href="/messages/{{ a.res_key }}">{{ a.res_key }}</a> ({{ a.error or "too large" }}){{ ", " if not loop.last }}{% endfor %}{{ " and " ~ (too_large | length - 10) ~ " more" if too_large | length > 10 }}.
-If one of them is a document you need, save it from the booking platform and add it on the guest page of the stay.</p>
+If one of them is a document you need, save it from the booking platform and add it on the guest page of the stay.
+A file added by hand can be up to 25 MB: make a larger one smaller first.</p>
 {% endif %}
 {% if refused %}
 <p class="muted">{{ refused | length }} conversation(s) are put aside: {{ backend_name }} refused {{ "it" if refused | length == 1 else "each of them" }}
@@ -80,13 +81,13 @@ If one of them is a document you need, save it from the booking platform and add
 The button on the page of such a conversation asks for it again. A picture saved from the booking platform is added on the guest page of the stay.</p>
 {% endif %}
 <div class="panel scroll">
-<table>
+<table class="fold">
   <thead><tr><th>Id</th><th>Reservation</th><th>Type</th><th class="num">Size</th><th>Downloaded (UTC)</th><th>Message</th><th></th></tr></thead>
   <tbody>
   {% for d in docs %}
-  <tr><td>{{ d.id }}</td><td><a href="/guests/{{ d.res_key }}">{{ d.res_key }}</a></td><td>{{ d.ext }}</td>
-      <td class="num">{{ "%.0f" | format(d.size / 1024) }} kB</td><td>{{ d.downloaded_at.strftime("%Y-%m-%d %H:%M") }}</td>
-      <td>{{ d.message_id }}</td><td><a href="/documents/{{ d.id }}/view" target="_blank" rel="noopener">open</a></td></tr>
+  <tr><td data-label="Document">{{ d.id }}</td><td><a href="/guests/{{ d.res_key }}">{{ d.res_key }}</a></td><td data-label="Type">{{ d.ext }}</td>
+      <td class="num" data-label="Size">{{ "%.0f" | format(d.size / 1024) }} kB</td><td data-label="Downloaded">{{ d.downloaded_at.strftime("%Y-%m-%d %H:%M") }}</td>
+      <td data-label="Message">{{ d.message_id }}</td><td class="acts"><a href="/documents/{{ d.id }}/view" target="_blank" rel="noopener">open</a></td></tr>
   {% else %}<tr><td colspan="7" class="muted">No documents stored yet.</td></tr>{% endfor %}
   </tbody>
 </table>

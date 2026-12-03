@@ -598,8 +598,9 @@ def test_pictures_of_one_stay_and_why_some_are_missing(env) -> None:
            "missed 1, skipped 1, purged 0, dismissed 0, ignored 0)" in text
     assert "Documents on disk: 1 (png 1)" in text and "every one of them can be opened" in text
     assert "Messages whose own data holds a picture tag (HTML): 0" in text
-    # Two tries: the sync, and the reading of the conversation by `kb build --history`.
-    assert "HMSYNTH001" in text and "message m2 #0: missed, 2 tries" in text
+    # Four tries: the sync and `kb build --history` each ask with the link of their own
+    # reading, and once more with the link of a new reading of the conversation.
+    assert "HMSYNTH001" in text and "message m2 #0: missed, 4 tries" in text
     assert "https://files.example.invalid/....jpg ?signature,w (" in text
     assert "reason: expired" in text
     assert "message old1 #0: skipped, 0 tries, no link; reason: none recorded" in text

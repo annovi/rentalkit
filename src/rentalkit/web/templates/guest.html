@@ -24,10 +24,9 @@
 {% endmacro %}
 {% block title %}Guests of {{ reservation.key }} · rentalkit{% endblock %}
 {% block content %}
-<h1>Guests of {{ reservation.guest_name or reservation.key }}</h1>
-<p class="muted">{{ reservation.key }} · {{ reservation.arrival }} → {{ reservation.departure }} ·
-{{ reservation.nights }} night(s) · {{ reservation.guests }} guest(s) booked ·
-<a href="/messages/{{ reservation.key }}">messages</a> · <a href="/guests?month={{ reservation.arrival.strftime('%Y-%m') }}">all arrivals of {{ reservation.arrival.strftime('%Y-%m') }}</a></p>
+{% set tab = "guests" %}
+{% include "_stay_header.html" %}
+<p class="muted"><a href="/guests?month={{ reservation.arrival.strftime('%Y-%m') }}">all arrivals of {{ reservation.arrival.strftime('%Y-%m') }}</a></p>
 
 <datalist id="countries">
   {% for code, name in countries %}<option value="{{ code }}">{{ name }}</option>{% endfor %}
@@ -46,7 +45,7 @@
   {% endif %}
 </div>
 
-<div class="panel">
+<div class="panel" id="documents">
   <h2>Documents</h2>
   {% if documents %}
   <div class="thumbs">
@@ -98,7 +97,7 @@
     {% endif %}
     <form class="inline" method="post" action="/guests/{{ reservation.key }}/{{ entry.id }}/delete">
       <input type="hidden" name="csrf" value="{{ csrf }}">
-      <button class="plain" type="submit">Remove this guest</button>
+      <button class="plain danger" type="submit">Remove this guest</button>
     </form>
   </div>
 </div>

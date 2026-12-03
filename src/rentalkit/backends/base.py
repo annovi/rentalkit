@@ -35,7 +35,33 @@ class Capabilities:
     write_settle_seconds: int = 0
     # How many days ahead of today the calendar can be written. None = no known limit.
     price_horizon_days: int | None = None
-    notes: dict[str, str] = field(default_factory=dict)  # caveats shown by `backend info`
+    # The platform says what a night costs when no price was set for it, and its default
+    # minimum stay (`calendar_defaults`).
+    calendar_defaults: bool = False
+    # Caveats shown by `backend info`, by capability. Under "price_rules": what changes a
+    # price on the platform and cannot be seen through its API; the check of the saved
+    # periods against the calendar says it too.
+    notes: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CalendarDefaults:
+    """What the platform falls back on for a night that has no price of its own. Every
+    part may be unknown."""
+
+    nightly: Decimal | None = None  # the ordinary price of a night
+    weekend: Decimal | None = None  # its price for the nights of the weekend, if it has one
+    # The default minimum stay for a night by its weekday: seven values, Monday first.
+    min_stay: tuple[int, ...] | None = None
+    # Channels with a minimum stay of their own, which the default does not say.
+    own_min_stay: tuple[str, ...] = ()
+    # What could not be read, one sentence each; of an answer only its status code.
+    problems: tuple[str, ...] = ()
+    # The sentence of `problems` about the rates and the one about the minimum stay, ""
+    # where that part was read: a message about one of the two gives this one as its
+    # reason, and never the other. They repeat `problems` and so are not compared.
+    price_problem: str = field(default="", compare=False)
+    min_stay_problem: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -87,6 +113,16 @@ class RentalBackend(Protocol):
         NotSentError; a WriteError says that the platform may hold part of the write."""
         ...
 
+    def calendar_defaults(self) -> CalendarDefaults:
+        """The ordinary nightly rate, the weekend rate and the default minimum stay.
+
+        A part that cannot be read is left unknown and named in `problems` (and under
+        `price_problem` or `min_stay_problem`, by what it is about): that is not an
+        error. NotSupportedError where the platform publishes none of this
+        (`Capabilities.calendar_defaults`).
+        """
+        ...
+
     def list_messages(self, reservation_id: str) -> list[Message]: ...
 
     def send_message(self, reservation_id: str, body: str) -> Message | None:
@@ -105,6 +141,45 @@ class RentalBackend(Protocol):
     def get_invoice(self, reservation_id: str) -> list[InvoiceLine]: ...
 
     def fetch_attachment(self, attachment: Attachment) -> bytes: ...
+
+
+@runtime_checkable
+class ListsInvoices(Protocol):
+    """Optional, next to `RentalBackend`: a backend whose reservation listing already
+    carries the money of a stay. Today: Hospitable, whose listing is asked with the
+    financials. An adapter without this method is asked for the money of a stay with
+    `get_invoice`, one call for each stay, and only when the owner asks for it."""
+
+    def invoice_from_listing(self, reservation: Reservation) -> list[InvoiceLine]:
+        """The money lines of a reservation of this backend, built from what the listing
+        returned for it (`Reservation.raw`) and with no further call: the same lines
+        `get_invoice` gives for the same data. Empty when the listing gave no money."""
+        ...
+
+    def guest_total(self, reservation: Reservation) -> Decimal | None:
+        """What the guest paid in total for a reservation of this backend, in the
+        reservation's currency, when the listing said so; None when it did not.
+        `Reservation.total_price` is no substitute: an adapter may fill it with another
+        amount where the platform names no guest total."""
+        ...
+
+
+def invoice_from_listing(backend: RentalBackend, reservation: Reservation) -> list[InvoiceLine]:
+    """The money lines the listing already gave for a reservation. Empty for a backend
+    that has no such way, for a reservation another backend listed, and when the
+    listing gave no money. No platform is asked."""
+    if not isinstance(backend, ListsInvoices) or reservation.backend != backend.name:
+        return []
+    return list(backend.invoice_from_listing(reservation))
+
+
+def guest_total(backend: RentalBackend | None, reservation: Reservation) -> Decimal | None:
+    """What the guest paid in total, when the listing said so. None for a backend that
+    has no such way, for a reservation another backend listed, and when the listing did
+    not say. No platform is asked."""
+    if not isinstance(backend, ListsInvoices) or reservation.backend != backend.name:
+        return None
+    return backend.guest_total(reservation)
 
 
 def require(backend: RentalBackend, capability: str, feature: str) -> None:

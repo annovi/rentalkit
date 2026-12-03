@@ -98,8 +98,9 @@ def test_after_three_failures_in_a_row_the_other_conversations_are_left_for_the_
     assert {result.reasons[str(n)] for n in range(4, 11)} == {
         "not tried: the platform does not answer; the next run retries"}
     assert "HTTP 500" in caplog.text and "7 conversation(s) not tried" in caplog.text
-    assert result.failures() == ("HTTP 500 (reservations 1, 2, 3, 11); not tried: the platform "
-                                 "does not answer; the next run retries (7 conversations)")
+    assert result.failures() == (
+        "HTTP 500 (reservations HMSYNTH001, HMSYNTH002, HMSYNTH003, HMSYNTH011); not tried: "
+        "the platform does not answer; the next run retries (7 conversations)")
     assert PLATFORM_WORDS not in caplog.text and "Muller" not in str(result.reasons)
 
 
@@ -140,8 +141,9 @@ def test_read_again_too_soon_is_said_for_each_and_stops_nothing(store) -> None:
     asked = failing(backend, {str(n): refused(str(n)) for n in range(1, 8)})
     result = messages.sync_messages(backend, store, today=TODAY, days=30)
     assert asked == [str(n) for n in range(1, 9)] and result.threads == 1
-    assert result.failures() == ("HTTP 429, read again too soon "
-                                 "(reservations 1, 2, 3, 4, 5, 6, 7)")
+    assert result.failures() == (
+        "HTTP 429, read again too soon (reservations "
+        + ", ".join(f"HMSYNTH00{n}" for n in range(1, 8)) + ")")
 
 
 def test_only_failures_without_an_answer_count_towards_the_three(store) -> None:
@@ -196,7 +198,8 @@ def test_a_long_list_of_failures_names_a_few_and_counts_the_rest(store) -> None:
     result = messages.sync_messages(backend, store, today=TODAY, days=30)
     assert result.threads == 10 and len(result.failed) == 30
     assert result.failures() == (
-        "HTTP 404 (reservations 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 20 more)")
+        "HTTP 404 (reservations "
+        + ", ".join(f"HMSYNTH{n:03d}" for n in range(1, 11)) + " and 20 more)")
 
 
 def test_the_run_goes_on_with_what_was_read(store, vault, config) -> None:
@@ -211,8 +214,8 @@ def test_the_run_goes_on_with_what_was_read(store, vault, config) -> None:
     assert (report.threads, report.new_messages, report.documents_stored) == (2, 2, 1)
     assert report.errors == [
         "messages: 7 conversation(s) could not be read. Nothing is lost: the next run reads "
-        "them again. HTTP 502 (reservations 3, 4, 5, 9); not tried: the platform does not "
-        "answer; the next run retries (3 conversations)"]
+        "them again. HTTP 502 (reservations HMSYNTH003, HMSYNTH004, HMSYNTH005, HMSYNTH009); "
+        "not tried: the platform does not answer; the next run retries (3 conversations)"]
     assert PLATFORM_WORDS not in str(report.errors)
 
 
@@ -253,7 +256,39 @@ def test_giving_up_is_known_also_when_no_conversation_was_left(store, vault, con
     assert asked == ["1", "2", "3"] and report.documents_later == 1
     assert report.errors == [
         "messages: 3 conversation(s) could not be read. Nothing is lost: the next run reads "
-        "them again. HTTP 503 (reservations 1, 2, 3)"]
+        "them again. HTTP 503 (reservations HMSYNTH001, HMSYNTH002, HMSYNTH003)"]
+
+
+def test_with_two_conversations_to_read_the_download_step_stops_asking_by_itself(
+        store, vault, config) -> None:
+    """Two conversations cannot fail three times in a row, so the reading does not give
+    up, and the download step asks for the conversations of the pictures that wait. After
+    three without an answer it stops asking too, and no picture loses a try: not those it
+    did not ask for, and not the three it asked."""
+    today = config.today()
+    backend = FakeBackend()
+    backend.reservations = booked(2, today)
+    earlier = [make_reservation(str(n), f"HMSYNTH{n:03}", arrival=today - timedelta(days=200 + n),
+                                departure=today - timedelta(days=198 + n))
+               for n in range(11, 16)]
+    store.upsert_reservations(earlier)
+    for reservation in earlier:  # an earlier run came to know their pictures: they wait
+        backend.threads[reservation.backend_id] = hello(reservation.backend_id, picture=True)
+        store.upsert_messages(reservation, backend.threads[reservation.backend_id])
+    down = {str(n): server_error(str(n), 503) for n in (1, 2, *range(11, 16))}
+    asked = failing(backend, down)
+    for _ in range(9):  # more runs than a picture has tries
+        asked.clear()
+        report = sync_all(backend, store, vault, config, reader=nothing_to_read)
+        assert asked[:2] == ["1", "2"] and len(asked) == 5, \
+            "the two of the reading, then three of the waiting pictures and no more"
+        assert (report.documents_later, report.documents_failed) == (5, [])
+    assert {(row.status, row.attempts) for row in store.attachments("fake", ["pending"])} == {
+        ("pending", 0)}, "no try is used up"
+
+    down.clear()  # the platform answers again
+    assert sync_all(backend, store, vault, config, reader=nothing_to_read).ok
+    assert store.attachments("fake", ["pending", "missed"]) == [], "the next run has them"
 
 
 def a_picture_that_waits(backend: FakeBackend, store, today: date) -> list[str]:
@@ -352,7 +387,7 @@ def test_the_error_line_gives_the_reason_and_says_that_the_next_run_retries(
     assert report.threads == 2
     assert report.errors == [
         "messages: 1 conversation(s) could not be read. Nothing is lost: the next run reads "
-        "them again. HTTP 500 (reservation 2)"]
+        "them again. HTTP 500 (reservation HMSYNTH002)"]
 
 
 def test_a_failed_reservation_list_says_that_the_next_run_retries(
@@ -451,7 +486,7 @@ def test_conversations_that_failed_before_the_stop_are_reported_with_it(
     assert report.threads == 1
     assert report.errors[0] == REJECTED, "what stopped the run comes first"
     assert "1 conversation(s) could not be read" in report.errors[1]
-    assert "HTTP 500 (reservation 2)" in report.errors[1]
+    assert "HTTP 500 (reservation HMSYNTH002)" in report.errors[1]
 
 
 # -------------------------------------------- the first error line, for the Overview
@@ -520,7 +555,7 @@ def test_after_sync_now_the_error_is_shown_once(web, monkeypatch) -> None:
     client, _, backend, csrf = web
     failing(backend, {"1": server_error("1")})
     assert client.post("/sync", data={"csrf": csrf}).status_code == 303
-    line = "HTTP 500 (reservation 1)"
+    line = "HTTP 500 (reservation HMSYNTH001)"
     first = overview(client)
     assert "Sync had errors" in first and first.count(line) == 1
     assert "The last sync had an error" not in first, "the notice above says it already"
@@ -544,7 +579,7 @@ def test_the_log_of_a_scheduled_run_names_the_commands_and_the_reasons(web, capl
     assert said[0].startswith("scheduled sync FAILED reservations=2 threads=1 ")
     assert said[1:] == [
         "sync error: messages: 1 conversation(s) could not be read. Nothing is lost: the next "
-        "run reads them again. HTTP 502 (reservation 2)",
+        "run reads them again. HTTP 502 (reservation HMSYNTH002)",
         "missed attachments (message ids): m1. `rentalkit docs check` says why for each; "
         "`rentalkit docs sync --retry-missed` tries them again."]
     assert PLATFORM_WORDS not in caplog.text
@@ -559,7 +594,7 @@ def test_a_sync_right_after_other_readings_says_read_again_too_soon(
     assert report.threads == 1
     assert report.errors == [
         "messages: 2 conversation(s) could not be read. Nothing is lost: the next run reads "
-        "them again. HTTP 429, read again too soon (reservations 1, 2)"]
+        "them again. HTTP 429, read again too soon (reservations HMSYNTH001, HMSYNTH002)"]
 
 
 # ------------------------------------------------------------------ command line
@@ -620,7 +655,8 @@ def test_messages_sync_does_not_ask_a_platform_again_that_does_not_answer(comman
     asked = failing(backend, down)
     code, text = run("messages", "sync")
     assert asked == ["1", "2", "3"], "the conversation of the picture is not asked for again"
-    assert "3 conversation(s) could not be read: HTTP 503 (reservations 1, 2, 3)." in text
+    assert ("3 conversation(s) could not be read: HTTP 503 (reservations HMSYNTH001, "
+            "HMSYNTH002, HMSYNTH003).") in text
     assert "1 attachment(s) wait for the next run" in text
 
     down.clear()
@@ -633,9 +669,9 @@ def test_the_commands_give_the_reason_of_a_conversation_that_failed(commands) ->
     code, text = run("sync", "--all")
     assert code == 1 and "threads=2 " in text
     assert ("error: messages: 1 conversation(s) could not be read. Nothing is lost: the next "
-            "run reads them again. HTTP 503 (reservation 2)") in text
+            "run reads them again. HTTP 503 (reservation HMSYNTH002)") in text
     code, text = run("messages", "sync")
     assert code == 0 and "Synced 2 thread(s)" in text
-    assert "1 conversation(s) could not be read: HTTP 503 (reservation 2)." in text
+    assert "1 conversation(s) could not be read: HTTP 503 (reservation HMSYNTH002)." in text
     assert "run the command again" in text
     assert PLATFORM_WORDS not in text

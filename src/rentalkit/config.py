@@ -6,7 +6,7 @@ import os
 import re
 import tomllib
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -22,6 +22,7 @@ from pydantic import (
 
 from .countries import to_alpha3
 from .errors import ConfigError
+from .models import PRICE_FILE_FIELDS
 
 BackendName = Literal["beds24", "hospitable", "smoobu"]
 BACKENDS: tuple[str, ...] = ("beds24", "hospitable", "smoobu")
@@ -58,6 +59,26 @@ base_url = "http://127.0.0.1:11434/v1"   # the local server (Ollama's default ad
 [prices]
 min_price = 50
 max_price = 500
+# [prices.columns]            # other header names of a price file (see README, "Prices from CSV")
+# price = ["nightly_rate", "price"]
+
+[cleaning]                    # the cleaner's monthly statement (see README, "Cleaning statement")
+# The agreed fee of one cleaning. Without it the statement is still checked, against the
+# fee charged most often. Take the "#" away from the lines that describe your agreement:
+# base = 50                   # for up to included_guests guests
+# included_guests = 2         # 0: base plus per_extra_guest for every guest
+# per_extra_guest = 10        # added for each guest beyond them
+counts = "departing"          # departing | arriving: whose number of guests sets the fee
+infants = false               # whether infants count as guests
+tolerance = 0                 # a difference up to this amount is not reported
+day_first = true              # 03/11/2026 is the 3rd of November; false: the 11th of March
+reader = "ocr"                # who reads a picture of a statement: ocr = this machine;
+                              # assistant = the model of [assistant], and the picture is
+                              # sent to it (see README, "Cleaning statement")
+# Or a fee for each size of party, "up to N guests", instead of base:
+# [cleaning.by_guests]
+# 2 = 50
+# 4 = 60
 
 [beds24]
 property_id = 0
@@ -71,17 +92,60 @@ property_uuid = ""
 apartment_id = 0
 """
 
+# The largest party a fee can be agreed for, and the largest a statement can name.
+MAX_PARTY = 50
+
 
 def _to_decimal(value: Any) -> Any:
     # TOML floats would otherwise carry binary noise into Decimal.
     return Decimal(str(value)) if isinstance(value, int | float) else value
 
 
+def _fee(value: Any) -> Any:
+    """An amount of the `[cleaning]` section as TOML gives it: a number, or a number
+    written as text. A float goes through its text, as in `_to_decimal`. What is not a
+    number is refused here in words; left to `Decimal` it would end the program with a
+    stack trace instead of the line that names the key."""
+    if value is None or isinstance(value, Decimal):
+        return value
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        raise ValueError("must be an amount, for example 50 or 47.50")
+    try:
+        fee = Decimal(str(value).strip())
+    except InvalidOperation:
+        raise ValueError("must be an amount, for example 50 or 47.50") from None
+    if not fee.is_finite():
+        raise ValueError("must be an amount, for example 50 or 47.50")
+    return fee
+
+
 class PriceGuards(BaseModel):
     min_price: Decimal = Decimal("50")
     max_price: Decimal = Decimal("500")
+    # [prices.columns]: other header names of a price file, for each field one name or a
+    # list of names. The first one a file has is read, before the built-in names.
+    columns: dict[str, list[str]] = Field(default_factory=dict)
 
     _dec = field_validator("min_price", "max_price", mode="before")(_to_decimal)
+
+    @field_validator("columns", mode="before")
+    @classmethod
+    def _columns(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            raise ValueError("must be a table: field = \"header name\" or a list of names")
+        unknown = sorted(str(key) for key in value if key not in PRICE_FILE_FIELDS)
+        if unknown:
+            raise ValueError(
+                f"unknown field(s) {', '.join(unknown)}; a price file has the fields "
+                f"{', '.join(PRICE_FILE_FIELDS)}")
+        found: dict[str, list[str]] = {}
+        for field, names in value.items():
+            names = [names] if isinstance(names, str) else names
+            if (not isinstance(names, list) or not names
+                    or not all(isinstance(name, str) and name.strip() for name in names)):
+                raise ValueError(f"{field} must be a header name or a list of header names")
+            found[field] = [name.strip() for name in names]
+        return found
 
     @model_validator(mode="after")
     def _ordered(self) -> PriceGuards:
@@ -126,7 +190,8 @@ class AssistantConfig(BaseModel):
     # "local": an OpenAI-compatible server on this machine or network (Ollama, LM Studio,
     # llama.cpp). Nothing leaves it. "anthropic": the Claude API; the conversation, the
     # house information and the past answers used as examples are sent to Anthropic.
-    # Guest documents and the guest register are never sent to either.
+    # Guest documents and the guest register are never sent to either. A picture of a
+    # cleaner's statement is, when `reader = "assistant"` is written under [cleaning].
     provider: Literal["off", "local", "anthropic"] = "off"
     model: str = ""  # empty = the provider's default
     base_url: str = "http://127.0.0.1:11434/v1"  # the local server
@@ -154,6 +219,90 @@ class AssistantConfig(BaseModel):
         return value
 
 
+class CleaningConfig(BaseModel):
+    """What was agreed with the cleaner, and how the monthly statement is read.
+
+    Every key is optional. Without `base` and without `by_guests` no rule is set: a
+    statement is then compared with the fee charged most often, not with an agreed one.
+    """
+
+    model_config = ConfigDict(validate_default=True, extra="forbid")
+
+    base: Decimal | None = Field(default=None, ge=0)  # one cleaning, up to included_guests
+    # 0 is the form "a fixed part plus an amount for every guest".
+    included_guests: int = Field(default=2, ge=0, le=MAX_PARTY)
+    per_extra_guest: Decimal = Field(default=Decimal("0"), ge=0)  # for each guest beyond them
+    # Tiers "up to N guests": {2: 50, 4: 60}. They win over `base`.
+    by_guests: dict[int, Decimal] = Field(default_factory=dict)
+    # Whose number sets the fee: the guests who left, or the next to arrive.
+    counts: Literal["departing", "arriving"] = "departing"
+    infants: bool = False  # whether infants count as guests
+    tolerance: Decimal = Field(default=Decimal("0"), ge=0)  # a difference up to this: not reported
+    day_first: bool = True  # 03/11/2026 is the 3rd of November; False: the 11th of March
+    # Who reads a picture of a statement. "ocr": the text recogniser of this machine.
+    # "assistant": the model of the [assistant] section, and the picture is sent to it:
+    # to the local model server, or to Anthropic. Only when this line is written.
+    reader: Literal["ocr", "assistant"] = "ocr"
+
+    _dec = field_validator("base", "per_extra_guest", "tolerance", mode="before")(_fee)
+
+    @field_validator("by_guests", mode="before")
+    @classmethod
+    def _tiers(cls, value: Any) -> Any:
+        """The table as TOML gives it: a key is a text there, also when it is written as
+        a number."""
+        if not isinstance(value, dict):
+            raise ValueError("must be a table: a number of guests = the fee up to that number")
+        tiers: dict[int, Decimal] = {}
+        for key, amount in value.items():
+            text = str(key).strip()
+            if isinstance(key, bool) or not re.fullmatch(r"[0-9]{1,3}", text) \
+                    or not 1 <= int(text) <= MAX_PARTY:
+                raise ValueError(f"{key!r} is not a number of guests: use a whole number "
+                                 f"from 1 to {MAX_PARTY}")
+            if int(text) in tiers:
+                raise ValueError(f"{int(text)} guests are given twice")
+            try:
+                fee = _fee(amount)
+            except ValueError:
+                fee = None
+            if fee is None:
+                raise ValueError(f"the fee for {int(text)} guests must be an amount, for "
+                                 "example 50 or 47.50")
+            if fee < 0:
+                raise ValueError(f"the fee for {int(text)} guests is negative")
+            tiers[int(text)] = fee
+        return tiers
+
+    @property
+    def has_rule(self) -> bool:
+        """Whether a fee was agreed at all."""
+        return self.base is not None or bool(self.by_guests)
+
+    def fee(self, guests: int) -> Decimal | None:
+        """The agreed fee of one cleaning for this many guests.
+
+        None when no rule is set, and for a booking that gives no number of guests:
+        nothing can be expected of either.
+        """
+        return self.by_rule(guests) if guests >= 1 else None
+
+    def by_rule(self, guests: int) -> Decimal | None:
+        """What the rule itself gives for a number of guests, 0 included: with a fixed
+        part and an amount for every guest, the fee "for 0 guests" is the fixed part
+        alone. That is how an amount on a statement is recognised as the fee for another
+        number than the booking's. None when no rule is set."""
+        if self.by_guests:
+            for number in sorted(self.by_guests):
+                if number >= guests:
+                    return self.by_guests[number]
+            largest = max(self.by_guests)
+            return self.by_guests[largest] + self.per_extra_guest * (guests - largest)
+        if self.base is None:
+            return None
+        return self.base + self.per_extra_guest * max(guests - self.included_guests, 0)
+
+
 class Config(BaseModel):
     # Defaults go through the validators too, so "~" is expanded even when a path is
     # not in the config file.
@@ -173,6 +322,7 @@ class Config(BaseModel):
     retention_days: int = Field(default=0, ge=0)
     assistant: AssistantConfig = Field(default_factory=AssistantConfig)
     prices: PriceGuards = Field(default_factory=PriceGuards)
+    cleaning: CleaningConfig = Field(default_factory=CleaningConfig)
     beds24: Beds24Config = Field(default_factory=Beds24Config)
     hospitable: HospitableConfig = Field(default_factory=HospitableConfig)
     smoobu: SmoobuConfig = Field(default_factory=SmoobuConfig)

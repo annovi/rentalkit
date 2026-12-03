@@ -1,0 +1,16 @@
+<div class="panel scroll">
+<table>
+  <thead><tr><th>From</th><th>To</th><th class="num">Nights</th><th class="num">Old price</th><th class="num">New price</th><th class="num">Change</th><th class="num">Old min stay</th><th class="num">New min stay</th></tr></thead>
+  <tbody>
+  {% for row in plan.rows %}
+  <tr class="{{ '' if row.changed else 'dim' }}">
+    <td>{{ row.start }}</td><td>{{ row.end }}</td><td class="num">{{ row.dates }}</td>
+    <td class="num">{{ row.old_price | money }}</td><td class="num">{{ row.new_price | money }}</td>
+    <td class="num">{% if not row.changed %}same{% elif row.change_pct is not none %}{{ "%+.1f" | format(row.change_pct | float) }}%{% endif %}</td>
+    <td class="num">{{ row.old_min_stay if row.old_min_stay is not none else "" }}</td>
+    <td class="num">{{ row.new_min_stay if row.new_min_stay is not none else "unchanged" }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>

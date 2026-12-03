@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% import "_periods.html" as periods %}
+{% block title %}Remove from the calendar · rentalkit{% endblock %}
+{% block content %}
+<h1>Remove from the calendar: nothing has been written yet</h1>
+<div class="panel scroll">
+  <table>
+    <thead>{{ periods.head(true, true) }}</thead>
+    <tbody>{% for p in chosen %}{{ periods.row(p, true, true) }}{% endfor %}</tbody>
+  </table>
+  <p class="muted spaced">No platform can clear a price through its API. Removing these periods writes the ordinary price back, as a fixed price, over their nights from today on; then they are taken off the list.</p>
+</div>
+{% if problem %}<p class="flash error">{{ problem }}</p>{% endif %}
+{% if plan %}
+{% for warning in plan.warnings %}<p class="flash warn">{{ warning }}</p>{% endfor %}
+{% include "_price_changes.html" %}
+<div class="panel">
+  <p><strong>{{ plan.dates_changed }} of {{ plan.dates_total }} date(s) would change</strong> on {{ backend_name }}.</p>
+  {% if plan.dates_changed %}
+  <form class="row" method="post" action="/prices/periods/remove/apply">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="token" value="{{ token }}">
+    <div><label for="confirm">Type <code>apply</code> to write these prices</label>
+    <input id="confirm" type="text" name="confirm" autocomplete="off" required></div>
+    <button class="danger" type="submit">Write to {{ backend_name }}</button>
+    <a href="/prices">Cancel</a>
+  </form>
+  <p class="muted">After writing, every date is read back and checked, an audit record is stored, and the periods are taken off the list.</p>
+  {% else %}
+  <p class="muted">{{ backend_name }} already shows the ordinary price on every night, so there is nothing to write. <em>Forget</em> takes the periods off the list.</p>
+  <form class="row" method="post" action="/prices/periods/forget">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="ids" value="{{ ids }}">
+    <button class="plain" type="submit">Forget</button>
+    <a href="/prices">Back</a>
+  </form>
+  {% endif %}
+</div>
+{% endif %}
+<div class="panel">
+  <h2>Other values to write</h2>
+  <form class="row" method="post" action="/prices/periods/remove">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="ids" value="{{ ids }}">
+    <div><label for="price">Price of a night (<code>--price</code>)</label><input id="price" type="text" name="price" value="{{ given.price }}" inputmode="decimal"></div>
+    <div><label for="weekend_price">Of Friday and Saturday (<code>--weekend-price</code>)</label><input id="weekend_price" type="text" name="weekend_price" value="{{ given.weekend_price }}" inputmode="decimal"></div>
+    <div><label for="min_stay">Minimum stay (<code>--min-stay</code>)</label><input id="min_stay" type="number" name="min_stay" min="1" max="30" value="{{ given.min_stay }}"></div>
+    <label><input type="checkbox" name="keep_min_stay" value="true"{% if given.keep_min_stay %} checked{% endif %}> leave the minimum stay as the calendar has it (<code>--keep-min-stay</code>)</label>
+    <button class="plain" type="submit">Show again with these values</button>
+    {% if not plan %}<a href="/prices">Back</a>{% endif %}
+  </form>
+  <p class="muted">An empty field means what {{ backend_name }} says: its ordinary price of a night, its weekend rate for Friday and Saturday, its default minimum stay.
+  A minimum stay is written only on the nights of periods that had one. A notice above names a field by the option in brackets.</p>
+</div>
+{% endblock %}

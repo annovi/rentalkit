@@ -26,14 +26,20 @@ from ..errors import (
     BackendError,
     RateLimitError,
     WriteError,
+    quoting,
 )
 from ..models import RateLimitInfo
 
 log = logging.getLogger("rentalkit.http")
 
-# How the text of a rejected credential ends. An adapter that goes on to say where a
-# new one is made takes this sentence off, so that the remedy is named once.
+# How the text of a rejected credential ends, and of one that is accepted and may not do
+# what was asked. An adapter that goes on to say where a new one is made takes this
+# sentence off, so that the remedy is named once.
 STORE_NEW = "Store new ones with `rentalkit auth setup`."
+MAY_NOT_READ = ("Create credentials that may read this and store them with `rentalkit auth "
+                "setup`.")
+MAY_NOT_WRITE = ("A write needs credentials with write access: create them and store them "
+                 "with `rentalkit auth setup`.")
 
 # Network errors that mean the request did not leave this machine.
 _NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
@@ -281,31 +287,27 @@ class ApiClient:
         status = response.status_code
         write = response.request.method != "GET"
         # The platform's own words are kept: they tell a wrong token from, say, a token
-        # that may not be used from this address.
+        # that may not be used from this address. They are marked as a quote, so that
+        # the lines of the scheduled job can leave them out (see `errors.own_words`).
+        said = _error_text(response) if status >= 400 else ""
         if status == 401:
-            raise AuthError(
-                f"{self.backend} rejected the credentials (HTTP 401) on {what}"
-                f"{_error_text(response)}. Store new ones with `rentalkit auth setup`."
-            )
+            raise quoting(
+                AuthError, f"{self.backend} rejected the credentials (HTTP 401) on {what}",
+                said, f". {STORE_NEW}")
         if status == 403:
             # Not wrong credentials: the platform knows them and does not let them do this.
-            needed = ("A write needs credentials with write access: create them" if write
-                      else "Create credentials that may read this")
-            raise AuthError(
+            raise quoting(
+                AuthError,
                 f"{self.backend} accepts the credentials but does not let them do this "
-                f"(HTTP 403 on {what}{_error_text(response)}). {needed} and store them "
-                "with `rentalkit auth setup`."
-            )
+                f"(HTTP 403 on {what}", said, f"). {MAY_NOT_WRITE if write else MAY_NOT_READ}")
         if status == 429:
-            raise BackendError(
+            raise quoting(
+                BackendError,
                 f"{self.backend} takes no more requests of this kind for the moment "
-                f"(HTTP 429 on {what}{_error_text(response)}): try again in a minute"
-            )
+                f"(HTTP 429 on {what}", said, "): try again in a minute")
         if status >= 400:
             failed = WriteError if write and status >= 500 else BackendError
-            raise failed(
-                f"{self.backend} API error: HTTP {status} on {what}{_error_text(response)}"
-            )
+            raise quoting(failed, f"{self.backend} API error: HTTP {status} on {what}", said)
         if not response.content:
             return None
         try:

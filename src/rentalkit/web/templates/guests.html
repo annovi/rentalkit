@@ -20,19 +20,19 @@
 </div>
 {% endif %}
 <div class="panel scroll">
-<table>
+<table class="register">
   <thead><tr><th>Reservation</th><th>Guest</th><th>Arrival</th><th>Departure</th><th class="num">Booked</th><th class="num">Registered</th><th class="num">To check</th><th>Origins</th><th>To do</th></tr></thead>
   <tbody>
   {% for stay in stays %}
   {% set r = stay.reservation %}
   <tr>
-    <td><a href="/guests/{{ r.key }}">{{ r.key }}</a></td>
-    <td>{{ r.guest_name }}</td>
-    <td>{{ r.arrival }}</td><td>{{ r.departure }}</td>
-    <td class="num">{{ stay.expected }}</td>
-    <td class="num">{{ stay.entries | length }}</td>
-    <td class="num">{% if stay.unconfirmed %}<span class="badge unread">{{ stay.unconfirmed }}</span>{% endif %}</td>
-    <td>{% for g in stay.origins %}{{ g.code }} ×{{ g.persons }}{{ ", " if not loop.last }}{% endfor %}{% if stay.assumed %} <span class="muted">({{ stay.assumed }} assumed)</span>{% endif %}</td>
+    <td class="code"><a href="/guests/{{ r.key }}">{{ r.key }}</a></td>
+    <td class="name">{{ r.guest_name }}</td>
+    <td class="from">{{ r.arrival }}</td><td class="to">{{ r.departure }}</td>
+    <td class="num" data-label="Booked">{{ stay.expected }}</td>
+    <td class="num" data-label="Registered">{{ stay.entries | length }}</td>
+    <td class="num" data-label="To check">{% if stay.unconfirmed %}<span class="badge unread">{{ stay.unconfirmed }}</span>{% endif %}</td>
+    <td class="origins" data-label="Origins">{% for g in stay.origins %}{{ g.code }} ×{{ g.persons }}{{ ", " if not loop.last }}{% endfor %}{% if stay.assumed %} <span class="muted">({{ stay.assumed }} assumed)</span>{% endif %}</td>
     <td class="wrap">{% if stay.problems %}{{ stay.problems | join("; ") }}{% else %}<span class="badge yes">ready</span>{% endif %}</td>
   </tr>
   {% else %}

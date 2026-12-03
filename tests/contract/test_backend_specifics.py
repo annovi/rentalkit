@@ -24,6 +24,7 @@ from rentalkit.errors import (
     ConfigError,
     RateLimitError,
     WriteError,
+    own_words,
 )
 from rentalkit.models import Attachment, PriceRange, ReservationStatus, Sender
 from rentalkit.secrets import BEDS24_REFRESH, BEDS24_TOKEN, HOSPITABLE_PAT
@@ -56,12 +57,44 @@ def test_beds24_login_exchanges_the_invite_code(router) -> None:
     assert json.loads(h.secrets.get(BEDS24_TOKEN))["token"] == "tok-1"
 
 
+def test_beds24_an_answer_that_says_no_is_marked_as_the_platforms_own_words(router) -> None:
+    """Beds24 can answer HTTP 200 with `success: false` and a text of its own. A command
+    run by hand prints the text; the lines of the scheduled job leave it out."""
+    h = Beds24Harness()
+    words = "Booking of Example Muller is locked"
+    router.get(f"{B24}/bookings").mock(return_value=httpx.Response(
+        200, json={"success": False, "error": words}))
+    with pytest.raises(BackendError) as failed:
+        h.backend().list_reservations(date(2027, 1, 1), date(2027, 1, 31))
+    assert str(failed.value) == f"beds24 API error on GET /bookings: {words}"
+    assert own_words(failed.value) == "beds24 API error on GET /bookings"
+
+
 def test_beds24_rejected_invite_code(router) -> None:
     h = Beds24Harness()
     router.get(f"{B24}/authentication/setup").mock(return_value=httpx.Response(
         400, json={"success": False, "error": "code not valid"}))
     with pytest.raises(AuthError, match="invite code"):
         h.backend().login({"invite_code": "old"})
+
+
+@pytest.mark.parametrize("status", [500, 503])
+def test_beds24_a_fault_at_the_login_is_not_a_rejected_invite_code(router, status) -> None:
+    """Beds24 being down says nothing about the code: the owner must not be sent to
+    create a new one for an answer that is no judgement of the one typed."""
+    h = Beds24Harness()
+    h.secrets.data.clear()
+    router.get(f"{B24}/authentication/setup").mock(return_value=httpx.Response(
+        status, json={"success": False, "error": "service unavailable"}))
+    with pytest.raises(BackendError) as failed:
+        h.backend().login({"invite_code": "typed-invite-code"})
+    assert not isinstance(failed.value, AuthError)
+    text = str(failed.value)
+    assert own_words(failed.value) == (
+        f"beds24 API error: HTTP {status} on GET /authentication/setup")
+    assert "invite code" not in text and "rejected" not in text
+    assert "typed-invite-code" not in text
+    assert h.secrets.get(BEDS24_REFRESH) is None and h.secrets.get(BEDS24_TOKEN) is None
 
 
 def test_beds24_refreshes_an_expired_token_once(router) -> None:

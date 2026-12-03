@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_periods.html" as periods %}
 {% block title %}Prices · rentalkit{% endblock %}
 {% block content %}
 <h1>Prices</h1>
@@ -10,12 +11,14 @@
   {% else %}
   <form method="post" action="/prices/preview" enctype="multipart/form-data">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label for="csv_file">CSV with the header <code>start_date,end_date,price,min_stay</code></label>
+    <label for="csv_file">A price file: <code>start_date,end_date,price</code> and, as needed, <code>weekend_price,min_stay,name,moves</code></label>
     <p><input id="csv_file" type="file" name="csv_file" accept=".csv,text/csv" required></p>
     <button type="submit">Show what would change</button>
   </form>
   <p class="muted">Nothing is written at this step. End dates are inclusive. Prices must be
-  between {{ guards.min_price }} and {{ guards.max_price }} per night.
+  between {{ guards.min_price }} and {{ guards.max_price }} per night. A weekend price is for the nights of Friday and Saturday.
+  Other header names are read too, and the preview says which column was read as what (see the README, "Prices from CSV").
+  After a write, the periods of the file are saved below.
   {% if not caps.set_min_stay %}{{ backend_name }} cannot write min stay, so that column is skipped.{% endif %}</p>
   {% endif %}
 </div>
@@ -41,4 +44,174 @@
 </table>
 </div>
 {% endif %}
+
+<div class="panel scroll">
+  <h2>Saved periods</h2>
+  {% if groups %}
+  <table>
+    <thead>{{ periods.head(true, false) }}</thead>
+    <tbody>
+    {% for name, year, items in groups %}
+    {% set ids = items | map(attribute="id") | join(",") %}
+    <tr class="total"><td colspan="9">{{ name or "(no name)" }} <span class="muted">· {{ year }}</span></td></tr>
+    {% for p in items %}{{ periods.row(p, true, false) }}{% endfor %}
+    <tr><td colspan="9">
+      <form class="inline" method="post" action="/prices/periods/set">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="ids" value="{{ ids }}">
+        <input type="text" name="name" value="{{ name }}" maxlength="80" placeholder="Name" aria-label="Name of {{ name or 'these periods' }} {{ year }}">
+        <select name="moves" aria-label="How {{ name or 'these periods' }} {{ year }} moves to another year">
+          <option value="">moves: as it is</option>
+          {% for way in moves %}<option value="{{ way }}">moves: {{ way }}</option>{% endfor %}
+        </select>
+        <button class="plain" type="submit">Save name and moves</button>
+      </form>
+      <form class="inline" method="post" action="/prices/periods/remove">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="ids" value="{{ ids }}">
+        <button class="danger" type="submit">Remove from the calendar</button>
+      </form>
+      <form class="inline" method="post" action="/prices/periods/forget">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="ids" value="{{ ids }}">
+        <button class="plain" type="submit">Forget</button>
+      </form>
+    </td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted spaced">The year of a period is the year of its first night. <em>Moves</em> says how a period goes to another year:
+  <code>date</code> keeps its dates, <code>easter</code> its distance from Easter Sunday, <code>weekday</code> the weekday of its first night.
+  <em>Remove from the calendar</em> first shows what it would write: the ordinary price over the nights of the periods from today on, since no platform can clear a price.
+  <em>Forget</em> takes the periods off this list at once and leaves the calendar as it is.</p>
+  {% else %}
+  <p class="muted">No period is saved yet. Periods get on this list when a price file is written (<em>Update from a CSV file</em>),
+  from a file that is only taken over (<em>Take over periods from a file</em>), and from the prices the calendar shows (<em>What the calendar holds</em>).</p>
+  {% endif %}
+</div>
+
+<div class="grid">
+<div class="panel">
+  <h2>Take over periods from a file</h2>
+  <form method="post" action="/prices/periods/import" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label for="periods_file">A price file; its first nights may lie in the past</label>
+    <p><input id="periods_file" type="file" name="csv_file" accept=".csv,text/csv" required></p>
+    <button class="plain" type="submit">Save its periods</button>
+  </form>
+  <p class="muted">The periods are put on the list above, in place of saved ones on the same nights. Nothing is written to {{ backend_name }}.</p>
+</div>
+<div class="panel">
+  <h2>File for another span</h2>
+  <form class="row" method="get" action="/prices/periods/reuse">
+    <div><label for="reuse_first">First night</label><input id="reuse_first" type="date" name="first" value="{{ reuse.first }}" required></div>
+    <div><label for="reuse_last">Last night</label><input id="reuse_last" type="date" name="last" value="{{ reuse.last }}" required></div>
+    <div><label for="reuse_years">Periods of how many years before</label><input id="reuse_years" type="number" name="years" min="0" max="30" value="{{ reuse.years }}"></div>
+    <div><label for="raise_pct">Raise in per cent</label><input id="raise_pct" type="text" name="raise_pct" value="{{ reuse.raise_pct }}" inputmode="decimal"></div>
+    <div><label for="round_to">Round to a multiple of</label><input id="round_to" type="text" name="round_to" value="{{ reuse.round_to }}" inputmode="decimal"></div>
+    <button type="submit">Download the file</button>
+    <button class="plain" type="submit" name="show" value="1">Show it here first</button>
+  </form>
+  <p class="muted">The saved periods, moved by whole years, as a price file for <em>Update from a CSV file</em>.
+  Nothing is written and nothing is saved. <em>Show it here first</em> also says what was cut or left out.</p>
+</div>
+</div>
+{% if reused %}
+<div class="panel scroll">
+  <h2>The file for {{ reuse.first }} to {{ reuse.last }}</h2>
+  {% if nothing %}
+  <p class="flash warn">{{ nothing }}</p>
+  {% else %}
+  <table>
+    <thead>{{ periods.head(false, true) }}</thead>
+    <tbody>{% for p in reused.periods %}{{ periods.row(p, false, true) }}{% endfor %}</tbody>
+  </table>
+  <p class="spaced"><a href="/prices/periods/reuse?{{ reuse_query }}">Download this file</a> ({{ reused.periods | length }} period(s)). Nothing was written or saved.</p>
+  {% endif %}
+  {% for note in reused.notes %}<p class="flash warn">{{ note }}</p>{% endfor %}
+</div>
+{% endif %}
+
+<div class="panel scroll">
+  <h2>What the calendar holds</h2>
+  <form class="row" method="get" action="/prices/check">
+    <div><label for="check_days">Nights from today on</label><input id="check_days" type="number" name="days" min="1" max="1100" value="{{ check.days }}"></div>
+    <div><label for="base">Ordinary price of a night (<code>--base</code>)</label><input id="base" type="text" name="base" value="{{ check.base }}" inputmode="decimal"></div>
+    <div><label for="weekend_base">Of Friday and Saturday (<code>--weekend-base</code>)</label><input id="weekend_base" type="text" name="weekend_base" value="{{ check.weekend_base }}" inputmode="decimal"></div>
+    <button class="plain" type="submit">Read from {{ backend_name }}</button>
+  </form>
+  <p class="muted">Compares the saved periods with the live calendar and lists the other prices it holds. Nothing is changed.
+  The two prices are needed only where {{ backend_name }} does not say what a night costs when no price is set for it.</p>
+  {% if found %}
+  <p>{{ found.backend }} from {{ found.first }} to {{ found.last }}.
+  {% if found.nightly is not none %}Ordinary price: {{ found.nightly | money }} a night{% if found.weekend is not none and found.weekend != found.nightly %}, {{ found.weekend | money }} on the nights of Friday and Saturday{% endif %}.{% endif %}</p>
+  {% for note in found.notes %}<p class="flash warn">{{ note }}</p>{% endfor %}
+  {% if rules %}<p class="muted">{{ rules }}</p>{% endif %}
+  {% if found.periods %}
+  <table>
+    <thead><tr><th>Name</th><th class="num">Id</th><th>First night</th><th>Last night</th><th class="num">Price</th><th class="num">Weekend price</th><th class="num">Min stay</th><th class="num">Nights here</th><th>State</th><th>The calendar shows</th></tr></thead>
+    <tbody>
+    {% for item in found.periods %}
+    <tr>
+      <td>{{ item.period.name or "(no name)" }}</td><td class="num">{{ item.period.id }}</td>
+      <td>{{ item.period.start }}</td><td>{{ item.period.end }}</td>
+      <td class="num">{{ item.period.price | money }}</td><td class="num">{{ item.period.weekend_price | money }}</td>
+      <td class="num">{{ item.period.min_stay if item.period.min_stay is not none else "" }}</td>
+      <td class="num">{{ item.nights }}</td>
+      <td>{% if item.off %}<span class="badge no">{{ item.off }} of {{ item.nights }} night(s) differ</span> first {{ item.first_off }}
+          {% elif item.unpriced == item.nights %}<span class="badge unread">no price on any night</span>
+          {% else %}<span class="badge yes">as saved</span>{% endif %}
+          {% if item.unpriced and item.unpriced < item.nights %}<span class="muted">{{ item.unpriced }} night(s) without a price left out</span>{% endif %}</td>
+      <td class="wrap">{% for run in item.shown %}{{ run.start }}{% if run.end != run.start %}..{{ run.end }}{% endif %}: {{ run.price | money }}{% if run.min_stay is not none %}, min stay {{ run.min_stay }}{% endif %}{{ "; " if not loop.last }}{% endfor %}{% if item.more_runs %}; and {{ item.more_runs }} more run(s){% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">No saved period has a night in this span.</p>
+  {% endif %}
+  <h2>Other prices</h2>
+  {% if found.other %}
+  <p class="muted">Nights outside every saved period{% if found.nightly is not none %} that do not cost the ordinary price{% endif %}. Saving them as periods writes nothing to {{ backend_name }}.</p>
+  <table>
+    <thead><tr><th>First night</th><th>Last night</th><th class="num">Nights</th><th class="num">Price</th><th class="num">Min stay</th><th>Save as a period</th></tr></thead>
+    <tbody>
+    {% for run in found.other %}
+    <tr>
+      <td>{{ run.start }}</td><td>{{ run.end }}</td><td class="num">{{ run.nights }}</td>
+      <td class="num">{{ run.price | money }}</td><td class="num">{{ run.min_stay if run.min_stay is not none else "" }}</td>
+      <td>
+        <form class="inline" method="post" action="/prices/periods/adopt">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="first" value="{{ run.start }}">
+          <input type="hidden" name="last" value="{{ run.end }}">
+          <input type="hidden" name="days" value="{{ check.days }}">
+          <input type="hidden" name="base" value="{{ check.base }}">
+          <input type="hidden" name="weekend_base" value="{{ check.weekend_base }}">
+          <input type="text" name="name" maxlength="80" placeholder="Name" aria-label="Name for {{ run.start }} to {{ run.end }}">
+          <button class="plain" type="submit">Save</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if found.nightly is not none %}
+  <form class="row spaced" method="post" action="/prices/periods/adopt-other">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="days" value="{{ check.days }}">
+    <input type="hidden" name="base" value="{{ check.base }}">
+    <input type="hidden" name="weekend_base" value="{{ check.weekend_base }}">
+    <div><label for="other_name">One name for all of them (may be empty)</label><input id="other_name" type="text" name="name" maxlength="80"></div>
+    <button type="submit">Save all of them as periods</button>
+  </form>
+  <p class="muted">Runs next to each other that differ only on Friday and Saturday become one period with a weekend price.</p>
+  {% endif %}
+  {% elif found.nightly is not none %}
+  <p class="muted">None: outside the saved periods the calendar shows the ordinary price only.</p>
+  {% else %}
+  <p class="muted">None: the calendar shows no price outside the saved periods.</p>
+  {% endif %}
+  {% endif %}
+</div>
 {% endblock %}

@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Ledger {{ period.label }} · rentalkit{% endblock %}
+{% block content %}
+{% set several = book.total | length > 1 %}
+<h1>Ledger <span class="muted">· {{ period.label }}, by {{ by }}</span></h1>
+<p>{% for y in years %}<a href="/ledger?year={{ y }}&amp;by={{ by }}">{% if y == period.first.year %}<strong>{{ y }}</strong>{% else %}{{ y }}{% endif %}</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>
+<div class="tiles">
+  <div class="tile"><div class="n">{{ book.stays }}</div><div class="l">stays</div></div>
+  <div class="tile"><div class="n">{{ book.nights }}</div><div class="l">nights</div></div>
+  {% for total in book.total %}{% for name in shown %}{% set sum = total | attr(name) %}
+  <div class="tile"><div class="n">{{ sum.amount | money or "—" }}</div><div class="l">{{ labels[name] }}, {{ total.currency }} · {{ sum.rows }} of {{ total.rows }} {{ "stays" if total.rows == total.stays else "rows" }}</div></div>
+  {% endfor %}{% endfor %}
+</div>
+<div class="panel">
+  <form class="row" method="get" action="/ledger">
+    <input type="hidden" name="year" value="{{ period.first.year }}">
+    <div><label for="month">One month (empty: the whole year)</label><input id="month" type="month" name="month" value="{{ month }}" placeholder="YYYY-MM" pattern="[0-9]{4}-(0[1-9]|1[0-2])"></div>
+    <div><label for="by">A stay falls in the month of its</label><select id="by" name="by"><option value="arrival"{% if by == "arrival" %} selected{% endif %}>arrival</option><option value="departure"{% if by == "departure" %} selected{% endif %}>departure</option></select></div>
+    <button type="submit">Show</button>
+    <a href="/ledger.csv?{{ query }}">Download CSV</a>
+  </form>
+  <p class="muted">The file has one row for each stay with every money column and the guests' names, and no total row.</p>
+</div>
+{% if to_read %}
+{% if can_read %}
+<div class="panel">
+  <form class="row" method="post" action="/ledger/refresh">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if month %}<input type="hidden" name="month" value="{{ month }}">{% else %}<input type="hidden" name="year" value="{{ period.first.year }}">{% endif %}
+    <input type="hidden" name="by" value="{{ by }}">
+    <button type="submit">Read the money of {{ [to_read, max_read] | min }} stays</button>
+    <span class="muted">{{ to_read }} stay(s) of {{ period.label }} have no money lines stored. They are read from {{ backend_name }}, at most {{ max_read }} at a time.</span>
+  </form>
+</div>
+{% else %}
+<p class="flash warn">{{ to_read }} stay(s) of {{ period.label }} have no money lines stored, and reading invoice data is not supported by {{ backend_name }}: their money stays blank.</p>
+{% endif %}
+{% endif %}
+{% if not book.rows %}<p class="flash ok">{{ empty }}</p>{% endif %}
+{% for month_name in book.months | map(attribute="label") | unique %}
+<h2>{{ month_name }}</h2>
+<div class="panel scroll">
+<table>
+  <thead><tr><th>Code</th><th>Arrival</th><th>Departure</th><th class="num">Nights</th><th>Guest</th><th class="num" title="in the guest register / booked">Guests</th><th class="num" title="documents on file">Docs</th><th class="num">Payout</th>{% if book.cleaning %}<th class="num">Cleaning</th><th class="num">Left</th>{% endif %}<th>Remarks</th></tr></thead>
+  <tbody>
+  {% for row in book.of_month(month_name) %}
+  <tr class="{{ '' if row.money_stored else 'dim' }}">
+    <td><a href="/guests/{{ row.code | urlencode }}">{{ row.code }}</a></td><td>{{ row.arrival }}</td><td>{{ row.departure }}</td>
+    <td class="num">{{ row.nights }}</td><td>{{ row.guest_name }}</td>
+    <td class="num">{{ row.registered }} / {{ row.guests }}</td><td class="num">{{ row.documents }}</td>
+    {% for name in shown %}{% set amount = row | attr(name) %}<td class="num">{{ amount | money or "—" }}{% if several and amount is not none %} {{ row.currency }}{% endif %}</td>{% endfor %}
+    <td class="wrap">{{ row.remarks | join("; ") }}</td></tr>
+  {% endfor %}
+  {% for total in book.months if total.label == month_name %}
+  <tr class="total"><td>total, {{ total.currency }}</td><td colspan="2">{{ total.stays }} stay(s)</td>
+    <td class="num">{{ total.nights }}</td><td></td><td class="num">{{ total.guests }}</td><td></td>
+    {% for name in shown %}<td class="num">{{ (total | attr(name)).amount | money or "—" }}</td>{% endfor %}
+    <td class="wrap">{% set extra = unassigned(total) %}{{ (coverage(total, shown) + ([extra] if extra else [])) | join("; ") }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endfor %}
+{% for total in book.total %}{% set extra = unassigned(total) %}{% if extra %}<p class="muted">{{ period.label }}, {{ total.currency }}: {{ extra }}.</p>{% endif %}{% endfor %}
+{% for note in book.currency_notes %}<p class="flash warn">{{ note }}</p>{% endfor %}
+{% for note in book.notes %}<p class="flash warn">{{ note }}</p>{% endfor %}
+<p class="muted">Confirmed stays, one row each, from what is stored here. A dash is a number that is not known: it is never
+zero, and each total says how many rows it covers. Payout: the payout line of the stay's money lines.{% if book.cleaning %}
+Cleaning cost: the lines of the cleaner's statements that the <a href="/cleaning">cleaning check</a> ties to the stay.
+Left: payout minus cleaning cost, where both are known.{% endif %} Guests: how many are in the guest register, and how many
+were booked (adults and children). Docs: the documents on file for the stay.</p>
+{% endblock %}

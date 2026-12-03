@@ -15,6 +15,8 @@ from rentalkit.backends.http import ApiClient
 from rentalkit.errors import BackendError
 from rentalkit.models import Message, Reservation
 from rentalkit.services import messages
+from rentalkit.services.documents import Vault
+from rentalkit.services.sync import LAST_ERROR_KEY, LAST_SYNC_KEY, sync_all
 from tests.contract.harness import SmoobuHarness
 from tests.fakes import FakeBackend, make_reservation
 
@@ -71,8 +73,38 @@ def test_conversations_smoobu_refuses_with_a_plain_500_do_not_stop_the_others(
     assert asked == [1, 2, 3, 4, 5, 6, 7, 8], "each asked for once: a plain 500 is an answer"
     assert harness.sleeps == [], "which cost no waiting"
     assert result.threads == 5 and not result.gave_up
-    assert result.failures() == "HTTP 500 (reservations 880001, 880002, 880003)"
+    assert result.failures() == "HTTP 500 (reservations HMSYNTH001, HMSYNTH002, HMSYNTH003)"
     assert sorted(store.thread_keys()) == [f"HMSYNTH{number:03}" for number in range(4, 9)]
+
+
+def test_a_fault_of_smoobus_conversations_stays_an_error_at_every_run(
+        smoobu, store, config, secrets) -> None:
+    """Smoobu's client does not try a plain 500 again, so a fault of the place that
+    hands out the conversations looks like each of them being refused. A run that is
+    handed none must not turn that into a note and call itself a good run: its exit
+    status and the Overview are all that says that no guest message is read."""
+    harness, instead, asked = smoobu
+    for number in range(1, 9):
+        instead[number] = httpx.Response(500, json={"status": 500, "detail": PLATFORM_WORDS})
+    backend, vault = harness.backend(), Vault(config.docs_dir, secrets)
+    for run in (1, 2, 3):
+        report = sync_all(backend, store, vault, config, reader=lambda data, ext: [])
+        assert not report.ok and report.threads == 0, f"run {run}"
+        assert report.errors[0].startswith(
+            "messages: 8 conversation(s) were refused by smoobu. The next run asks for them "
+            "again. HTTP 500 (reservations HMSYNTH001, ")
+        assert not any("cannot be read" in note for note in report.notes)
+        assert " error reservations=8 threads=0 " in store.get_meta(LAST_SYNC_KEY, "smoobu")
+        assert store.get_meta(LAST_ERROR_KEY, "smoobu") == report.errors[0]
+        assert PLATFORM_WORDS not in " ".join(report.errors + report.notes)
+    assert len(asked) == 24 and harness.sleeps == []
+
+    del instead[8]  # one is handed out: the other seven are refused by themselves
+    report = sync_all(backend, store, vault, config, reader=lambda data, ext: [])
+    assert report.ok and report.threads == 1
+    (note,) = [note for note in report.notes if "cannot be read" in note]
+    assert note.startswith("7 conversation(s) cannot be read: smoobu refuses each of them at "
+                           "every run (HMSYNTH001: HTTP 500, ")
 
 
 def in_order(asked: list[int]) -> list[int]:
@@ -90,8 +122,8 @@ def test_when_smoobu_does_not_answer_the_others_are_left_for_the_next_run(smoobu
     assert harness.sleeps, "each of them was waited for"
     assert result.threads == 0 and result.gave_up
     assert result.failures() == (
-        "HTTP 503 (reservations 880001, 880002, 880003, 880008); not tried: the platform "
-        "does not answer; the next run retries (4 conversations)")
+        "HTTP 503 (reservations HMSYNTH001, HMSYNTH002, HMSYNTH003, HMSYNTH008); not tried: "
+        "the platform does not answer; the next run retries (4 conversations)")
 
 
 def test_three_conversations_smoobu_fails_for_good_do_not_stop_the_others(smoobu, store) -> None:
@@ -104,7 +136,7 @@ def test_three_conversations_smoobu_fails_for_good_do_not_stop_the_others(smoobu
     result = messages.sync_messages(harness.backend(), store, today=TODAY, days=30)
     assert in_order(asked) == [1, 2, 3, 8, 4, 5, 6, 7]
     assert result.threads == 5 and not result.gave_up
-    assert result.failures() == "HTTP 503 (reservations 880001, 880002, 880003)"
+    assert result.failures() == "HTTP 503 (reservations HMSYNTH001, HMSYNTH002, HMSYNTH003)"
     assert sorted(store.thread_keys()) == [f"HMSYNTH{number:03}" for number in range(4, 9)]
 
 

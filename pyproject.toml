@@ -28,7 +28,8 @@ ocr = [
     "pypdfium2>=4.20",
     "pillow-heif>=0.16",
 ]
-# Reply suggestions from Claude. Not needed for a model served on this machine.
+# Reply suggestions from Claude, and Claude as the reader of a cleaner's statement when
+# the config file asks for it. Not needed for a model served on this machine.
 assistant = [
     "anthropic>=1.0",
 ]

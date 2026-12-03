@@ -2,23 +2,15 @@
 {% block title %}Price changes · rentalkit{% endblock %}
 {% block content %}
 <h1>Price changes: nothing has been written yet</h1>
-{% for warning in plan.warnings %}<p class="flash warn">{{ warning }}</p>{% endfor %}
-<div class="panel scroll">
-<table>
-  <thead><tr><th>From</th><th>To</th><th class="num">Nights</th><th class="num">Old price</th><th class="num">New price</th><th class="num">Change</th><th class="num">Old min stay</th><th class="num">New min stay</th></tr></thead>
-  <tbody>
-  {% for row in plan.rows %}
-  <tr class="{{ '' if row.changed else 'dim' }}">
-    <td>{{ row.start }}</td><td>{{ row.end }}</td><td class="num">{{ row.dates }}</td>
-    <td class="num">{{ row.old_price | money }}</td><td class="num">{{ row.new_price | money }}</td>
-    <td class="num">{% if not row.changed %}same{% elif row.change_pct is not none %}{{ "%+.1f" | format(row.change_pct | float) }}%{% endif %}</td>
-    <td class="num">{{ row.old_min_stay if row.old_min_stay is not none else "" }}</td>
-    <td class="num">{{ row.new_min_stay if row.new_min_stay is not none else "unchanged" }}</td>
-  </tr>
-  {% endfor %}
-  </tbody>
-</table>
+{% if reading %}
+<div class="panel">
+  <h2>How the file was read</h2>
+  {% for line in reading %}<p>{{ line }}</p>{% endfor %}
+  <p class="muted">A column that was read wrongly, or not at all, is named under <code>[prices.columns]</code> in the configuration (see the README, "Prices from CSV").</p>
 </div>
+{% endif %}
+{% for warning in plan.warnings %}<p class="flash warn">{{ warning }}</p>{% endfor %}
+{% include "_price_changes.html" %}
 <div class="panel">
   <p><strong>{{ plan.dates_changed }} of {{ plan.dates_total }} date(s) would change</strong> on {{ backend_name }}.</p>
   {% if plan.dates_changed %}
@@ -30,8 +22,9 @@
     <button class="danger" type="submit">Write to {{ backend_name }}</button>
     <a href="/prices">Cancel</a>
   </form>
-  <p class="muted">After writing, every date is read back and checked, and an audit record is stored.</p>
+  <p class="muted">After writing, every date is read back and checked, an audit record is stored, and the periods of the file are saved.</p>
   {% else %}
+  <p class="muted">{{ backend_name }} already shows these prices. To put the periods of the file on the list all the same, use <em>Take over periods from a file</em> on the page Prices.</p>
   <p><a href="/prices">Back</a></p>
   {% endif %}
 </div>

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
-from rentalkit.backends.base import Capabilities, CredentialField
+from rentalkit.backends.base import CalendarDefaults, Capabilities, CredentialField
 from rentalkit.backends.util import daterange
 from rentalkit.errors import AttachmentUnavailableError, NotSupportedError
 from rentalkit.models import (
@@ -72,6 +72,9 @@ class FakeBackend:
         self.now = lambda: datetime.now(UTC)
         self.read: list[str] = []
         self.price_writes: list[list[PriceRange]] = []
+        # What the platform says about nights without a price of their own; handed out
+        # only by a backend made with `calendar_defaults=True`.
+        self.defaults = CalendarDefaults()
         self.ignore_writes = False  # simulate a write the platform silently drops
         self.logged_in: dict[str, str] | None = None
 
@@ -112,6 +115,11 @@ class FakeBackend:
 
     def price_step(self) -> Decimal | None:
         return None  # a test that needs a smallest amount overrides this
+
+    def calendar_defaults(self) -> CalendarDefaults:
+        if not self._caps.calendar_defaults:
+            raise NotSupportedError(self.name, "reading the default prices of the platform")
+        return self.defaults
 
     def set_prices(self, ranges: list[PriceRange]) -> None:
         if not self._caps.set_prices:

@@ -1,94 +1,955 @@
+/* rentalkit web interface.
+   One stylesheet and one picture (icons.svg), no script, nothing from another host.
+
+   Laptop (60rem and wider): the places in a sidebar on the left.
+   Narrower: a line with the name at the top and the four daily places in a bar at the
+   bottom; "More" in that bar opens the rest (a <details>, no script).
+
+   Lists fold by the width of the box they are in, not of the window (container
+   queries): table.stays, table.threads, table.register, table.arrivals and every table
+   with class "fold" become blocks where a table would not fit.
+
+   Contents: 1 colours and sizes · 2 base · 3 frame · 4 panels and tiles · 5 tables ·
+   6 the buttons of a stay · 7 lists that fold · 8 badges · 9 notices · 10 buttons and
+   fields · 11 one stay: head and tabs · 12 overview: unread list and the weeks ahead ·
+   13 conversation · 14 documents · 15 login · 16 icons · 17 narrow screens */
+
+/* ------------------------------------------------------- 1 colours and sizes */
+
 :root {
-  --bg: #f6f5f1; --panel: #ffffff; --ink: #1d1f23; --muted: #6a6f78; --line: #dedbd2;
-  --accent: #1f5f8b; --accent-ink: #ffffff; --ok: #1d7a46; --warn: #9a6200; --err: #b3261e;
-  --guest: #eef4f9; --host: #edf6ee;
+  color-scheme: light dark;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --radius: 12px;
+  --radius-s: 9px;
+  --pad: 1.25rem;       /* inner padding of a panel */
+  --control: 2.5rem;    /* height of buttons and fields */
+  --side: 13.5rem;      /* width of the sidebar */
+  --dock: 3.9rem;       /* height of the bar at the bottom */
+  --n: 20;              /* pictures in icons.svg */
+
+  --bg: #f6f4ef;
+  --bar: #efece5;
+  --surface: #ffffff;
+  --subtle: #f8f6f2;
+  --hover: #f4f1ea;
+  --field: #ffffff;
+  --line: #e5e1d8;
+  --line-strong: #cdc7ba;
+  --field-line: #8c8678;   /* the edge of a field or an outlined button: 3:1 and more */
+  --ink: #1d1c23;
+  --ink-2: #403e4a;
+  --muted: #5f5c68;
+
+  --accent: #4338ca;
+  --accent-solid: #4338ca;
+  --accent-solid-hover: #362da6;
+  --accent-ink: #ffffff;
+  --accent-soft: #ecebfb;
+  --accent-line: #c6c3f4;
+  --focus: #4f46e5;
+  --taken: #d6d3f8;        /* a night a stay sleeps here, in the small calendar */
+
+  --ok: #17663a;   --ok-bg: #e7f6ed;   --ok-line: #b6e0c6;   --ok-solid: #1c8a4c;
+  --warn: #7a4400; --warn-bg: #fdf5e1; --warn-line: #ecd193; --warn-solid: #b97400;
+  --err: #ae241c;  --err-bg: #fdeeed;  --err-line: #f1c0bc;  --err-solid: #cf3a31;
+  --danger: #c22f26; --danger-hover: #a5251d;
+
+  --chip: #f1eee8; --chip-line: #e2ddd2;
+  --guest: #f5f0e6; --guest-line: #e6dfcf;
+  --host: #e9efdc;  --host-line: #cbd8b2;
+  --sheet: #ffffff; --sheet-line: #c3bdb0;
+  --backdrop: rgba(29, 28, 35, .4);
+
+  --shadow: 0 1px 2px rgba(40, 32, 16, .05), 0 2px 6px rgba(40, 32, 16, .04);
+  --shadow-s: 0 1px 2px rgba(40, 32, 16, .07);
+  --shadow-up: 0 -4px 18px rgba(40, 32, 16, .08);
+  --glow: 0 28px 70px -24px rgba(67, 56, 202, .35);
+  --edge: rgba(40, 32, 16, .17);
 }
+
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #15171a; --panel: #1e2125; --ink: #e7e8ea; --muted: #9aa0a9; --line: #33373d;
-    --accent: #6fb1dd; --accent-ink: #10202b; --ok: #6cc08f; --warn: #e0b35a; --err: #f08a82;
-    --guest: #1c2a36; --host: #1d2c21;
+    --bg: #0d1016;
+    --bar: #11151c;
+    --surface: #161a23;
+    --subtle: #1b202a;
+    --hover: #1f2531;
+    --field: #0f131a;
+    --line: #272d3a;
+    --line-strong: #3d4557;
+    --field-line: #6d778c;
+    --ink: #e7eaf0;
+    --ink-2: #c5cbd7;
+    --muted: #9fa8b8;
+
+    --accent: #aab4ff;
+    --accent-solid: #5b5fe8;
+    --accent-solid-hover: #4c50d4;
+    --accent-ink: #ffffff;
+    --accent-soft: #222748;
+    --accent-line: #454b8f;
+    --focus: #9aa2ff;
+    --taken: #2d3366;
+
+    --ok: #86dba6;   --ok-bg: #14291d;   --ok-line: #265a3e;   --ok-solid: #3fb872;
+    --warn: #e9bd6a; --warn-bg: #2a2212; --warn-line: #63501f; --warn-solid: #d9a13a;
+    --err: #f39a92;  --err-bg: #2e1716;  --err-line: #6f302b;  --err-solid: #e5645a;
+    --danger: #c93d33; --danger-hover: #b3342b;
+
+    --chip: #222835; --chip-line: #343c4c;
+    --guest: #24262b; --guest-line: #383b43;
+    --host: #232d22;  --host-line: #3b4b38;
+    --sheet: #3a4354; --sheet-line: #6b7588;
+    --backdrop: rgba(0, 0, 0, .6);
+
+    --shadow: 0 1px 2px rgba(0, 0, 0, .35);
+    --shadow-s: 0 1px 1px rgba(0, 0, 0, .3);
+    --shadow-up: 0 -4px 18px rgba(0, 0, 0, .45);
+    --glow: 0 28px 70px -24px rgba(91, 95, 232, .5);
+    --edge: rgba(0, 0, 0, .6);
   }
 }
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--ink);
-  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-a { color: var(--accent); }
-header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem;
-  padding: .6rem 1.2rem; background: var(--panel); border-bottom: 1px solid var(--line); }
-header.top .brand { font-weight: 700; text-decoration: none; color: var(--ink); }
-header.top nav { display: flex; flex-wrap: wrap; gap: .2rem; flex: 1; }
-header.top nav a { padding: .3rem .65rem; border-radius: 6px; text-decoration: none; color: var(--ink); }
-header.top nav a.on { background: var(--accent); color: var(--accent-ink); }
-header.top .who { color: var(--muted); font-size: .85rem; }
-main { max-width: 1150px; margin: 0 auto; padding: 1.2rem; }
-h1 { font-size: 1.35rem; margin: .2rem 0 1rem; }
-h2 { font-size: 1.05rem; margin: 1.4rem 0 .5rem; }
-.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-  padding: 1rem 1.1rem; margin-bottom: 1rem; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; }
-.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .8rem; margin-bottom: 1rem; }
-.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .8rem 1rem; }
-.tile .n { font-size: 1.7rem; font-weight: 700; line-height: 1.1; }
-.tile .l { color: var(--muted); font-size: .85rem; }
-.scroll { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; font-size: .92rem; }
-th, td { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid var(--line); white-space: nowrap; }
-th { color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: uppercase; letter-spacing: .03em; }
-td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-td.wrap { white-space: normal; }
-tr.total td { font-weight: 700; border-top: 2px solid var(--line); }
-tr.dim td { color: var(--muted); }
-.badge { display: inline-block; padding: 0 .5rem; border-radius: 999px; font-size: .78rem;
-  border: 1px solid var(--line); color: var(--muted); }
-.badge.confirmed, .badge.yes { color: var(--ok); border-color: var(--ok); }
-.badge.cancelled, .badge.no { color: var(--err); border-color: var(--err); }
-.badge.request, .badge.unread { color: var(--warn); border-color: var(--warn); }
+
+/* -------------------------------------------------------------------- 2 base */
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; scroll-padding-top: 1rem; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: .9375rem/1.55 var(--sans); }
+
+a { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px;
+  text-decoration-color: var(--accent-line); text-underline-offset: .2em; }
+a:hover { text-decoration-color: currentColor; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+a:focus-visible { border-radius: 4px; }
+
+h1 { margin: 0 0 1.1rem; font: 600 1.75rem/1.2 var(--serif); letter-spacing: -.01em;
+  overflow-wrap: break-word; }
+h1 .muted { font: 400 1rem/1.4 var(--sans); letter-spacing: 0; }
+h2 { margin: 1.75rem 0 .75rem; font-size: 1.03rem; line-height: 1.3; font-weight: 700;
+  letter-spacing: -.005em; }
+p { margin: 0 0 .85rem; max-width: 74ch; }
+h1 + p { max-width: 86ch; }
+form + p, .row + p, table + p, .scroll + p { margin-top: .9rem; }
+strong { font-weight: 700; }
+code { font-family: var(--mono); font-size: .86em; padding: .1em .35em; border-radius: 5px;
+  background: var(--chip); border: 1px solid var(--chip-line); overflow-wrap: anywhere; }
 .muted { color: var(--muted); }
-.flash { padding: .55rem .9rem; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); margin: 0 0 .6rem; }
-.flash.ok { border-color: var(--ok); }
-.flash.warn { border-color: var(--warn); }
-.flash.error { border-color: var(--err); color: var(--err); }
+p.muted { font-size: .86rem; }
+.spaced { margin-top: 1rem; }
+/* Words for a reader who does not see the page: there, but not shown. */
+.sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap; border: 0; }
+/* The two views of a list (all, unread only): the one in use is plain and bold. */
+.filters a.on { color: var(--ink); font-weight: 700; text-decoration: none; }
+
+/* ------------------------------------------------------------------- 3 frame */
+
+.skip { position: absolute; left: .75rem; top: -5rem; z-index: 100; padding: .55rem .9rem;
+  border-radius: var(--radius-s); background: var(--ink); color: var(--surface); font-weight: 600;
+  text-decoration: none; }
+.skip:focus { top: .75rem; }
+
+main { width: 100%; max-width: 84rem; min-width: 0; margin: 0 auto;
+  padding: 1rem 1rem calc(var(--dock) + 2rem + env(safe-area-inset-bottom, 0px)); }
+body.bare main { padding-bottom: 3rem; }
+
+/* Narrow: the name, the backend and the way out on one line. */
+header.top { display: flex; align-items: center; gap: .75rem; padding: .55rem 1rem;
+  background: var(--bar); border-bottom: 1px solid var(--line); }
+header.top nav { display: none; }
+.brand { position: relative; display: flex; align-items: center; gap: .6rem; min-height: 2.5rem;
+  margin-right: auto; color: var(--ink); font: 600 1.3rem/1 var(--serif); text-decoration: none; }
+/* The mark: a rounded square in the accent colour, a small house cut out of white (a key
+   where the browser can show the icons, see 16). */
+.brand::before, .login h1::before { content: ""; flex: none; width: 1.9rem; height: 1.9rem;
+  border-radius: 9px; background: var(--accent-solid); }
+.brand::after, .login h1::after { content: ""; position: absolute; left: .45rem; top: 50%;
+  width: 1rem; height: 1rem; margin-top: -.5rem; background: var(--accent-ink);
+  clip-path: polygon(50% 2%, 100% 46%, 86% 46%, 86% 98%, 60% 98%, 60% 66%, 40% 66%, 40% 98%, 14% 98%, 14% 46%, 0 46%); }
+.account { display: flex; align-items: center; gap: .6rem; min-width: 0; }
+.who { display: inline-flex; align-items: center; gap: .4rem; min-width: 0; padding: .2rem .7rem;
+  border-radius: 999px; background: var(--surface); border: 1px solid var(--line); color: var(--ink-2);
+  font-size: .84rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.account button { min-height: 2.5rem; padding: .25rem .8rem; font-size: .86rem; }
+
+.nav-title { padding: 0 .65rem .3rem; color: var(--muted); font-size: .68rem; font-weight: 700;
+  letter-spacing: .09em; text-transform: uppercase; }
+header.top nav a, .sheet a { display: flex; align-items: center; gap: .65rem; min-height: 2.25rem;
+  padding: .3rem .65rem; border-radius: var(--radius-s); color: var(--ink-2); font-weight: 500;
+  text-decoration: none; }
+header.top nav a:hover, .sheet a:hover { background: var(--hover); color: var(--ink); }
+header.top nav a.on, .sheet a.on { background: var(--surface); color: var(--accent); font-weight: 700;
+  box-shadow: var(--shadow-s), 0 0 0 1px var(--line); }
+
+/* The bar at the bottom: four places and "More". */
+.dock { position: fixed; z-index: 30; left: 0; right: 0; bottom: 0; display: flex; gap: .15rem;
+  padding: .3rem .4rem calc(.3rem + env(safe-area-inset-bottom, 0px)); background: var(--surface);
+  border-top: 1px solid var(--line); box-shadow: var(--shadow-up); }
+.dock > a, .more { flex: 1 1 auto; min-width: 0; }
+.dock > a, .more > summary { display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: .12rem; min-height: 3.25rem; padding: .25rem .3rem;
+  border-radius: 10px; color: var(--muted); font-size: .69rem; font-weight: 600; line-height: 1.2;
+  text-decoration: none; cursor: pointer; }
+.dock > a.on, .more > summary.on, .more[open] > summary { background: var(--accent-soft);
+  color: var(--accent); }
+.more > summary { list-style: none; user-select: none; -webkit-user-select: none; }
+.more > summary::-webkit-details-marker { display: none; }
+/* "More" opens a sheet above the bar; a touch beside the sheet closes it again. */
+.more[open] > summary::before { content: ""; position: fixed; z-index: 1; left: 0; right: 0; top: 0;
+  bottom: calc(var(--dock) + env(safe-area-inset-bottom, 0px)); background: var(--backdrop);
+  cursor: default; }
+.sheet { position: fixed; z-index: 2; left: .6rem; right: .6rem;
+  bottom: calc(var(--dock) + .6rem + env(safe-area-inset-bottom, 0px));
+  max-height: calc(100vh - var(--dock) - 3rem); max-height: calc(100dvh - var(--dock) - 3rem);
+  overflow-y: auto; display: grid; gap: .9rem; max-width: 34rem; margin: 0 auto; padding: 1.1rem 1rem 1rem;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 18px;
+  box-shadow: 0 16px 48px -10px rgba(0, 0, 0, .45); }
+.sheet .nav-group { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .45rem; }
+.sheet .nav-group:not(:has(a)) { display: none; }
+.sheet .nav-title { grid-column: 1 / -1; padding: 0 .2rem; }
+.sheet a { min-height: 2.9rem; background: var(--subtle); font-size: .95rem; }
+.sheet a.on { background: var(--accent-soft); box-shadow: none; }
+
+@media (min-width: 60rem) {
+  body.framed { display: grid; grid-template-columns: var(--side) minmax(0, 1fr); align-items: start; }
+  header.top { position: sticky; top: 0; height: 100vh; height: 100dvh; overflow-y: auto;
+    flex-direction: column; align-items: stretch; gap: 1.3rem; padding: 1.1rem .75rem 1rem;
+    border-bottom: 0; border-right: 1px solid var(--line); }
+  .brand { margin: 0; padding: 0 .55rem; }
+  .brand::after { left: 1rem; }
+  header.top nav { flex: 1; display: flex; flex-direction: column; gap: 1.15rem; }
+  .nav-group { display: flex; flex-direction: column; gap: .12rem; }
+  header.top .account { justify-content: space-between; padding: .9rem .1rem 0 .3rem;
+    border-top: 1px solid var(--line-strong); }
+  .account button { min-height: 2.2rem; }
+  .dock { display: none; }
+  /* The page begins at the same place on every page: at the left, beside the sidebar. */
+  body.framed main { margin: 0; padding: 2rem 2.25rem 4rem; }
+}
+
+/* ------------------------------------------------------- 4 panels and tiles */
+
+.panel { margin: 0 0 1.25rem; padding: var(--pad); background: var(--surface);
+  border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);
+  overflow-x: auto; overflow-y: hidden; }
+/* What is in a panel folds by the width of the panel (see 7). */
+.panel, .scroll { container-type: inline-size; }
+/* A panel whose content is wider than it scrolls sideways, and says so: a shade at the edge
+   where more is to come. (Two shades fixed to the edges, each hidden by a patch in the
+   panel's colour that moves with the content and so only covers it at that end.) */
+.panel, .panel > .scroll { background:
+    linear-gradient(to right, var(--surface) 45%, transparent) 0 0 / 2rem 100% no-repeat local,
+    linear-gradient(to left, var(--surface) 45%, transparent) 100% 0 / 2rem 100% no-repeat local,
+    linear-gradient(to right, var(--edge), transparent) 0 0 / .8rem 100% no-repeat scroll,
+    linear-gradient(to left, var(--edge), transparent) 100% 0 / .8rem 100% no-repeat scroll,
+    var(--surface); }
+/* The panel a link jumped to (a row's Documents button leads to #documents) is marked. */
+.panel:target { border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow); }
+.panel > :first-child { margin-top: 0; }
+.panel > :last-child { margin-bottom: 0; }
+.panel > h2 { margin-top: 1.5rem; }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
+  gap: 1.25rem; margin: 0 0 1.25rem; }
+.grid > * { min-width: 0; margin: 0; }
+/* Two panels of unlike width: the second is a narrow one (the small calendar) and goes
+   below the first where both do not fit side by side. */
+.grid.split { display: flex; flex-wrap: wrap; align-items: flex-start; }
+.grid.split > * { flex: 999 1 30rem; }
+.grid.split > .occupancy { flex: 1 1 21.5rem; }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr)); gap: 1rem;
+  margin: 0 0 1.25rem; }
+.tile { position: relative; min-width: 0; padding: .9rem 1.15rem 1rem; background: var(--surface);
+  border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.tile .n { font: 600 2.3rem/1.1 var(--serif); font-variant-numeric: lining-nums tabular-nums; }
+.tile .l { margin-top: .3rem; color: var(--muted); font-size: .82rem; font-weight: 500; line-height: 1.35; }
+.tile .l::first-letter { text-transform: uppercase; }
+/* A tile whose number asks for something (unread threads, missed attachments). */
+.tile.waiting { background: var(--warn-bg); border-color: var(--warn-line); }
+.tile.waiting .n, .tile.waiting .l { color: var(--warn); }
+
+/* ------------------------------------------------------------------ 5 tables */
+
+.scroll { overflow-x: auto; scrollbar-width: thin; }
+.panel, .scroll { scrollbar-color: var(--line-strong) transparent; }
+
+table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: .875rem;
+  font-variant-numeric: tabular-nums; }
+th, td { padding: .45rem .6rem; text-align: left; vertical-align: middle; white-space: nowrap;
+  border-bottom: 1px solid var(--line); }
+th { padding-top: .5rem; padding-bottom: .5rem; background: var(--subtle);
+  border-top: 1px solid var(--line); color: var(--muted); font-size: .7rem; font-weight: 600;
+  letter-spacing: .06em; text-transform: uppercase; }
+td.num, th.num { text-align: right; }
+td.wrap { min-width: 12rem; white-space: normal; overflow-wrap: break-word; }
+tr.dim > td { color: var(--muted); }
+td a:not(.btn) { font-weight: 500; text-decoration: none; }
+td a:not(.btn):hover { text-decoration: underline; }
+td button { min-height: 2rem; padding: .2rem .75rem; font-size: .82rem; }
+
+/* The columns stand close together and one of them takes the room that is left: the
+   one with running text (class "wrap"); where there is none, the last one; and where
+   the last one holds numbers, an empty cell after it, so that a number stays beside
+   what it counts. The reservation list (7) lays itself out. */
+td.wrap { width: 99%; }
+:where(table:not(.stays, :has(td.wrap))) > * > tr > :last-child:not(.num, [colspan]) { width: 99%; }
+:where(table:not(.stays, :has(td.wrap)):has(> * > tr > .num:last-child)) > * > tr::after {
+  content: ""; display: table-cell; width: 99%; border-bottom: 1px solid var(--line); }
+:where(table:not(.stays, :has(td.wrap)):has(> * > tr > .num:last-child)) > thead > tr::after {
+  background: var(--subtle); border-top: 1px solid var(--line); }
+
+/* The first column stays in sight when a wide table is moved sideways. */
+:where(.panel, .scroll) > table > * > tr > :first-child:not([colspan]) { position: sticky; left: 0; z-index: 1; }
+/* (The place it sticks to is counted from inside the padding of the box that scrolls.) */
+.panel > table > * > tr > :first-child:not([colspan]) { left: calc(-1 * var(--pad)); }
+/* (Its colour is given with no weight, so that the colours of a row, below, win.) */
+:where(.panel > table > tbody > tr > td:first-child, .scroll > table > tbody > tr > td:first-child) {
+  background: var(--surface); }
+
+tbody tr:hover > td, tbody tr:hover::after { background: var(--hover); }
+tr.total > td, tr.total::after { background: var(--subtle); border-top: 1px solid var(--line-strong);
+  font-weight: 700; }
+tbody tr.total:hover > td, tbody tr.total:hover::after { background: var(--subtle); }
+tr.total > td.muted { font-weight: 400; }
+/* (The first cell of a total row keeps the row's ground where it stays in sight.) */
+:where(.panel, .scroll) > table > tbody > tr.total > td:first-child:not([colspan]) { background: var(--subtle); }
+tr.total + tr.total > td, tr.total + tr.total::after { border-top: 0; }
+/* A row and the remark that belongs to it read as one. */
+tr.noted > td, tr.noted::after { border-bottom: 0; padding-bottom: .1rem; }
+tr.remark > td { padding-top: 0; font-size: .86rem; color: var(--muted); }
+
+/* A table in a panel runs from edge to edge; its first and last cells keep the panel's
+   padding, so the text lines up with the panel's heading. */
+.panel > table, .panel > .scroll { margin: 1rem calc(-1 * var(--pad)); }
+.panel > table { width: calc(100% + 2 * var(--pad)); }
+.panel > table:first-child, .panel > .scroll:first-child { margin-top: calc(-1 * var(--pad)); }
+.panel > table:last-child, .panel > .scroll:last-child { margin-bottom: calc(-1 * var(--pad)); }
+:where(.panel > table, .panel > .scroll > table) :is(th, td):first-child { padding-left: var(--pad); }
+:where(.panel > table, .panel > .scroll > table) :is(th, td):last-child { padding-right: var(--pad); }
+:where(.panel > table:first-child, .panel > .scroll:first-child > table) th { border-top: 0; }
+:where(.panel > table:first-child, .panel > .scroll:first-child > table) > thead > tr::after { border-top: 0; }
+:where(.panel > table:last-child, .panel > .scroll:last-child > table) > tbody > tr:last-child > td { border-bottom: 0; }
+:where(.panel > table:last-child, .panel > .scroll:last-child > table) > tbody > tr:last-child::after { border-bottom: 0; }
+
+/* An empty table says so in one cell: make it look meant. (A cell with
+   running text, class "wrap", is a remark in a row of its own and stays as it is.) */
+td.muted[colspan]:not(.wrap), td.muted:only-child { padding: 1.6rem 1rem 1.8rem; text-align: center; white-space: normal;
+  font-size: .9rem; }
+td.muted[colspan]:not(.wrap)::before, td.muted:only-child::before { content: ""; display: block; width: 2.4rem;
+  height: 1.7rem; margin: 0 auto .7rem; border: 2px dashed var(--line-strong); border-radius: 7px; }
+tbody tr:hover > td.muted[colspan]:not(.wrap), tbody tr:hover > td.muted:only-child { background: none; }
+
+/* --------------------------------------------------- 6 the buttons of a stay */
+
+/* Messages, Documents, Guests at the end of a row: one quiet group of joined buttons,
+   each with the number of what is on file. */
+td.acts { text-align: right; }
+.places { display: inline-flex; vertical-align: middle; }
+.places .btn { gap: .35rem; min-height: 1.85rem; padding: 0 .55rem; border-color: var(--line-strong);
+  border-radius: 0; background: var(--surface); color: var(--ink-2); font-size: .78rem; font-weight: 500;
+  white-space: nowrap; box-shadow: none; }
+.places .btn:first-child { border-radius: 8px 0 0 8px; }
+.places .btn:last-child { border-radius: 0 8px 8px 0; }
+.places .btn + .btn { margin-left: -1px; }
+.places .btn:hover, .places .btn:focus-visible { position: relative; z-index: 2; border-color: var(--accent);
+  background: var(--accent-soft); color: var(--accent); }
+.count { display: inline-flex; align-items: center; justify-content: center; gap: .25rem; min-width: 1.25rem;
+  height: 1.15rem; padding: 0 .32rem; border-radius: 999px; background: var(--chip); color: var(--ink-2);
+  font-size: .7rem; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+/* Nothing on file: the button stays, a little quieter. */
+.places .btn.none { color: var(--muted); }
+.btn.none .count { background: none; color: var(--muted); font-weight: 600; }
+/* A guest message waits: the Messages button stands out, as the inbox marks the thread. */
+.places .btn.unread { position: relative; z-index: 1; border-color: var(--accent); background: var(--accent-soft);
+  color: var(--accent); font-weight: 700; }
+.btn.unread .count, .count.unread { background: var(--accent-solid); color: var(--accent-ink); }
+
+/* --------------------------------------------------------- 7 lists that fold */
+
+/* The reservation list, table.stays. In a box of 61rem and more it is a table like the
+   others (its buttons are pictures with numbers until 78rem, see 16). Narrower, every stay is a block of four lines: the guest, the country and the
+   state; the nights and the total; the code and how many; the three buttons. As many
+   blocks side by side as fit. */
+table.stays td.stay-guest { min-width: 6.5rem; white-space: normal; }
+/* The name stands a little apart from the number before it. */
+@container (min-width: 61rem) { table.stays :is(th, td):nth-child(7) { padding-left: 1.1rem; } }
+/* A box of 61 to 78rem (a small laptop): the table tighter, so that all of it fits. */
+@container (min-width: 61rem) and (max-width: 77.99rem) {
+  table.stays { font-size: .8125rem; }
+  table.stays th { letter-spacing: .03em; }
+  table.stays :is(th, td):not(:first-child, :nth-child(7)) { padding-left: .3rem; }
+  table.stays :is(th, td):not(:last-child) { padding-right: .3rem; }
+  table.stays :is(th, td):nth-child(7) { padding-left: .8rem; }
+}
+@container (max-width: 60.99rem) {
+  table.stays { display: block; }
+  table.stays > thead { display: none; }
+  table.stays > tbody { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); }
+  table.stays > tbody > tr { display: flex; flex-wrap: wrap; align-items: baseline; align-content: flex-start;
+    gap: .15rem .6rem; min-width: 0; padding: .9rem var(--pad) 1rem;
+    box-shadow: 1px 0 0 var(--line), 0 1px 0 var(--line); }
+  table.stays > tbody > tr:only-child { grid-column: 1 / -1; }
+  table.stays > tbody > tr:hover { background: var(--hover); }
+  table.stays > tbody > tr::before, table.stays > tbody > tr::after { content: ""; flex: 0 0 100%; height: 0; }
+  table.stays > tbody > tr > td { display: block; position: static; width: auto; min-width: 0; padding: 0;
+    border: 0; background: none; white-space: normal; text-align: left; }
+  table.stays > tbody > tr > td:empty { display: none; }
+  table.stays > tbody > tr > td.muted[colspan] { flex: 1 1 100%; padding: 1.2rem 0; text-align: center; }
+  table.stays > tbody > tr > td.stay-guest { order: 1; min-width: 0; font-size: 1rem; font-weight: 700;
+    overflow-wrap: anywhere; }
+  table.stays > tbody > tr > td.stay-country { order: 2; color: var(--muted); font-size: .82rem; }
+  table.stays > tbody > tr > td.stay-state { order: 3; margin-left: auto; }
+  table.stays > tbody > tr:has(> .stay-guest:empty):has(> .stay-country:empty) > td.stay-state { margin-left: 0; }
+  table.stays > tbody > tr::before { order: 4; }
+  table.stays > tbody > tr > td.stay-from { order: 5; font-size: .9rem; }
+  table.stays > tbody > tr > td.stay-to { order: 6; font-size: .9rem; }
+  table.stays > tbody > tr > td.stay-to::before { content: "\2192\00a0"; color: var(--muted); }
+  table.stays > tbody > tr > td.stay-total { order: 7; margin-left: auto; font-size: .9rem; font-weight: 700; }
+  table.stays > tbody > tr::after { order: 8; }
+  table.stays > tbody > tr > td.stay-code { order: 9; }
+  table.stays > tbody > tr > td.stay-nights { order: 10; }
+  table.stays > tbody > tr > td.stay-guests { order: 11; }
+  table.stays > tbody > tr > td:is(.stay-code, .stay-nights, .stay-guests) { color: var(--muted); font-size: .82rem; }
+  table.stays > tbody > tr > td[data-label]::before { content: attr(data-label) "\00a0"; }
+  table.stays > tbody > tr > td.acts { order: 12; flex: 1 0 100%; margin-top: .6rem; }
+  table.stays .places { display: flex; gap: .5rem; }
+  table.stays .places .btn { flex: 1 1 0; min-height: 2.5rem; padding: 0 .3rem; border-radius: var(--radius-s);
+    font-size: .8rem; }
+  table.stays .places .btn + .btn { margin-left: 0; }
+  table.stays .places .btn::before { content: none; }
+}
+
+/* Other tables that fold: class "fold", in a box narrower than 40rem. Every row is a
+   block. Its first line: the first cell in bold, what explains itself beside it, and at
+   the end what can be pressed (class "acts"). Below: the cells that carry a data-label,
+   with that label in front; last the running text (class "wrap"). */
+@container (max-width: 39.99rem) {
+  table.fold, table.fold > tbody { display: block; }
+  table.fold > thead { display: none; }
+  table.fold > tbody > tr { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .7rem;
+    padding: .8rem var(--pad) .85rem; border-bottom: 1px solid var(--line); }
+  :where(.panel > table.fold:last-child, .panel > .scroll:last-child > table.fold) > tbody > tr:last-child { border-bottom: 0; }
+  table.fold > tbody > tr:hover { background: var(--hover); }
+  table.fold > tbody > tr::before { content: ""; order: 4; flex: 0 0 100%; height: 0; }
+  table.fold > * > tr::after { content: none; }
+  table.fold > tbody > tr > td { display: block; position: static; order: 2; width: auto; min-width: 0; padding: 0;
+    border: 0; background: none; white-space: normal; text-align: left; }
+  table.fold > tbody > tr > td:empty { display: none; }
+  table.fold > tbody > tr > td:first-child { order: 1; font-size: .95rem; font-weight: 700; }
+  table.fold > tbody > tr > td.acts { order: 3; width: auto; margin-left: auto; }
+  table.fold > tbody > tr > td[data-label]:not(:first-child) { order: 5; color: var(--ink-2); font-size: .84rem; }
+  table.fold > tbody > tr > td[data-label]::before { content: attr(data-label) "\00a0"; color: var(--muted);
+    font-size: .78rem; font-weight: 400; }
+  table.fold > tbody > tr > td:first-child[data-label]::before { color: inherit; font-size: inherit; font-weight: inherit; }
+  table.fold > tbody > tr > td.wrap { order: 6; flex: 1 1 100%; color: var(--ink-2); }
+  table.fold > tbody > tr > td.muted[colspan], table.fold > tbody > tr > td.muted:only-child { flex: 1 1 100%;
+    padding: 1.2rem 0; font-size: .9rem; font-weight: 400; text-align: center; }
+}
+
+/* The inbox, table.threads. As a table the first words of the last message stay on one
+   line. In a box narrower than 40rem every thread is a block that is one link: who and
+   when; the first words; the stay and how many are unread. */
+table.threads td.wrap { max-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table.threads tr:has(.badge.unread) td.name a { font-weight: 700; }
+@container (max-width: 39.99rem) {
+  table.threads, table.threads > tbody { display: block; }
+  table.threads > thead { display: none; }
+  table.threads > tbody > tr { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    align-items: baseline; gap: .1rem .7rem; padding: .75rem var(--pad) .8rem; border-bottom: 1px solid var(--line); }
+  :where(.panel > table.threads:last-child) > tbody > tr:last-child { border-bottom: 0; }
+  table.threads > tbody > tr:hover { background: var(--hover); }
+  table.threads > tbody > tr > td { display: block; position: static; width: auto; min-width: 0; max-width: none;
+    padding: 0; border: 0; background: none; white-space: normal; }
+  table.threads > tbody > tr > td:empty { display: none; }
+  table.threads > tbody > tr > td.name { grid-area: 1 / 1; font-size: .98rem; overflow-wrap: anywhere; }
+  table.threads > tbody > tr > td.last { grid-area: 1 / 2; font-size: .78rem; text-align: right; }
+  table.threads > tbody > tr > td.name a { margin: 0; padding: 0; }
+  table.threads > tbody > tr > td.name a::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; left: 0; }
+  table.threads > tbody > tr > td.wrap { grid-area: 2 / 1 / 3 / 3; display: -webkit-box; -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2; line-clamp: 2; max-width: none; overflow: hidden; white-space: normal;
+    color: var(--ink-2); }
+  /* The last line is one line for both: the stay at its left, the number unread at its right. */
+  table.threads > tbody > tr > td.stay-span { grid-area: 3 / 1 / 4 / 3; align-self: center; color: var(--muted);
+    font-size: .78rem; }
+  table.threads > tbody > tr > td.waiting { grid-area: 3 / 1 / 4 / 3; justify-self: end; }
+  table.threads > tbody > tr > td.muted[colspan] { grid-column: 1 / -1; padding: 1.2rem 0; text-align: center; }
+}
+
+/* The guest register, table.register: nine columns. In a box narrower than 68rem every
+   stay is a block that is one link: the guest and the code; the days; how many are
+   booked, registered and to check; the origins; what is left to do. */
+table.register tr:has(.badge.unread) td.code a { font-weight: 700; }
+@container (max-width: 67.99rem) {
+  table.register { display: block; }
+  table.register > thead { display: none; }
+  table.register > tbody { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); }
+  table.register > tbody > tr { position: relative; display: flex; flex-wrap: wrap; align-items: baseline;
+    align-content: flex-start; gap: .15rem .7rem; min-width: 0; padding: .85rem var(--pad) .95rem;
+    box-shadow: 1px 0 0 var(--line), 0 1px 0 var(--line); }
+  table.register > tbody > tr:only-child { grid-column: 1 / -1; }
+  table.register > tbody > tr:hover { background: var(--hover); }
+  table.register > tbody > tr::before, table.register > tbody > tr::after { content: ""; flex: 0 0 100%; height: 0; }
+  table.register > tbody > tr > td { display: block; position: static; width: auto; min-width: 0; padding: 0;
+    border: 0; background: none; white-space: normal; text-align: left; }
+  table.register > tbody > tr > td:empty { display: none; }
+  table.register > tbody > tr > td.muted[colspan] { flex: 1 1 100%; padding: 1.2rem 0; text-align: center; }
+  table.register > tbody > tr > td.name { order: 1; font-size: 1rem; font-weight: 700; overflow-wrap: anywhere; }
+  table.register > tbody > tr > td.code { order: 2; margin-left: auto; font-size: .82rem; }
+  table.register > tbody > tr:has(> .name:empty) > td.code { margin-left: 0; font-size: 1rem; }
+  table.register > tbody > tr > td.code a { margin: 0; padding: 0; }
+  table.register > tbody > tr > td.code a::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; left: 0; }
+  table.register > tbody > tr::before { order: 3; }
+  table.register > tbody > tr > td.from { order: 4; font-size: .9rem; }
+  table.register > tbody > tr > td.to { order: 5; font-size: .9rem; }
+  table.register > tbody > tr > td.to::before { content: "\2192\00a0"; color: var(--muted); }
+  table.register > tbody > tr::after { order: 6; }
+  table.register > tbody > tr > td[data-label] { order: 7; color: var(--ink-2); font-size: .84rem; }
+  table.register > tbody > tr > td[data-label]::before { content: attr(data-label) "\00a0"; color: var(--muted);
+    font-size: .78rem; }
+  table.register > tbody > tr > td.origins { order: 8; flex: 1 1 100%; }
+  table.register > tbody > tr > td.wrap { order: 9; flex: 1 1 100%; color: var(--ink-2); font-size: .86rem; }
+}
+
+/* The next arrivals, table.arrivals. A unit after a number ("4 nights") is only shown
+   where the row is a block. In a box narrower than 38rem: the guest; the day and how
+   many; at the right the guest register as a small box of its own; below, the buttons
+   (without Guests: the box leads there). */
+table.arrivals .unit { display: none; }
+@container (max-width: 37.99rem) {
+  table.arrivals, table.arrivals > tbody { display: block; }
+  table.arrivals > thead { display: none; }
+  table.arrivals > tbody > tr { display: grid; grid-template-columns: auto auto auto 1fr auto; align-items: center;
+    gap: 0 .45rem; padding: .75rem var(--pad) .85rem; border-bottom: 1px solid var(--line); }
+  :where(.panel > table.arrivals:last-child) > tbody > tr:last-child { border-bottom: 0; }
+  table.arrivals > tbody > tr > td { display: block; position: static; width: auto; min-width: 0; padding: 0;
+    border: 0; background: none; white-space: normal; text-align: left; }
+  table.arrivals > tbody > tr:hover > td { background: none; }
+  table.arrivals > tbody > tr > td.name { grid-area: 1 / 1 / 2 / 5; font-size: 1rem; overflow-wrap: anywhere; }
+  table.arrivals > tbody > tr > td.name a { font-weight: 700; }
+  table.arrivals > tbody > tr > td.day-in { grid-area: 2 / 1; }
+  table.arrivals > tbody > tr > td.nights { grid-area: 2 / 2; }
+  table.arrivals > tbody > tr > td.party { grid-area: 2 / 3; }
+  table.arrivals > tbody > tr > td:is(.day-in, .nights, .party) { color: var(--ink-2); font-size: .84rem; }
+  table.arrivals > tbody > tr > td:is(.nights, .party)::before { content: "\00b7\00a0"; color: var(--muted); }
+  table.arrivals .unit { display: inline; }
+  table.arrivals > tbody > tr > td.register { grid-area: 1 / 5 / 3 / 6; position: relative; display: flex;
+    flex-direction: column; align-items: center; justify-content: center; min-width: 4.6rem; min-height: 2.75rem;
+    padding: .25rem .6rem; border: 1px solid var(--line-strong); border-radius: var(--radius-s);
+    background: var(--surface); font-size: .88rem; line-height: 1.25; white-space: nowrap; }
+  table.arrivals > tbody > tr > td.register::before { content: attr(data-label); color: var(--muted);
+    font-size: .62rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+  table.arrivals > tbody > tr > td.register a { margin: 0; padding: 0; font-weight: 700; }
+  table.arrivals > tbody > tr > td.register a::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0;
+    left: 0; border-radius: var(--radius-s); }
+  table.arrivals > tbody > tr > td.acts { grid-area: 3 / 1 / 4 / 6; width: auto; margin-top: .6rem; }
+  table.arrivals .places { display: flex; gap: .5rem; }
+  table.arrivals .places .btn { flex: 0 1 11rem; min-height: 2.5rem; border-radius: var(--radius-s); font-size: .8rem; }
+  table.arrivals .places .btn + .btn { margin-left: 0; }
+  table.arrivals .places .btn.guests { display: none; }
+  table.arrivals > tbody > tr > td.muted[colspan] { grid-column: 1 / -1; padding: 1.2rem 0; text-align: center; }
+}
+
+/* ------------------------------------------------------------------ 8 badges */
+
+.badge { display: inline-flex; align-items: center; justify-content: center; gap: .38rem;
+  min-width: 1.5rem; padding: .1rem .58rem; border: 1px solid var(--chip-line); border-radius: 999px;
+  background: var(--chip); color: var(--ink-2); font-size: .74rem; font-weight: 600; line-height: 1.4;
+  letter-spacing: 0; white-space: nowrap; vertical-align: middle; }
+h2 .badge { margin-left: .4rem; }
+/* Each state has a colour and a mark of its own shape, so it also reads without colour:
+   a dot (confirmed), a tick (yes), a cross (cancelled, no), a ring (request, inquiry),
+   a square (blocked). */
+.badge.confirmed::before, .badge.yes::before, .badge.cancelled::before, .badge.no::before,
+.badge.request::before, .badge.inquiry::before, .badge.blocked::before { content: ""; flex: none;
+  width: .45rem; height: .45rem; border-radius: 50%; background: currentColor; }
+.badge.confirmed, .badge.yes { background: var(--ok-bg); border-color: var(--ok-line); color: var(--ok); }
+.badge.yes::before { width: .32rem; height: .58rem; margin: -.12rem .08rem 0; border: solid currentColor;
+  border-width: 0 2px 2px 0; border-radius: 0; background: none; transform: rotate(45deg); }
+.badge.cancelled, .badge.no { background: var(--err-bg); border-color: var(--err-line); color: var(--err); }
+.badge.cancelled::before, .badge.no::before { width: .6rem; height: .6rem; border-radius: 0;
+  background: linear-gradient(currentColor, currentColor) 50% / 100% 2px no-repeat,
+    linear-gradient(currentColor, currentColor) 50% / 2px 100% no-repeat; transform: rotate(45deg); }
+.badge.request, .badge.inquiry { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn); }
+.badge.request::before, .badge.inquiry::before { background: none; border: 1.5px solid currentColor; }
+.badge.blocked::before { border-radius: 1px; }
+/* Something waits for the owner (unread, to check): a soft amber pill. */
+.badge.unread { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn); font-weight: 700; }
+
+/* ----------------------------------------------------------------- 9 notices */
+
+.flash { position: relative; max-width: none; margin: 0 0 .85rem; padding: .7rem 1rem .7rem 2.8rem;
+  border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--surface);
+  color: var(--ink); font-size: .9rem; overflow-wrap: break-word; }
+.panel > .flash { margin-top: .85rem; }
+.panel > .flash:first-child { margin-top: 0; }
+/* The sign in front: a circle (plain and ok), a triangle (warning), an octagon (error). */
+.flash::before { content: "i"; position: absolute; left: .9rem; top: .78rem; width: 1.2rem; height: 1.2rem;
+  display: flex; align-items: center; justify-content: center; border-radius: 50%;
+  background: var(--muted); color: var(--surface); font-size: .78rem; font-weight: 800; line-height: 1;
+  font-family: var(--sans); }
+.flash.ok { background: var(--ok-bg); border-color: var(--ok-line); }
+.flash.ok::before { content: ""; background: var(--ok-solid); }
+.flash.ok::after { content: ""; position: absolute; left: 1.33rem; top: 1.02rem; width: .34rem; height: .62rem;
+  border: solid var(--ok-bg); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.flash.warn { background: var(--warn-bg); border-color: var(--warn-line); }
+.flash.warn::before { content: "!"; border-radius: 0; background: var(--warn-solid); color: var(--warn-bg);
+  padding-top: .28rem; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.flash.error { background: var(--err-bg); border-color: var(--err-line); color: var(--err); }
+.flash.error::before { content: "!"; border-radius: 0; background: var(--err-solid); color: var(--err-bg);
+  clip-path: polygon(30% 0, 70% 0, 100% 30%, 100% 70%, 70% 100%, 30% 100%, 0 70%, 0 30%); }
+
+/* ---------------------------------------------------- 10 buttons and fields */
+
+button, .btn { display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
+  min-height: var(--control); margin: 0; padding: .3rem 1rem; border: 1px solid var(--accent-solid);
+  border-radius: var(--radius-s); background: var(--accent-solid); color: var(--accent-ink);
+  font: inherit; font-size: .9rem; font-weight: 600; line-height: 1.25; text-align: center;
+  text-decoration: none; cursor: pointer; box-shadow: var(--shadow-s); }
+button:hover { background: var(--accent-solid-hover); border-color: var(--accent-solid-hover); }
+button.plain, .btn { background: var(--surface); border-color: var(--field-line); color: var(--ink);
+  font-weight: 500; }
+button.plain:hover, .btn:hover { background: var(--hover); border-color: var(--field-line); }
+button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+button.danger:hover { background: var(--danger-hover); border-color: var(--danger-hover); }
+/* Something that takes away, but is not the main thing of its form: red, outlined. */
+button.plain.danger { background: var(--surface); border-color: var(--err-solid); color: var(--err); }
+button.plain.danger:hover { background: var(--err-bg); border-color: var(--err-solid); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+button:active, .btn:active { transform: translateY(1px); }
+
+label { display: block; margin: 0 0 .3rem; color: var(--ink-2); font-size: .8rem; font-weight: 600; }
+/* A label that holds a tick box is one line of its own, as tall as a field. */
+label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) { display: flex; align-items: center;
+  gap: .55rem; min-height: var(--control); margin: 0; color: var(--ink); font-size: .9rem;
+  font-weight: 400; cursor: pointer; }
+
+input, select, textarea { max-width: 100%; min-height: var(--control); margin: 0; padding: 0 .75rem;
+  border: 1px solid var(--field-line); border-radius: var(--radius-s); background: var(--field);
+  color: var(--ink); font: inherit; font-size: .9rem; }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
+input:hover, select:hover, textarea:hover { border-color: var(--ink-2); }
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--focus);
+  outline-offset: 1px; border-color: var(--focus); }
+input[type="checkbox"], input[type="radio"] { flex: none; width: 1.1rem; height: 1.1rem; min-height: 0;
+  margin: 0 .35rem 0 0; padding: 0; vertical-align: -.18em; accent-color: var(--accent-solid); }
+label:has(> input[type="checkbox"]) > input, label:has(> input[type="radio"]) > input { margin: 0; }
+input[type="number"] { width: 7rem; }
+input[type="search"] { -webkit-appearance: none; appearance: none; }
+/* The reply box grows with what is written in it, where the browser can do that. */
+textarea { display: block; width: 100%; min-height: 8.5rem; max-height: 70vh; padding: .65rem .75rem;
+  line-height: 1.5; resize: vertical; field-sizing: content; }
+/* The arrow of a select is two small gradients in the text colour. */
+select { -webkit-appearance: none; appearance: none; padding-right: 2.1rem;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: right 1rem top 50%, right calc(1rem - 5px) top 50%;
+  background-size: 5px 5px; background-repeat: no-repeat; }
+/* A file field: a dashed well with its own small button. */
+input[type="file"] { display: block; width: 100%; max-width: 30rem; padding: .3rem .75rem .3rem .3rem;
+  border-style: dashed; background: var(--subtle); color: var(--muted); font-size: .85rem;
+  line-height: 1.8rem; cursor: pointer; }
+input[type="file"]::file-selector-button { height: 1.8rem; margin: 0 .75rem 0 0; padding: 0 .8rem;
+  border: 1px solid var(--field-line); border-radius: 6px; background: var(--surface); color: var(--ink);
+  font: inherit; font-size: .82rem; font-weight: 600; cursor: pointer; }
+input[type="file"]:hover::file-selector-button { background: var(--hover); }
+p > input[type="file"] { margin-top: .3rem; }
+
+form { margin: 0; }
 form.inline { display: inline; }
-form.row { display: flex; flex-wrap: wrap; gap: .6rem; align-items: end; }
-label { display: block; font-size: .82rem; color: var(--muted); margin-bottom: .15rem; }
-input, select, textarea, button { font: inherit; color: var(--ink); background: var(--panel);
-  border: 1px solid var(--line); border-radius: 7px; padding: .4rem .6rem; }
-textarea { width: 100%; min-height: 7rem; }
-button { cursor: pointer; background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
-button.plain { background: var(--panel); color: var(--ink); border-color: var(--line); font-weight: 400; }
-button.danger { background: var(--err); border-color: var(--err); color: #fff; }
-.msg { border-radius: 10px; padding: .55rem .8rem; margin: .5rem 0; max-width: 46rem; border: 1px solid var(--line); }
-.msg.guest { background: var(--guest); }
-.msg.host { background: var(--host); margin-left: auto; }
-.msg.system { color: var(--muted); font-size: .88rem; }
-.msg.automatic { margin-left: auto; color: var(--muted); }
-.msg.unconfirmed { border-color: var(--warn); }
-.msg .meta { font-size: .78rem; color: var(--muted); margin-bottom: .15rem; }
-.msg .body { white-space: pre-wrap; overflow-wrap: anywhere; }
-.msg .attached { font-size: .82rem; color: var(--muted); margin-top: .3rem; overflow-wrap: anywhere; }
-.msg .attached.missed { color: var(--warn); }
-pre.preview { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg);
-  border: 1px dashed var(--line); border-radius: 8px; padding: .8rem; font: inherit; margin: 0 0 .8rem; }
-.thumbs { display: flex; flex-wrap: wrap; gap: .6rem; }
-.thumbs a { display: block; border: 1px solid var(--line); border-radius: 8px; padding: .3rem; text-decoration: none; font-size: .8rem; }
-.thumbs img { display: block; height: 110px; max-width: 180px; object-fit: cover; border-radius: 5px; }
-.login { max-width: 22rem; margin: 12vh auto; }
-.login input { width: 100%; margin-bottom: .7rem; }
-
-.panel > h2:first-child { margin-top: 0; }
-
-.past { border-left: 3px solid var(--line); padding: .1rem 0 .1rem .8rem; margin: .8rem 0; max-width: 52rem; }
-.past .meta { font-size: .78rem; color: var(--muted); }
-.past .asked { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 600; margin: .15rem 0; }
-.past .answered { white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: .25rem; }
-.note { white-space: pre-wrap; overflow-wrap: anywhere; border-left: 3px solid var(--line);
-  padding: .1rem 0 .1rem .8rem; margin: .3rem 0 .8rem; max-width: 52rem; }
-.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .6rem .8rem; }
-.fields input, .fields select { width: 100%; }
-.spaced { margin-top: .8rem; }
-.grow { flex: 1; min-width: 14rem; }
+.panel > form + form, .panel > form + .row, .panel > .row + form { margin-top: .75rem; }
+.row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .75rem 1rem; }
+.row > * { min-width: 0; }
+.row > div > input:not([type="checkbox"]):not([type="radio"]), .row > div > select { min-width: 100%; }
+.row > span { flex: 1 1 16rem; align-self: center; font-size: .86rem; overflow-wrap: break-word; }
+/* A plain link beside the button of a form (Back, Cancel, Discard) is its quiet second choice. */
+.row > a:not(.btn) { display: inline-flex; align-items: center; justify-content: center; min-height: var(--control);
+  padding: 0 .9rem; border-radius: var(--radius-s); color: var(--ink-2); font-size: .9rem; font-weight: 600;
+  text-decoration: none; }
+.row > a:not(.btn):hover { background: var(--hover); color: var(--ink); }
+textarea + .row { margin-top: .75rem; }
+.grow { flex: 1 1 14rem; min-width: 0; }
 .grow input { width: 100%; }
-form.suggest { margin-top: .8rem; align-items: center; }
-form.suggest .muted { flex: 1; min-width: 14rem; font-size: .85rem; }
-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }
+form.suggest { align-items: center; margin-top: 1rem; }
+form.suggest .muted { flex: 1 1 16rem; font-size: .86rem; }
+/* The twelve fields of a guest: six, four, three or two in a line, as the panel allows,
+   so that every line is full. */
+.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem 1rem; }
+@container (min-width: 34rem) { .fields { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container (min-width: 46rem) { .fields { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@container (min-width: 62rem) { .fields { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+.fields > div { display: flex; flex-direction: column; justify-content: flex-end; min-width: 0; }
+.fields input, .fields select { width: 100%; }
+
+/* ------------------------------------------- 11 one stay: head and tabs */
+
+header.stay { margin: 0 0 1.25rem; }
+header.stay h1 { margin-bottom: .3rem; }
+.facts { max-width: none; margin: 0 0 .8rem; color: var(--muted); font-size: .9rem; }
+.facts .sum { color: var(--ink-2); font-weight: 600; white-space: nowrap; }
+header.stay + p.muted { margin-top: -.6rem; }
+.tabs { display: flex; gap: .25rem; border-bottom: 1px solid var(--line-strong); overflow-x: auto;
+  scrollbar-width: none; }
+.tabs a { display: inline-flex; align-items: center; justify-content: center; gap: .45rem; min-height: 2.75rem; margin-bottom: -1px;
+  padding: 0 .9rem; border-bottom: 3px solid transparent; border-radius: var(--radius-s) var(--radius-s) 0 0;
+  color: var(--ink-2); font-weight: 600; text-decoration: none; white-space: nowrap; }
+.tabs a:hover { background: var(--hover); color: var(--ink); }
+.tabs a.on { border-bottom-color: var(--accent); color: var(--accent); }
+.tabs a:focus-visible { outline-offset: -2px; }
+
+/* -------------------- 12 overview: the unread list and the weeks ahead */
+
+/* Threads that wait for an answer: who and when, the first words below. Each entry is
+   one link; several side by side where there is room. */
+.list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); gap: .6rem .75rem; }
+.list > p { grid-column: 1 / -1; margin: 0; }
+.entry { display: grid; grid-template-columns: minmax(0, auto) auto minmax(0, 1fr); align-items: baseline;
+  align-content: start;
+  gap: .1rem .5rem; min-width: 0; padding: .6rem .8rem .65rem; border: 1px solid var(--line);
+  border-radius: var(--radius-s); background: var(--subtle); color: var(--ink); text-decoration: none; }
+.entry:hover { border-color: var(--accent-line); background: var(--hover); }
+.entry .name { font-weight: 700; overflow-wrap: anywhere; }
+.entry .when { color: var(--muted); font-size: .78rem; text-align: right; white-space: nowrap; }
+.entry .text { grid-column: 1 / -1; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  line-clamp: 2; overflow: hidden; color: var(--ink-2); font-size: .88rem; }
+
+/* The next six weeks: a week a row, Monday first. A day stands for the night that
+   follows it. A night a confirmed stay sleeps here is filled; the stay begins in the
+   right half of its first day and ends in the left half of the day it leaves, so a day
+   on which one party leaves and the next arrives shows both, with a gap between. */
+.strip { display: grid; gap: 2px 0; max-width: 23rem; font-size: .8rem; font-variant-numeric: tabular-nums; }
+.week { display: grid; grid-template-columns: 2.3rem repeat(7, minmax(0, 1fr)); align-items: center; }
+.week.names { margin-bottom: .1rem; color: var(--muted); font-size: .68rem; font-weight: 600;
+  letter-spacing: .05em; text-align: center; text-transform: uppercase; }
+.month { color: var(--muted); font-size: .68rem; font-weight: 700; letter-spacing: .05em;
+  text-transform: uppercase; }
+.day { position: relative; z-index: 0; display: flex; align-items: center; justify-content: center;
+  height: 2rem; color: var(--ink-2); }
+.day::before, .day::after { content: ""; position: absolute; z-index: -1; top: 3px; bottom: 3px; }
+.day.night::before { left: 0; right: 0; background: var(--taken); }
+.day.arrival::before { left: 50%; right: 0; border-radius: 999px 0 0 999px; background: var(--taken); }
+.day.departure::after { left: 0; right: 50%; border-radius: 0 999px 999px 0; background: var(--taken); }
+.day.arrival.departure::before { left: calc(50% + 1.5px); }
+.day.arrival.departure::after { right: calc(50% + 1.5px); }
+.day.night { color: var(--ink); font-weight: 600; }
+.day.gone { color: var(--muted); font-weight: 400; }
+.day.gone::before, .day.gone::after { opacity: .75; }
+.day.today time { display: inline-flex; align-items: center; justify-content: center; min-width: 1.65rem;
+  height: 1.65rem; border-radius: 999px; box-shadow: inset 0 0 0 2px var(--accent); color: var(--accent);
+  font-weight: 700; }
+.legend { display: flex; flex-wrap: wrap; gap: .2rem .8rem; margin: .8rem 0 0; color: var(--muted);
+  font-size: .76rem; }
+.legend > span { display: inline-flex; align-items: center; gap: .35rem; white-space: nowrap; }
+.key { flex: none; width: 1rem; height: .7rem; }
+.key.night { background: var(--taken); }
+.key.arrival { width: .7rem; border-radius: 999px 0 0 999px; background: var(--taken); }
+.key.departure { width: .7rem; border-radius: 0 999px 999px 0; background: var(--taken); }
+.key.today { width: .8rem; height: .8rem; border-radius: 50%; box-shadow: inset 0 0 0 2px var(--accent); }
+
+/* ------------------------------------------------------------ 13 conversation */
+
+/* The guest on the left on sand, the host on the right on olive. */
+.msg { width: fit-content; max-width: min(40rem, 88%); margin: .65rem 0; padding: .55rem .9rem .7rem;
+  border: 1px solid var(--guest-line); border-radius: 16px 16px 16px 5px; background: var(--guest); }
+.msg.guest { margin-right: auto; }
+.msg.host, .msg.automatic { margin-left: auto; border-radius: 16px 16px 5px 16px; }
+.msg.host { background: var(--host); border-color: var(--host-line); }
+.msg.automatic { background: none; border: 1px dashed var(--line-strong); color: var(--ink-2); }
+/* What the platform says itself: one quiet line in the middle. */
+.msg.system { width: auto; max-width: 40rem; margin: 1.1rem auto; padding: 0; border: 0; background: none;
+  color: var(--muted); font-size: .82rem; text-align: center; }
+.msg.system .meta, .msg.system .body { display: inline; }
+.msg.system .meta::after { content: " \2014  "; }
+.msg.unconfirmed { border: 1px solid var(--warn-solid); }
+.msg .meta { margin-bottom: .15rem; color: var(--muted); font-size: .72rem; font-weight: 500; }
+.msg.host .meta, .msg.automatic .meta { text-align: right; }
+.msg .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg + :not(.msg) { margin-top: 1.25rem; padding-top: 1.1rem; border-top: 1px solid var(--line); }
+
+/* What came with a message: one chip each, with a small sheet in front (a paper clip
+   where the browser can show the icons, see 16). */
+.attached { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
+.attached.missed { color: var(--warn); }
+.msg .attached { display: flex; align-items: flex-start; gap: .3rem .45rem; width: fit-content; max-width: 100%;
+  margin-top: .45rem; padding: .25rem .65rem .25rem .55rem; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--surface); line-height: 1.45; }
+.msg .attached::before { content: ""; flex: none; width: .62rem; height: .78rem; margin-top: .18rem;
+  border: 1.5px solid currentColor; border-radius: 2px; opacity: .8; }
+.msg .attached.missed { background: var(--warn-bg); border-color: var(--warn-line); }
+.msg .attached.missed::before { height: .62rem; margin-top: .25rem; border-radius: 50%; }
+p.attached { max-width: 74ch; margin: 1rem 0 0; font-size: .86rem; }
+
+/* A reply that is not sent yet: where it will stand, as a host message with a dashed edge. */
+pre.preview { width: fit-content; max-width: min(40rem, 88%); margin: 0 0 1rem auto; padding: .7rem .95rem .8rem;
+  border: 1.5px dashed var(--field-line); border-radius: 16px 16px 5px 16px; background: var(--host);
+  font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.draft .row { justify-content: flex-end; }
+
+.past { max-width: 50rem; margin: 1rem 0; padding: .1rem 0 .1rem 1rem; border-left: 3px solid var(--accent-line); }
+.past .meta { color: var(--muted); font-size: .76rem; }
+.past .asked { margin: .15rem 0; font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
+.past .answered { margin-bottom: .3rem; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.past > a { font-size: .86rem; }
+.note { max-width: 50rem; margin: .3rem 0 1rem; padding: .6rem .9rem; border-left: 3px solid var(--line-strong);
+  border-radius: 0 var(--radius-s) var(--radius-s) 0; background: var(--subtle); font-size: .9rem;
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* --------------------------------------------------------------- 14 documents */
+
+.thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr)); gap: .85rem; }
+.thumbs a { display: block; min-width: 0; padding: .55rem .7rem .65rem; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--subtle); color: var(--ink-2); font-size: .78rem; line-height: 1.4;
+  text-decoration: none; overflow: hidden; overflow-wrap: anywhere; }
+.thumbs a:hover { border-color: var(--accent-line); color: var(--accent); }
+/* The whole picture is shown, not a cut of it: a passport page has its text at the edges. */
+.thumbs img { display: block; width: calc(100% + 1.4rem); max-width: none; height: auto; aspect-ratio: 3 / 2;
+  margin: -.55rem -.7rem .55rem; object-fit: contain; background: var(--chip);
+  border-bottom: 1px solid var(--line); }
+/* A document that cannot be shown as a picture (a PDF) gets a drawn sheet in its place. */
+.thumbs a:not(:has(img))::before { content: ""; display: block; width: calc(100% + 1.4rem); aspect-ratio: 3 / 2;
+  margin: -.55rem -.7rem .55rem; border-bottom: 1px solid var(--line);
+  background:
+    linear-gradient(var(--sheet-line), var(--sheet-line)) 50% 36% / 14% 2px no-repeat,
+    linear-gradient(var(--sheet-line), var(--sheet-line)) 50% 48% / 14% 2px no-repeat,
+    linear-gradient(var(--sheet-line), var(--sheet-line)) 50% 60% / 14% 2px no-repeat,
+    linear-gradient(var(--sheet), var(--sheet)) 50% 50% / 26% 64% no-repeat,
+    var(--chip); }
+
+/* ------------------------------------------------------------------- 15 login */
+
+/* A page without the frame (the login, a problem before it): its content in the middle. */
+body.bare { display: grid; min-height: 100vh; min-height: 100dvh; }
+body.bare main { align-self: center; max-width: 34rem; padding-top: 2rem; padding-bottom: 12vh; }
+.login { max-width: 23rem; margin: 0 auto; padding: 2.25rem 1.75rem 1.75rem; overflow: visible;
+  box-shadow: var(--shadow), var(--glow); }
+.login h1 { position: relative; margin-bottom: 1.5rem; padding-top: 4.1rem; font-size: 1.7rem; text-align: center; }
+.login h1::before { position: absolute; left: 50%; top: 0; width: 3.2rem; height: 3.2rem; margin-left: -1.6rem;
+  border-radius: 14px; }
+.login h1::after { left: 50%; top: .75rem; width: 1.7rem; height: 1.7rem; margin: 0 0 0 -.85rem; }
+.login input { width: 100%; margin-bottom: 1rem; }
+.login button { width: 100%; }
+
+/* ------------------------------------------------------------------- 16 icons
+   All icons are one picture, icons.svg: twenty squares side by side. An element shows
+   one of them as a mask filled with its text colour; `--i` says which: 0 house,
+   1 calendar, 2 speech bubble, 3 people, 4 sheet, 5 tag, 6 receipt, 7 chart, 8 export,
+   9 book, 10 plug, 11 sparkle, 12 ledger, 13 more, 14 key, 15 dot, 16 ok, 17 warning,
+   18 error, 19 paper clip. Where a browser cannot do that, nothing of this block
+   applies and the pages are the same without pictures. */
+@supports ((-webkit-mask-image: url("icons.svg")) or (mask-image: url("icons.svg"))) {
+  header.top nav a::before, .sheet a::before, .dock > a::before, .more > summary::after,
+  .brand::after, .login h1::after, .who::before, .tile::after, .msg .attached::before,
+  .places .btn::before, .tabs .count.guests::before, .tabs .count.documents::before {
+    content: ""; flex: none; width: 1.2rem; height: 1.2rem; background-color: currentColor;
+    -webkit-mask: url("icons.svg") no-repeat; mask: url("icons.svg") no-repeat;
+    -webkit-mask-size: calc(var(--n) * 100%) 100%; mask-size: calc(var(--n) * 100%) 100%;
+    -webkit-mask-position: calc(var(--i, 15) * 100% / (var(--n) - 1)) 0;
+    mask-position: calc(var(--i, 15) * 100% / (var(--n) - 1)) 0; }
+
+  /* the places (a place this list does not know gets a dot) */
+  nav a[href="/"]::before { --i: 0; }
+  nav a[href="/reservations"]::before { --i: 1; }
+  nav a[href="/messages"]::before { --i: 2; }
+  nav a[href="/guests"]::before { --i: 3; }
+  nav a[href="/documents"]::before { --i: 4; }
+  nav a[href="/prices"]::before { --i: 5; }
+  nav a[href="/invoices"]::before { --i: 6; }
+  nav a[href="/report"]::before { --i: 7; }
+  nav a[href="/exports"]::before { --i: 8; }
+  nav a[href="/knowledge"]::before { --i: 9; }
+  nav a[href="/backend"]::before { --i: 10; }
+  nav a[href="/cleaning"]::before { --i: 11; }
+  nav a[href="/ledger"]::before { --i: 12; }
+  .dock > a::before, .more > summary::after { width: 1.4rem; height: 1.4rem; }
+  .more > summary::after { --i: 13; order: -1; }
+
+  /* the name: a key on the accent tile */
+  .brand::after, .login h1::after { --i: 14; clip-path: none; background-color: var(--accent-ink); }
+  .brand::after { left: .32rem; width: 1.25rem; height: 1.25rem; margin-top: -.625rem; }
+  .login h1::after { top: .6rem; width: 2rem; height: 2rem; margin-left: -1rem; }
+  .who::before { --i: 10; width: 1rem; height: 1rem; }
+
+  /* a quiet picture in the corner of a tile */
+  .tile::after { position: absolute; right: .9rem; top: .9rem; width: 1.3rem; height: 1.3rem;
+    background-color: var(--line-strong); }
+  .tile.house::after { --i: 0; }
+  .tile.threads::after { --i: 2; }
+  .tile.stored::after { --i: 4; }
+  .tile.lost::after { --i: 19; }
+  .tile.waiting::after { background-color: var(--warn-solid); }
+
+  /* attachments: a paper clip, a warning sign where one was missed */
+  .msg .attached::before { --i: 19; width: 1rem; height: 1rem; margin-top: .08rem; border: 0; border-radius: 0;
+    opacity: 1; }
+  .msg .attached.missed::before { --i: 17; height: 1rem; margin-top: .08rem; border-radius: 0; }
+
+  /* the three places of a stay, and the numbers on the tab of its guests and documents */
+  .places .btn::before { --i: 2; width: 1rem; height: 1rem; }
+  .places .btn.documents::before { --i: 4; }
+  .places .btn.guests::before { --i: 3; }
+  .tabs .count.guests::before { --i: 3; width: .85rem; height: .85rem; }
+  .tabs .count.documents::before { --i: 4; width: .85rem; height: .85rem; }
+
+  /* Where a table is tight, a button of a row is its picture and its number; the word
+     stays for a reader who does not see the page. */
+  @container (min-width: 61rem) and (max-width: 77.99rem) {
+    table.stays .places .label { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden;
+      clip-path: inset(50%); white-space: nowrap; }
+  }
+  @container (min-width: 38rem) and (max-width: 53.99rem) {
+    table.arrivals .places .label { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden;
+      clip-path: inset(50%); white-space: nowrap; }
+  }
+}
+
+/* ---------------------------------------------------------- 17 narrow screens */
+
+@media (max-width: 59.99rem) {
+  html { scroll-padding-bottom: calc(var(--dock) + 1rem); }
+}
+
+@media (max-width: 40rem) {
+  :root { --pad: 1rem; --control: 2.75rem; }
+  h1 { font-size: 1.5rem; }
+  h1 .muted { font-size: .92rem; }
+  /* 16 px in fields: a phone does not zoom in when one is touched. */
+  input, select, textarea { font-size: 1rem; }
+  .tiles { grid-template-columns: 1fr 1fr; gap: .75rem; }
+  .tile { padding: .8rem .95rem .85rem; }
+  .tile .n { font-size: 2rem; }
+  .msg { max-width: 92%; }
+  pre.preview { max-width: 92%; }
+  .thumbs { grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: .7rem; }
+  td button { min-height: 2.5rem; }
+  /* The two tabs share the width; the numbers of a tab go below its words where they
+     do not fit beside them. */
+  .tabs { gap: 0; }
+  .tabs a { flex: 1 1 0; flex-wrap: wrap; gap: .1rem .35rem; padding: .4rem .3rem; font-size: .86rem;
+    line-height: 1.25; text-align: center; white-space: normal; }
+  .facts { font-size: .86rem; }
+
+  /* Forms: fields share a line two by two; a button keeps its own width and stays on
+     the line of the last field where it fits. */
+  .row > div { flex: 1 1 8.5rem; }
+  .row > div > input:not([type="checkbox"]):not([type="radio"]), .row > div > select { width: 100%; }
+  /* Tick boxes get a line of their own, so that the field before them keeps its width. */
+  .row > div:has(> label > input[type="checkbox"]) { flex-basis: 100%; }
+  .row > div:has(> input[type="file"]) { flex-basis: 100%; }
+  input[type="number"] { width: 100%; }
+
+  /* Tables that stay tables: smaller and tighter, and a heading may take two lines, so
+     that more of them fits the width before they have to be moved sideways. */
+  table { font-size: .8125rem; }
+  th, td { padding-left: .4rem; padding-right: .4rem; }
+  th { white-space: normal; vertical-align: bottom; letter-spacing: .03em; }
+  td.wrap { min-width: 9rem; }
+
+  /* A link in running text is taller to hit (about 40 px) and nothing moves: the padding
+     of an inline box does not change its line. */
+  main :is(p, span, .meta) > a:not(.btn) { padding-block: .75rem; }
+  .msg .attached a { margin-block: -.65rem; padding-block: .65rem; }
+  /* A link in a table cell gets a taller hit area without moving anything. */
+  td a:not(.btn) { display: inline-block; margin: -.6rem 0; padding: .6rem 0; }
+}

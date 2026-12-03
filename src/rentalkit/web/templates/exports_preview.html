@@ -19,7 +19,7 @@
   {% if result.assumed %}<p class="flash warn">The origin of {{ result.assumed }} person(s) was assumed from the rest of their party or from the booking.</p>{% endif %}
   {% if result.problems %}
   <p class="flash warn">{{ result.problems | length }} reservation(s) are not ready and would be left out:</p>
-  <table>
+  <table class="fold">
     <thead><tr><th>Reservation</th><th>What is missing</th></tr></thead>
     <tbody>
     {% for key, problem in result.problems %}

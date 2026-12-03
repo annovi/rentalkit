@@ -57,10 +57,21 @@ def collect(
     what was cached for it earlier is left alone.
     """
     require(backend, "invoices", "reading invoice data")
-    records: list[InvoiceRecord] = []
     reservations = store.reservations(
         start=start, end=end, by=by, statuses=[ReservationStatus.confirmed], dedupe=False
     )
+    return read(backend, store, reservations)
+
+
+def read(
+    backend: RentalBackend, store: Store, reservations: list[Reservation]
+) -> list[InvoiceRecord]:
+    """Ask the platform for the invoice of each of these reservations and store the lines:
+    what `collect` does for a period, for the reservations the caller picked. One that
+    another channel manager listed is left out; one that cannot be read comes back with
+    `problem` set, and the others are still read."""
+    require(backend, "invoices", "reading invoice data")
+    records: list[InvoiceRecord] = []
     for reservation in reservations:
         if reservation.backend != backend.name:
             continue

@@ -7,23 +7,59 @@
 <title>{% block title %}rentalkit{% endblock %}</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
-<body>
+{# The places of the interface, in groups. A new page is added here once: the sidebar
+   (laptop) and the bar at the bottom with its "More" sheet (phone, tablet) are both made
+   from this list. `daily` names the places that sit in the bottom bar itself. The
+   stylesheet gives a place its icon by its address (see "icons" there). #}
+{% set places = [
+  ("Stays", [("/", "Overview"), ("/reservations", "Reservations"), ("/messages", "Messages"), ("/guests", "Guests"), ("/documents", "Documents")]),
+  ("Money", [("/prices", "Prices"), ("/invoices", "Invoices"), ("/ledger", "Ledger"), ("/cleaning", "Cleaning"), ("/report", "Report")]),
+  ("Tools", [("/exports", "Exports"), ("/knowledge", "Knowledge"), ("/backend", "Backend")]),
+] %}
+{% set daily = ["/", "/reservations", "/messages", "/guests"] %}
+{% macro place(href, label) %}<a href="{{ href }}"{% if path == href %} class="on" aria-current="page"{% elif href != "/" and path.startswith(href) %} class="on" aria-current="true"{% endif %}>{{ label }}</a>{% endmacro %}
+<body class="{{ 'framed' if user else 'bare' }}">
 {% if user %}
+{% set here = namespace(daily=false) %}
+{% for href in daily %}{% if path == href or (href != "/" and path.startswith(href)) %}{% set here.daily = true %}{% endif %}{% endfor %}
+<a class="skip" href="#main">Skip to the page</a>
 <header class="top">
   <a class="brand" href="/">rentalkit</a>
-  <nav>
-    {% for href, label in [("/", "Overview"), ("/reservations", "Reservations"), ("/messages", "Messages"), ("/guests", "Guests"), ("/exports", "Exports"), ("/knowledge", "Knowledge"), ("/report", "Report"), ("/prices", "Prices"), ("/documents", "Documents"), ("/invoices", "Invoices"), ("/backend", "Backend")] %}
-    <a href="{{ href }}" class="{{ 'on' if (path == href or (href != '/' and path.startswith(href))) else '' }}">{{ label }}</a>
+  <nav aria-label="Pages">
+    {% for title, links in places %}
+    <div class="nav-group">
+      <div class="nav-title">{{ title }}</div>
+      {% for href, label in links %}{{ place(href, label) }}
+      {% endfor %}
+    </div>
     {% endfor %}
   </nav>
-  <span class="who">{{ backend_name }}</span>
-  <form class="inline" method="post" action="/logout">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <button class="plain" type="submit">Log out</button>
-  </form>
+  <div class="account">
+    <span class="who" title="Backend">{{ backend_name }}</span>
+    <form class="inline" method="post" action="/logout">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="plain" type="submit">Log out</button>
+    </form>
+  </div>
 </header>
+<nav class="dock" aria-label="Pages">
+  {% for title, links in places %}{% for href, label in links if href in daily %}{{ place(href, label) }}
+  {% endfor %}{% endfor %}
+  <details class="more">
+    <summary{% if not here.daily %} class="on"{% endif %}>More</summary>
+    <div class="sheet">
+      {% for title, links in places %}
+      <div class="nav-group">
+        <div class="nav-title">{{ title }}</div>
+        {% for href, label in links if href not in daily %}{{ place(href, label) }}
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </div>
+  </details>
+</nav>
 {% endif %}
-<main>
+<main id="main">
 {% for item in flashes %}<p class="flash {{ item.kind }}">{{ item.text }}</p>{% endfor %}
 {% block content %}{% endblock %}
 </main>

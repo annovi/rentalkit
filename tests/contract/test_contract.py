@@ -126,6 +126,8 @@ def test_calendar_is_one_day_per_date_in_plain_euros(h: Harness, router) -> None
     assert days[0].price == Decimal("150") and days[0].min_stay == 2
     assert days[6].price == Decimal("180") and days[6].min_stay == 3
     assert days[0].available is True and days[6].available is False
+    # Why a night cannot be booked is said only where the platform says it.
+    assert days[0].reason is None and days[6].reason in (None, "reserved", "blocked")
 
 
 def test_set_prices_sends_the_right_dates_and_money_unit(h: Harness, router) -> None:
@@ -184,6 +186,7 @@ def test_unsupported_features_fail_clearly(h: Harness, router) -> None:
         "set_min_stay": lambda: backend.set_prices(
             [PriceRange(start=date(2027, 1, 1), end=date(2027, 1, 1), price=Decimal("100"),
                         min_stay=2)]),
+        "calendar_defaults": backend.calendar_defaults,
     }
     for capability, probe in probes.items():
         if getattr(caps, capability):

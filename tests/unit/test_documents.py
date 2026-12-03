@@ -18,6 +18,7 @@ from rentalkit.models import Attachment, Message, Sender
 from rentalkit.secrets import DOCUMENTS_KEY, MemorySecrets
 from rentalkit.services import documents, messages
 from rentalkit.services.documents import Vault, build_relpath, detect_type
+from rentalkit.store import AttachmentRow
 from tests.fakes import JPG, PNG, FakeBackend, make_reservation
 
 TODAY = date(2027, 3, 1)
@@ -225,7 +226,8 @@ def test_an_answer_that_is_not_a_file_is_not_stored_as_one(backend, store, vault
     result = run_sync(backend, store, vault)
     assert result.stored == 0 and result.missed == ["m1"] and store.documents() == []
     row = state(store)
-    assert row.status == "missed" and what in row.error and row.attempts == 1
+    # Two tries: the link the sync handed over, and the one of a new reading.
+    assert row.status == "missed" and what in row.error and row.attempts == 2
     assert list(vault.root.rglob("*.enc")) == []
 
 
@@ -247,7 +249,7 @@ def test_the_reason_stays_with_the_attachment(backend, store, vault) -> None:
     backend.threads["1"] = [message("m1", link("m1"))]
     run_sync(backend, store, vault)
     row = state(store)
-    assert (row.status, row.error, row.attempts) == ("missed", "expired", 1)
+    assert (row.status, row.error, row.attempts) == ("missed", "expired", 2)
     assert row.res_key == "HMSYNTH001" and row.updated_at is not None
 
 
@@ -256,14 +258,15 @@ def test_a_new_link_gets_a_missed_picture_tried_again(backend, store, vault) -> 
     backend.threads["1"] = [message("m1", link("m1", "https://files.example.invalid/old"))]
     assert run_sync(backend, store, vault).missed == ["m1"]
     assert run_sync(backend, store, vault).missed == ["m1"]
-    assert state(store).attempts == 2, "tried again at the later reading, same link or not"
+    # Each run asks twice: with the link it was handed, and with one of a new reading.
+    assert state(store).attempts == 4, "tried again at the later reading, same link or not"
 
     backend.threads["1"] = [message("m1", link("m1", "https://files.example.invalid/new"))]
     backend.blobs[("m1", 0)] = JPG
     result = run_sync(backend, store, vault)
     assert result.stored == 1 and result.missed == []
     row = state(store)
-    assert row.status == "stored" and row.attempts == 3 and row.document_id is not None
+    assert row.status == "stored" and row.attempts == 5 and row.document_id is not None
     assert row.url == "https://files.example.invalid/new", "asked for with the new link"
 
 
@@ -386,12 +389,75 @@ def test_a_waiting_picture_is_asked_for_with_a_link_handed_out_just_now(store, v
 
 def test_right_after_a_reading_nothing_is_read_twice(store, vault) -> None:
     backend = LinkBackend()
-    backend.threads["1"] = [message("m1", link("m1", NEW)), message("m2", link("m2", OLD))]
-    backend.served[NEW] = JPG
+    backend.threads["1"] = [message("m1", link("m1", NEW)), message("m2", link("m2", NEW + "2"))]
+    backend.served.update({NEW: JPG, NEW + "2": PNG})
     synced = messages.sync_messages(backend, store, today=TODAY)
     backend.readings.clear()
     result = documents.sync_documents(backend, store, vault, fresh=synced.fresh_attachments)
-    assert (result.stored, result.missed) == (1, ["m2"]) and backend.readings == []
+    assert (result.stored, result.missed) == (2, []) and backend.readings == []
+
+
+def test_a_link_the_caller_handed_over_that_is_refused_is_tried_with_one_new_reading(
+    store, vault
+) -> None:
+    """The caller may have read hundreds of conversations before the downloads began:
+    by then a link of its reading can simply be old."""
+    backend = LinkBackend()
+    backend.threads["1"] = [message("m1", link("m1", OLD)), message("m2", link("m2", OLD + "2"))]
+    synced = messages.sync_messages(backend, store, today=TODAY)
+    backend.readings.clear()
+    # A new reading hands out new links; the picture of the second message is gone.
+    backend.threads["1"] = [message("m1", link("m1", NEW)), message("m2", link("m2", NEW + "2"))]
+    backend.served[NEW] = JPG
+
+    result = documents.sync_documents(backend, store, vault, fresh=synced.fresh_attachments)
+    assert backend.readings == ["1"], "one new reading of the conversation, for both pictures"
+    assert (result.stored, result.missed, result.later, result.failed) == (1, ["m2"], 0, [])
+    first, second = state(store, "m1"), state(store, "m2")
+    assert (first.status, first.attempts, first.url) == ("stored", 2, NEW)
+    assert (second.status, second.attempts, second.error) == (
+        "missed", 2, "the link has expired"), "the link of the new reading is the answer"
+
+
+def test_a_refused_link_of_the_caller_waits_when_no_reading_is_left_in_the_run(
+    store, vault
+) -> None:
+    backend = LinkBackend()
+    backend.threads["1"] = [message("m1", link("m1", OLD))]
+    synced = messages.sync_messages(backend, store, today=TODAY)
+    backend.readings.clear()
+    backend.threads["1"] = [message("m1", link("m1", NEW))]
+    backend.served[NEW] = JPG
+
+    result = documents.sync_documents(backend, store, vault, fresh=synced.fresh_attachments,
+                                      relists=0)
+    assert backend.readings == [], "the run may read no conversation"
+    assert (result.later, result.missed, result.failed, result.stored) == (1, [], [], 0)
+    row = state(store)
+    assert (row.status, row.attempts, row.error) == ("pending", 1, "the link has expired"), \
+        "not missed yet: the reason is kept and the try is counted"
+
+    assert documents.sync_documents(backend, store, vault).stored == 1
+    assert backend.readings == ["1"] and state(store).attempts == 2
+
+
+def test_content_the_backend_delivered_itself_is_not_asked_for_again_when_it_is_no_file(
+    backend, store, vault
+) -> None:
+    """Only a link can be old. What came with the reading itself would come again."""
+    asked: list[str] = []
+    listing = backend.list_messages
+
+    def reading(reservation_id: str) -> list[Message]:
+        asked.append(reservation_id)
+        return listing(reservation_id)
+
+    backend.list_messages = reading  # type: ignore[method-assign]
+    backend.threads["1"] = [message("m1", Attachment(
+        backend="fake", message_id="m1", inline_data=b"<html>Please sign in</html>"))]
+    result = run_sync(backend, store, vault)
+    assert asked == ["1"] and result.missed == ["m1"]
+    assert (state(store).status, state(store).attempts) == ("missed", 1)
 
 
 def test_only_so_many_conversations_are_read_again_in_one_run(store, vault) -> None:
@@ -551,15 +617,210 @@ def test_two_pictures_that_shared_one_id_are_both_there_afterwards(backend, stor
 
     backend.threads["1"] = [renamed("mlegacy", JPG), renamed("mlegacy-2", PNG)]
     result = run_sync(backend, store, vault)
-    assert (result.stored, result.duplicates, result.missed) == (1, 1, [])
+    assert (result.stored, result.duplicates, result.missed) == (1, 0, []), \
+        "the picture stored before is this message's own: it is no second copy"
     assert [m.id for m in store.thread("HMSYNTH001")] == ["mlegacy", "mlegacy-2"]
     rows = {row.message_id: row for row in store.thread_attachments("HMSYNTH001")}
     by_content = {doc.sha256: doc.id for doc in store.documents()}
     assert len(by_content) == 2, "both pictures are stored now"
     assert rows["mlegacy-2"].document_id != rows["mlegacy"].document_id
-    assert {rows["mlegacy"].status, rows["mlegacy-2"].status} == {"stored", "duplicate"}
+    assert (rows["mlegacy"].status, rows["mlegacy-2"].status) == ("stored", "stored")
     assert vault.read(store.document(rows["mlegacy"].document_id).path) == JPG
     assert vault.read(store.document(rows["mlegacy-2"].document_id).path) == PNG
+    listed = {doc.message_id: vault.read(doc.path) for doc in store.documents()}
+    assert listed == {"mlegacy": JPG, "mlegacy-2": PNG}, \
+        "each document is listed under the message that carried it"
+
+
+def with_ids_of_the_booking_site(backend: FakeBackend) -> None:
+    """Two pictures sent in the same second had ids made up here ("mhash", "mhash-2").
+    Now the booking site's ids arrive, and the conversation names what each message was
+    known as: an id that stood for several, so the pictures are looked at again."""
+    backend.threads["1"] = [
+        message(new, link(new)).model_copy(
+            update={"previous_ids": ["hash", old], "previous_shared": True})
+        for new, old in (("airbnb-9001", "mhash"), ("airbnb-9002", "mhash-2"))]
+
+
+def stored_twins(backend: FakeBackend, store, vault) -> dict[str, int]:
+    """Both pictures are stored, each as a document of its own. Returns the document of
+    each message, by the id the booking site gives the message later."""
+    backend.threads["1"] = [message("mhash", link("mhash")), message("mhash-2", link("mhash-2"))]
+    backend.blobs.update({("mhash", 0): PNG, ("mhash-2", 0): JPG})
+    assert run_sync(backend, store, vault).stored == 2
+    ids = {doc.message_id: doc.id for doc in store.documents()}
+    return {"airbnb-9001": ids["mhash"], "airbnb-9002": ids["mhash-2"]}
+
+
+def test_a_stored_picture_that_is_looked_at_again_is_not_missed_when_its_link_is_refused(
+    backend, store, vault
+) -> None:
+    """The pictures are on file. Looking at them again needs a download, and by then the
+    platform refuses the links for good. Given up, such a picture is what it was before:
+    stored, as the document that is still listed under its message. Reported as missed,
+    the owner would be sent to fetch by hand what is on file."""
+    on_file = stored_twins(backend, store, vault)
+    with_ids_of_the_booking_site(backend)
+    backend.blobs.clear()  # every link is refused from now on
+    for tries in (2, 4):
+        result = run_sync(backend, store, vault)
+        assert sorted(result.missed) == ["airbnb-9001", "airbnb-9002"], \
+            "not given up yet: a later download can still say which picture is which"
+        assert {row.attempts for row in store.thread_attachments("HMSYNTH001")} == {tries}
+
+    result = run_sync(backend, store, vault)  # the last of the tries a refused link gets
+    assert (result.stored, result.duplicates, result.missed, result.failed) == (0, 0, [], [])
+    rows = {row.message_id: row for row in store.thread_attachments("HMSYNTH001")}
+    assert {key: (row.status, row.document_id, row.error) for key, row in rows.items()} == {
+        "airbnb-9001": ("stored", on_file["airbnb-9001"], None),
+        "airbnb-9002": ("stored", on_file["airbnb-9002"], None)}
+    assert documents.describe(rows["airbnb-9001"]) == (
+        f"stored as document {on_file['airbnb-9001']}")
+    assert {doc.message_id: vault.read(doc.path) for doc in store.documents()} == {
+        "airbnb-9001": PNG, "airbnb-9002": JPG}, "the files were not touched"
+    assert run_sync(backend, store, vault).missed == [], "and it stays that way"
+
+
+def test_a_stored_picture_that_is_looked_at_again_is_not_missed_when_the_download_fails(
+    backend, store, vault, monkeypatch
+) -> None:
+    """The same when the download fails in another way, try after try."""
+    on_file = stored_twins(backend, store, vault)
+    with_ids_of_the_booking_site(backend)
+
+    def broken(attachment: Attachment) -> bytes:
+        raise BackendError(f"attachment download failed with HTTP 500 (message "
+                           f"{attachment.message_id})")
+
+    monkeypatch.setattr(backend, "fetch_attachment", broken)
+    for _ in range(documents.MAX_ATTEMPTS - 1):
+        result = run_sync(backend, store, vault)
+        assert sorted(result.failed) == ["airbnb-9001", "airbnb-9002"] and result.missed == []
+    result = run_sync(backend, store, vault)
+    assert (result.failed, result.missed) == ([], [])
+    assert {row.message_id: (row.status, row.document_id)
+            for row in store.thread_attachments("HMSYNTH001")} == {
+        "airbnb-9001": ("stored", on_file["airbnb-9001"]),
+        "airbnb-9002": ("stored", on_file["airbnb-9002"])}
+
+
+def test_of_two_pictures_that_shared_one_id_only_the_one_on_file_is_stored_when_given_up(
+    backend, store, vault
+) -> None:
+    """An earlier version kept one of two pictures under an id that stood for both. The
+    links are refused for good when they are looked at again: one document is on file,
+    so one picture is stored and the other is missed, which is true."""
+    backend.threads["1"] = [message("legacy", link("legacy"))]
+    backend.blobs[("legacy", 0)] = PNG
+    assert run_sync(backend, store, vault).stored == 1
+    (doc,) = store.documents()
+    backend.threads["1"] = [
+        message(id_, link(id_)).model_copy(
+            update={"previous_ids": ["legacy"], "previous_shared": True})
+        for id_ in ("mlegacy", "mlegacy-2")]
+    backend.blobs.clear()
+    for _ in range(3):
+        result = run_sync(backend, store, vault)
+    assert result.missed == ["mlegacy-2"]
+    assert {row.message_id: (row.status, row.document_id)
+            for row in store.thread_attachments("HMSYNTH001")} == {
+        "mlegacy": ("stored", doc.id), "mlegacy-2": ("missed", None)}
+
+
+@pytest.mark.parametrize("copy", ["sent for a later stay", "added by hand for a later stay"])
+def test_a_copy_for_another_stay_does_not_keep_a_document_from_its_own_message(
+    backend, store, vault, copy
+) -> None:
+    """As above, and the same file is also on record for a later stay: a message of that
+    stay carried it again, or the owner handed it in for it. Such a copy does not hold
+    the document as its own, so the message that carried it takes it over all the same.
+    Otherwise the document has copies only and is listed under the message that carried
+    the other picture, until the next start puts that right."""
+    later = make_reservation("2", "HMSYNTH002", arrival=date(2027, 6, 1),
+                             departure=date(2027, 6, 5))
+    backend.reservations.append(later)
+    backend.threads["1"] = [message("legacy", link("legacy"))]
+    backend.blobs[("legacy", 0)] = PNG
+    assert run_sync(backend, store, vault).stored == 1
+    (doc,) = store.documents()
+    if copy == "sent for a later stay":
+        backend.threads["2"] = [message("m2", link("m2"), reservation_id="2")]
+        backend.blobs[("m2", 0)] = PNG
+        assert run_sync(backend, store, vault).duplicates == 1
+    else:
+        assert documents.add_document(store, vault, later, PNG) == (doc, False)
+    (other,) = [row for row in store._db.execute(
+        "SELECT message_id, status, document_id FROM attachments WHERE res_key = 'HMSYNTH002'")]
+    assert (other["status"], other["document_id"]) == ("duplicate", doc.id)
+
+    def renamed(id_: str, content: bytes) -> Message:
+        backend.blobs[(id_, 0)] = content
+        return message(id_, link(id_)).model_copy(
+            update={"previous_ids": ["legacy"], "previous_shared": True})
+
+    backend.threads["1"] = [renamed("mlegacy", JPG), renamed("mlegacy-2", PNG)]
+    result = run_sync(backend, store, vault)
+    assert (result.stored, result.duplicates, result.missed) == (1, 0, []), \
+        "the picture stored before is this message's own: it is no second copy"
+    rows = {row.message_id: row for row in store.thread_attachments("HMSYNTH001")}
+    assert (rows["mlegacy"].status, rows["mlegacy-2"].status) == ("stored", "stored")
+    assert rows["mlegacy-2"].document_id == doc.id
+    listed = {found.message_id: vault.read(found.path) for found in store.documents()}
+    assert listed == {"mlegacy": JPG, "mlegacy-2": PNG}, \
+        "each document is listed under the message that carried it"
+    (other,) = [row for row in store._db.execute(
+        "SELECT status, document_id FROM attachments WHERE res_key = 'HMSYNTH002'")]
+    assert (other["status"], other["document_id"]) == ("duplicate", doc.id), \
+        "the copy of the later stay is still a copy"
+    store._settle_copies()  # what the next start does
+    assert store.audit_actions("documents.settle") == [], "nothing is left for it to repair"
+
+
+def test_a_file_added_by_hand_is_not_taken_for_the_picture_of_a_message(
+    backend, store, vault
+) -> None:
+    """The same file handed in by the owner and sent by the guest: the message's picture
+    is a second copy of it, as before, and the document stays the owner's."""
+    (reservation,) = backend.reservations
+    store.upsert_reservations([reservation])
+    mine, _ = documents.add_document(store, vault, reservation, PNG)
+    backend.threads["1"] = [message("m1", link("m1"))]
+    backend.blobs[("m1", 0)] = PNG
+    result = run_sync(backend, store, vault)
+    assert (result.stored, result.duplicates) == (0, 1)
+    row = state(store)
+    assert (row.status, row.document_id) == ("duplicate", mine.id)
+    (doc,) = store.documents()
+    assert (doc.backend, doc.message_id) == ("manual", mine.message_id)
+
+
+def test_only_an_attachment_of_the_same_backend_and_stay_claims_a_document(
+    backend, store, vault
+) -> None:
+    backend.threads["1"] = [message("m1", link("m1"))]
+    backend.blobs[("m1", 0)] = PNG
+    assert run_sync(backend, store, vault).stored == 1
+    (doc,) = store.documents()
+    # As after an update: the attachment the document was made from waits to be looked
+    # at again, so nothing points at the document.
+    store._db.execute("UPDATE attachments SET status = 'pending', document_id = NULL")
+    store._db.commit()
+
+    def row(message_id: str, *, source: str = "fake", key: str = "HMSYNTH001") -> AttachmentRow:
+        return AttachmentRow(backend=source, message_id=message_id, idx=1, res_key=key,
+                             name=None, mime_type=None, url=None, status="pending",
+                             document_id=None)
+
+    assert not store.claim_document(doc.id, row("m2", key="HMSYNTH002")), "another stay"
+    assert not store.claim_document(doc.id, row("m3", source="elsewhere")), "another backend"
+    assert store.document(doc.id).message_id == "m1"
+    assert store.claim_document(doc.id, row("m4"))
+    assert (store.document(doc.id).message_id, store.document(doc.id).idx) == ("m4", 1)
+
+    store._db.execute("UPDATE attachments SET status = 'stored', document_id = ?", (doc.id,))
+    store._db.commit()
+    assert not store.claim_document(doc.id, row("m5")), "an attachment points at it now"
+    assert store.document(doc.id).message_id == "m4"
 
 
 def test_what_was_missed_or_left_out_is_fetched_for_every_stay_on_request(store, vault) -> None:
