@@ -572,10 +572,11 @@ guest is registered and checked.
 Origins, for statistics: a guest counts under the nationality; a guest from
 `home_country` counts under the residence region you type (`--region`). When nobody is
 registered for a stay, the booking's country is used for everybody and the count is
-shown as assumed. When `home_country` is empty in the config, the *Guests* page and
-`guests list` use the country the installed export profiles are written for, if they
-agree on one, so they ask for the residence region the export will need; the export
-files do the same.
+shown as assumed. Only Beds24 gives a booking's country: with Hospitable and Smoobu
+such a stay is left out until a guest or a head count is registered. When
+`home_country` is empty in the config, the *Guests* page and `guests list` use the
+country the installed export profiles are written for, if they agree on one, so they
+ask for the residence region the export will need; the export files do the same.
 
 The guest register lives on the machine where it was typed. Make the export files on
 the machine that holds it, usually the always-on one.
@@ -650,7 +651,8 @@ Then, each time a file is due:
    `rentalkit guests list --month 2027-03` shows what is still missing. When nobody is
    registered for any arrival of the period, the check page says so. For a statistics
    file a head count is enough: *Guests* > the reservation > *Add a guest* > the
-   nationality and how many.
+   nationality and how many. `export run` names the command for it when such a file
+   leaves out a stay with nobody registered.
 2. **Write the file**: *Exports* > the profile > the month or the day > *Check* >
    *Download*, or:
 
@@ -984,9 +986,11 @@ Everything you own lives in `deploy/nas/data/`, which is `/data` in the containe
 | `house_info.md` | House information for the reply assistant. |
 
 Any command runs inside the container with `docker compose exec rentalkit rentalkit ...`,
-for example `... kb build --history 365` or `... assistant setup`. For a local model,
-`base_url` must be the address of the machine that runs the model server as seen from
-the container, not `127.0.0.1`.
+for example `... kb build --history 365` or `... assistant setup`. A command runs in
+`/data`, so a file it writes without a folder in its name, such as the file of
+`... export run`, lands in `deploy/nas/data/` on the host; an export file can also be
+downloaded from the *Exports* page. For a local model, `base_url` must be the address of
+the machine that runs the model server as seen from the container, not `127.0.0.1`.
 
 The container starts `rentalkit web serve` with the 20-minute sync and the days given
 above: 30 days back, two years ahead. To have it read other days, give the service in

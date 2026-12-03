@@ -696,8 +696,11 @@ def _guest_records(profile: Profile, stay: Stay, home: str, party: str,
     for index, entry in enumerate(people):
         guest = entry.guest
         number = f"guest {index + 1}"
-        if guest.anonymous:
+        if guest.anonymous and entry.erased:
             raise _Problem(f"{number}: the personal data was already erased")
+        if guest.anonymous:
+            # Never erased: somebody of whom only the origin was entered.
+            raise _Problem(f"{number} is a head count: this file needs the guest's own data")
         if profile.require_confirmed and not entry.confirmed:
             raise _Problem(f"{number} was read from a document and not reviewed yet")
         if len(people) == 1:
@@ -738,6 +741,10 @@ class ExportResult:
     # twice (a head count and a document read later), or a baby the booking does not
     # count was registered: the owner is told, and the stay is written all the same.
     more_than_booked: list[str] = field(default_factory=list)
+    # Reservations left out because nobody is registered for them. Looking at the guests
+    # of such a stay shows nothing: it needs somebody registered, and for a file by origin
+    # a head count is enough. The caller says so.
+    unregistered: list[str] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
@@ -876,6 +883,11 @@ def run_export(
                     rows = _guest_records(profile, stay, home_country, party, tables)
             except _Problem as exc:
                 result.problems.append((key, str(exc)))
+                # With nobody registered, a file by origin still takes the country of the
+                # booking: such a stay is left out for want of a guest only when that
+                # gave a problem, and otherwise for something in its record.
+                if not stay.entries and (profile.records == "guest" or stay.problems):
+                    result.unregistered.append(key)
                 continue
             records.extend(rows)
             result.included.append(key)

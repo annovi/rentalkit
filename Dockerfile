@@ -33,9 +33,17 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /install /usr/local
 COPY --from=build /opt/rentalkit /opt/rentalkit
+# A command writes a file it was given no path for (`rentalkit export run`) into the folder
+# it runs in. That is the data folder: the host sees it, and the rest of the filesystem is
+# read-only. It is created for the user below, so that it can be written also when Docker
+# makes the volume by itself.
+RUN mkdir -p /data && chown 1000:1000 /data
 USER 1000:1000
+WORKDIR /data
 VOLUME /data
 EXPOSE 8765
+# -I: commands run in /data, and a plain `python -c` would look there first for the
+# modules it imports. The data folder is for data.
 HEALTHCHECK --interval=60s --timeout=5s --start-period=30s --retries=3 \
-  CMD ["python", "-c", "import urllib.request as u, sys; sys.exit(0 if u.urlopen('http://127.0.0.1:8765/healthz', timeout=3).status == 200 else 1)"]
+  CMD ["python", "-I", "-c", "import urllib.request as u, sys; sys.exit(0 if u.urlopen('http://127.0.0.1:8765/healthz', timeout=3).status == 200 else 1)"]
 CMD ["rentalkit", "web", "serve", "--host", "0.0.0.0", "--port", "8765", "--sync-every", "20"]

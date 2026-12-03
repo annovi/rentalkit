@@ -81,7 +81,7 @@
 {% set g = entry.guest %}
 <div class="panel">
   <h2>Guest {{ loop.index }}{{ " · lead guest" if loop.first and stay.entries | length > 1 }}
-  {% if g.anonymous %}<span class="badge">personal data erased</span>
+  {% if g.anonymous %}<span class="badge">{{ "personal data erased" if entry.erased else "head count" }}</span>
   {% elif entry.confirmed %}<span class="badge yes">checked</span>
   {% else %}<span class="badge unread">read automatically: check it</span>{% endif %}</h2>
   <form method="post" action="/guests/{{ reservation.key }}/{{ entry.id }}/save">

@@ -6,6 +6,7 @@ import csv
 import functools
 import hashlib
 import logging
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -1077,8 +1078,13 @@ def guests_setup_reader() -> None:
     if _hashlib.sha256(response.content).hexdigest() != idscan.MRZ_MODEL_SHA256:
         raise RentalkitError("the downloaded file does not have the expected checksum; "
                              "nothing was installed")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(response.content)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(response.content)
+    except OSError as exc:
+        raise RentalkitError(
+            f"cannot write {target}: {exc.strerror or type(exc).__name__}. Set "
+            "`ocr_data_dir` in the configuration to a folder you may write to.") from exc
     out.print(f"[green]Installed {target}[/green]")
     missing = idscan.availability()
     if missing:
@@ -1128,7 +1134,8 @@ def guests_show(reservation: str = typer.Argument(..., help="Backend id or Airbn
         issued = " ".join(filter(None, [g.document_place, g.document_country]))
         state = "reviewed" if entry.confirmed else "read automatically: check"
         if g.anonymous:
-            state = "personal data erased"
+            # Without personal data: the purge emptied it, or it never held any.
+            state = "personal data erased" if entry.erased else "head count"
         table.add_row(str(entry.id), escape(g.surname), escape(g.given_names), g.sex,
                       g.birth_date.isoformat() if g.birth_date else "", escape(born),
                       f"{g.nationality} {country_name(g.nationality)}" if g.nationality else "",
@@ -1247,6 +1254,25 @@ NO_PROFILE_HELP = (
     "with `rentalkit export install <folder or zip>`; you only write a profile yourself "
     "for a file format nobody has described yet (README, \"Export files\")."
 )
+# What a command adds when the file it was to write could not be written.
+WRITE_ELSEWHERE = ("Give --out <path>: a file in a folder that is there and that you may "
+                   "write to.")
+
+
+def _cannot_write(target: Path, exc: OSError) -> RentalkitError:
+    """One line for a file given with --out that could not be written: the system's own
+    reason, without the path it repeats."""
+    return RentalkitError(
+        f"cannot write {target}: {exc.strerror or type(exc).__name__}. {WRITE_ELSEWHERE}")
+
+
+def _write_private(target: Path, text: str) -> None:
+    """Write a file that only its owner can read, from the first byte on: one made with
+    the usual rights and closed afterwards could be read in between."""
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(target, 0o600)  # a file that was there before keeps its rights otherwise
 
 
 def _print_todo(todo: dict[str, list[str]]) -> None:
@@ -1260,6 +1286,26 @@ def _print_not_usable(problems: list[str]) -> None:
     """Files in the exports folder that are not a usable profile, one line each."""
     for problem in problems:
         out.print(f"[yellow]not usable:[/yellow] {escape(problem)}", soft_wrap=True)
+
+
+def _not_ready(result: exports.ExportResult, home: str) -> str:
+    """What `export run` says when it leaves stays out and so writes no file.
+
+    `guests show` is where to look at the guests a stay has. For a stay with nobody
+    registered it shows an empty table, so when the file is a head count by origin the
+    line names the command that registers one. `home` is the country whose guests are
+    counted by their residence region.
+    """
+    total, nobody = len(result.problems), len(result.unregistered)
+    text = f"{total} reservation(s) are not ready, so no file was written. "
+    look = "(`rentalkit guests show <code>`) or pass --partial."
+    if result.profile.records != "origin" or not nobody:
+        return f"{text}Fix them {look}"
+    which = "it" if total == 1 else "them" if nobody == total else f"{nobody} of them"
+    region = f", with `--region` for guests from {home}" if home else ""
+    text += (f"Nobody is registered for {which}. A head count is enough for this file: "
+             f"`rentalkit guests add <code> --nationality XX --count N`{region}. ")
+    return text + ("Or pass --partial." if nobody == total else f"Fix the others {look}")
 
 
 @export_app.command("list")
@@ -1419,9 +1465,7 @@ def export_run(
         if running:
             out.print(f"[yellow]note:[/yellow] no month was given, so this looked at "
                       f"{result.period}, the month that is still running. {usual}")
-        raise RentalkitError(
-            f"{len(result.problems)} reservation(s) are not ready, so no file was written. "
-            "Fix them (`rentalkit guests show <code>`) or pass --partial.")
+        raise RentalkitError(_not_ready(result, profile.home_country or home))
     if not result.included:
         out.print(f"No arrivals to export for {result.period}: no file was written.")
         if running:
@@ -1431,7 +1475,13 @@ def export_run(
     try:
         target = exports.write_export(result, target, ctx.store).resolve()
     except OSError as exc:
-        raise RentalkitError(f"cannot write {target}: {exc}") from exc
+        # Without --out the file goes into the folder the command is run from, and that
+        # can be one nobody may write to (the top of a container): the line says so and
+        # names the option. The reason is the system's own, without the path it repeats.
+        where = " into the folder this command was run from" if out_file is None else ""
+        raise RentalkitError(
+            f"cannot write {target}{where}: {exc.strerror or type(exc).__name__}. "
+            f"{WRITE_ELSEWHERE}") from exc
     out.print(f"Wrote {result.records} record(s) for {len(result.included)} reservation(s) "
               f"to {escape(str(target))}.", soft_wrap=True)
     if running:
@@ -1561,8 +1611,10 @@ def kb_topics(
     kb, vectors = _knowledge(ctx)
     topics = kb.topics(vectors=vectors, min_count=min_count)
     if out_file is not None:
-        out_file.write_text(knowledge.topics_markdown(topics, limit), encoding="utf-8")
-        out_file.chmod(0o600)
+        try:
+            _write_private(out_file, knowledge.topics_markdown(topics, limit))
+        except OSError as exc:
+            raise _cannot_write(out_file, exc) from exc
         out.print(f"Wrote {min(limit, len(topics))} topic(s) to {out_file}. It holds text "
                   "from guest conversations: remove names before you reuse it.")
         return
@@ -1709,17 +1761,22 @@ def invoices_export(
     start, end = _day(from_, "--from"), _day(to, "--to")
     assert start and end
     records = invoices.collect(ctx.backend(), ctx.store, start, end, by=by)
-    if as_json:
-        text = invoices.to_json(records)
-        if out_file:
-            out_file.write_text(text + "\n", encoding="utf-8")
+    try:
+        if as_json:
+            text = invoices.to_json(records)
+            if out_file:
+                out_file.write_text(text + "\n", encoding="utf-8")
+            else:
+                sys.stdout.write(text + "\n")
+        elif out_file:
+            with out_file.open("w", encoding="utf-8", newline="") as handle:
+                invoices.write_csv(records, handle)
         else:
-            sys.stdout.write(text + "\n")
-    elif out_file:
-        with out_file.open("w", encoding="utf-8", newline="") as handle:
-            invoices.write_csv(records, handle)
-    else:
-        invoices.write_csv(records, sys.stdout)
+            invoices.write_csv(records, sys.stdout)
+    except OSError as exc:
+        if not out_file:
+            raise  # the standard output went away: nothing a line could add
+        raise _cannot_write(out_file, exc) from exc
     if out_file:
         out.print(f"Wrote {len(records)} reservation(s) to {out_file}.")
 

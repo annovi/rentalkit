@@ -1376,10 +1376,11 @@ class Store:
         self._db.commit()
         return int(cur.lastrowid or 0)
 
-    def audit_actions(self, action: str, limit: int = 1000) -> list[dict[str, Any]]:
-        """The newest records of one action, newest first."""
+    def audit_actions(self, action: str, limit: int | None = 1000) -> list[dict[str, Any]]:
+        """The newest records of one action, newest first. `limit=None` gives all of them."""
         rows = self._db.execute(
-            "SELECT * FROM audit WHERE action = ? ORDER BY id DESC LIMIT ?", (action, limit)
+            "SELECT * FROM audit WHERE action = ? ORDER BY id DESC LIMIT ?",
+            (action, -1 if limit is None else limit),  # SQLite: below zero is "no limit"
         ).fetchall()
         return [
             {"id": row["id"], "ts": row["ts"], "backend": row["backend"],

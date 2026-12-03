@@ -47,6 +47,9 @@ class GuestEntry:
     confirmed: bool
     document_sha: str | None
     guest: Guest
+    # The purge emptied this entry. One without personal data that was never erased is
+    # a head count: somebody of whom only the origin was entered. `entries` sets it.
+    erased: bool = False
 
 
 @dataclass
@@ -93,9 +96,35 @@ def _sealed(vault: Vault, guest: Guest) -> str:
     return vault.encrypt_text(guest.model_dump_json())
 
 
+PURGE_ACTION = "guests.purge"
+
+
+def erased_ids(store: Store) -> set[int]:
+    """The ids of the guests whose personal data a purge erased.
+
+    Nothing in an entry tells an erased guest from a head count: both are a nationality
+    and perhaps a region. The audit log does. Every purge leaves a record with the ids
+    it emptied, and an id is given only once.
+    """
+    ids: set[int] = set()
+    for record in store.audit_actions(PURGE_ACTION, limit=None):
+        detail = record["detail"]
+        found = detail.get("guest_ids") if isinstance(detail, dict) else None
+        if isinstance(found, list):
+            ids.update(item for item in found if isinstance(item, int))
+    return ids
+
+
 def entries(store: Store, vault: Vault, res_key: str) -> list[GuestEntry]:
     """The guests of one reservation; the first is the lead guest."""
-    return [_entry(vault, row) for row in store.guests(res_key)]
+    found = [_entry(vault, row) for row in store.guests(res_key)]
+    # Only an entry without personal data can be an erased one, so the audit log is
+    # read only when there is such an entry.
+    if any(entry.guest.anonymous for entry in found):
+        erased = erased_ids(store)
+        for entry in found:
+            entry.erased = entry.guest.anonymous and entry.id in erased
+    return found
 
 
 def _owned(store: Store, res_key: str, guest_id: int) -> GuestRow:
@@ -455,19 +484,26 @@ def purge(
         raise RentalkitError("--older-than must be at least 1 day")
     cutoff = today - timedelta(days=older_than_days)
     old: list[GuestEntry] = []
-    for row in store.guests():
-        reservation = store.find_reservation(row.res_key)
-        ended = reservation.departure if reservation else row.updated_at.date()
-        if ended >= cutoff:
-            continue
-        entry = _entry(vault, row)
-        if entry.guest.anonymous:
-            continue
-        old.append(entry)
-        if apply:
-            store.update_guest(row.id, data=_sealed(vault, entry.guest.statistics_only()),
-                               confirmed=row.confirmed, clear_links=True)
-    if apply and old:
-        store.audit("", "guests.purge",
-                    {"older_than_days": older_than_days, "guest_ids": [e.id for e in old]})
+    emptied: list[int] = []
+    try:
+        for row in store.guests():
+            reservation = store.find_reservation(row.res_key)
+            ended = reservation.departure if reservation else row.updated_at.date()
+            if ended >= cutoff:
+                continue
+            entry = _entry(vault, row)
+            if entry.guest.anonymous:
+                continue
+            old.append(entry)
+            if apply:
+                store.update_guest(row.id, data=_sealed(vault, entry.guest.statistics_only()),
+                                   confirmed=row.confirmed, clear_links=True)
+                emptied.append(row.id)
+    finally:
+        # The ids are also how an erased guest is told from a head count (`erased_ids`),
+        # so they are noted even when the run stopped at an entry it could not read:
+        # the guests before it are erased all the same.
+        if emptied:
+            store.audit("", PURGE_ACTION,
+                        {"older_than_days": older_than_days, "guest_ids": emptied})
     return old
