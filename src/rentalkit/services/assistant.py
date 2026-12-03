@@ -150,7 +150,10 @@ def build_prompt(
     for message in spoken[-MAX_THREAD_MESSAGES:]:
         stamp = (message.sent_at.astimezone(tz).strftime("%Y-%m-%d %H:%M")
                  if message.sent_at else "time unknown")
-        parts.append(f"[{stamp}] {message.sender.value}: {_data(message.body)}")
+        who = ("host (sent automatically)" if message.sender is Sender.automatic
+               else "host (this reply may not have reached the guest)" if message.unconfirmed
+               else message.sender.value)
+        parts.append(f"[{stamp}] {who}: {_data(message.body)}")
     parts += ["</conversation>", "", "Write the host's reply to the guest's latest message."]
     return system, "\n".join(parts)
 

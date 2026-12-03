@@ -6,24 +6,130 @@ strings, which can hold guest data.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import socket
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from .. import __version__
-from ..errors import AuthError, BackendError, RateLimitError
+from ..errors import (
+    AttachmentTooLargeError,
+    AttachmentUnavailableError,
+    AuthError,
+    BackendError,
+    RateLimitError,
+    WriteError,
+)
 from ..models import RateLimitInfo
 
 log = logging.getLogger("rentalkit.http")
+
+# How the text of a rejected credential ends. An adapter that goes on to say where a
+# new one is made takes this sentence off, so that the remedy is named once.
+STORE_NEW = "Store new ones with `rentalkit auth setup`."
+
+# Network errors that mean the request did not leave this machine.
+_NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
+               httpx.UnsupportedProtocol)
 
 REDACTED_HEADERS = frozenset(
     {"token", "refreshtoken", "code", "authorization", "x-api-key", "x-signature", "api-key",
      "cookie", "set-cookie"}
 )
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+MAX_DOWNLOAD_REDIRECTS = 5
+# Some file servers refuse a client that does not look like a browser or says nothing
+# about what it accepts.
+DOWNLOAD_HEADERS = {
+    "User-Agent": f"Mozilla/5.0 (compatible; rentalkit/{__version__})",
+    "Accept": "image/*,application/pdf;q=0.9,*/*;q=0.8",
+}
+_PRIVATE_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home", ".home.arpa")
+
+
+@dataclass(frozen=True)
+class Download:
+    """What an attachment link answered."""
+
+    status_code: int
+    content: bytes
+    content_type: str = ""
+    host: str = ""  # the host that finally answered, after redirects
+
+
+def resolve_host(host: str) -> list[str]:
+    """The addresses a host name leads to, as this machine's resolver gives them; none
+    when the name cannot be looked up. A function of its own so that the tests can put
+    their own answers in its place: no test asks a real name server."""
+    try:
+        found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return []
+    return [str(entry[4][0]) for entry in found]
+
+
+def _public(address: str) -> bool:
+    """Whether this is an address of the public internet. One that cannot be read is
+    taken not to be."""
+    try:
+        return ipaddress.ip_address(address.split("%", 1)[0]).is_global
+    except ValueError:
+        return False
+
+
+def _odd_spelling(host: str) -> bool:
+    """Whether the system would read this host as an address although it is not written
+    as four numbers: `127.1`, `0x7f.0.0.1` and the like, which no file server is given
+    as, and which is how an address of the own network gets past a check of the name."""
+    try:
+        socket.inet_aton(host)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def unsafe_link(url: str) -> str | None:
+    """Why an attachment link must not be fetched, or None.
+
+    The address arrives inside a conversation, so a stranger may have a say in it: only
+    public https addresses are followed, never one of the machine's own network. A host
+    given as a name is looked up, and refused when any address it leads to is not a
+    public one. A name that cannot be looked up is let through: the request then fails
+    by itself.
+
+    What this does not cover: the name is looked up again when the connection is made,
+    so a name server that gives a public address here and a private one a moment later
+    is not caught. The link must still be https, and the certificate of whatever answers
+    must be valid for the name.
+    """
+    private = "the link points to a private address"
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return "the link is not a valid address"
+    if parts.scheme != "https" or not host:
+        return "the link is not an https address"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is not None:
+        return None if address.is_global else private
+    if _odd_spelling(host):
+        return "the link gives its address in a short or hexadecimal form"
+    if host == "localhost" or "." not in host or host.endswith(_PRIVATE_SUFFIXES):
+        return private
+    if not all(_public(found) for found in resolve_host(host)):
+        return private
+    return None
 
 
 def redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -54,8 +160,12 @@ class ApiClient:
         sleep: Callable[[float], None] = time.sleep,
         rate_limit_parser: Callable[[httpx.Headers], RateLimitInfo | None] | None = None,
         retry_after: Callable[[httpx.Response], float | None] | None = None,
+        retry_statuses: frozenset[int] | None = None,
     ) -> None:
+        """`retry_statuses`: the answers to a read that mean "try again"; by default
+        every 5xx. A platform that reports a wrong request as a 500 names its own."""
         self.backend = backend
+        self._retry_statuses = retry_statuses
         self.rate_limit: RateLimitInfo | None = None
         self.last_headers: dict[str, str] = {}
         self._max_retries = max_retries
@@ -86,9 +196,15 @@ class ApiClient:
         params: Mapping[str, Any] | None = None,
         json: Any = None,
         headers: Mapping[str, str] | None = None,
+        patient: bool = True,
     ) -> httpx.Response:
-        """Send a request. 429 is always retried; 5xx and network errors only for GET,
-        because a repeated write could be applied twice."""
+        """Send a request. 429 is retried after a wait; 5xx and network errors only for
+        GET, because a repeated write could be applied twice.
+
+        With `patient=False` a 429 is handed back at once: for a limit that counts one
+        small thing (one conversation), where waiting would hold everything else up and
+        every new try counts against the same limit.
+        """
         method = method.upper()
         attempt = 0
         while True:
@@ -97,15 +213,26 @@ class ApiClient:
                 response = self._http.request(
                     method, path, params=params, json=json, headers=headers
                 )
-            except httpx.TransportError as exc:
+            except (httpx.TransportError, httpx.DecodingError) as exc:
+                # DecodingError: the answer came and could not be read (a body that says
+                # it is compressed and is not). For the caller that is an answer that
+                # was lost on the way.
                 if method == "GET" and attempt <= self._max_retries:
                     self._sleep(self._backoff(attempt))
                     continue
-                raise BackendError(
-                    f"network error talking to {self.backend} ({type(exc).__name__})"
+                problem = f"network error talking to {self.backend} ({type(exc).__name__})"
+                if method == "GET" or isinstance(exc, _NEVER_SENT):
+                    raise BackendError(problem) from exc
+                # A write whose answer was lost. It is not repeated here, and whoever
+                # reads the error must not repeat it blindly either.
+                raise WriteError(
+                    f"{problem}. The request had been sent and may have been carried out: "
+                    f"look on {self.backend} before you repeat it."
                 ) from exc
             self._note(response, method, path)
             if response.status_code == 429:
+                if not patient:
+                    return response
                 if attempt > self._max_retries:
                     raise RateLimitError(
                         f"{self.backend} is still rate limiting after {self._max_retries} retries"
@@ -115,10 +242,18 @@ class ApiClient:
                     wait = self._backoff(attempt)
                 self._sleep(min(max(wait, 1.0), self._max_wait))
                 continue
-            if response.status_code >= 500 and method == "GET" and attempt <= self._max_retries:
+            if (method == "GET" and attempt <= self._max_retries
+                    and self.tries_again(response.status_code)):
                 self._sleep(self._backoff(attempt))
                 continue
             return response
+
+    def tries_again(self, status: int) -> bool:
+        """Whether a reading answered with this status is taken for a fault that passes
+        and asked for again before it is given up."""
+        if self._retry_statuses is None:
+            return status >= 500
+        return status in self._retry_statuses
 
     def _note(self, response: httpx.Response, method: str, path: str) -> None:
         self.last_headers = dict(response.headers)
@@ -137,15 +272,38 @@ class ApiClient:
             )
 
     def decode(self, response: httpx.Response, what: str) -> Any:
-        """Turn a response into JSON, or raise a clean error."""
+        """Turn a response into JSON, or raise a clean error.
+
+        A refusal (4xx) is a plain error: the platform did not do what was asked. An
+        answer that leaves open what became of a write (the platform failed while it
+        handled it, or said yes in a way that cannot be read) is a WriteError.
+        """
         status = response.status_code
-        if status in (401, 403):
+        write = response.request.method != "GET"
+        # The platform's own words are kept: they tell a wrong token from, say, a token
+        # that may not be used from this address.
+        if status == 401:
             raise AuthError(
-                f"{self.backend} rejected the credentials (HTTP {status}) on {what}. "
-                "Check `rentalkit auth status`."
+                f"{self.backend} rejected the credentials (HTTP 401) on {what}"
+                f"{_error_text(response)}. Store new ones with `rentalkit auth setup`."
+            )
+        if status == 403:
+            # Not wrong credentials: the platform knows them and does not let them do this.
+            needed = ("A write needs credentials with write access: create them" if write
+                      else "Create credentials that may read this")
+            raise AuthError(
+                f"{self.backend} accepts the credentials but does not let them do this "
+                f"(HTTP 403 on {what}{_error_text(response)}). {needed} and store them "
+                "with `rentalkit auth setup`."
+            )
+        if status == 429:
+            raise BackendError(
+                f"{self.backend} takes no more requests of this kind for the moment "
+                f"(HTTP 429 on {what}{_error_text(response)}): try again in a minute"
             )
         if status >= 400:
-            raise BackendError(
+            failed = WriteError if write and status >= 500 else BackendError
+            raise failed(
                 f"{self.backend} API error: HTTP {status} on {what}{_error_text(response)}"
             )
         if not response.content:
@@ -153,7 +311,13 @@ class ApiClient:
         try:
             return response.json()
         except ValueError as exc:
-            raise BackendError(f"{self.backend} returned a non-JSON response on {what}") from exc
+            problem = f"{self.backend} returned a non-JSON response on {what}"
+            if not write:
+                raise BackendError(problem) from exc
+            raise WriteError(
+                f"{problem} (HTTP {status}). The request may have been carried out: look on "
+                f"{self.backend} before you repeat it."
+            ) from exc
 
     def call(
         self,
@@ -163,22 +327,49 @@ class ApiClient:
         params: Mapping[str, Any] | None = None,
         json: Any = None,
         headers: Mapping[str, str] | None = None,
+        patient: bool = True,
     ) -> Any:
-        response = self.request(method, path, params=params, json=json, headers=headers)
+        response = self.request(method, path, params=params, json=json, headers=headers,
+                                patient=patient)
         return self.decode(response, f"{method.upper()} {path.split('?', 1)[0]}")
 
-    def download(self, url: str, *, headers: Mapping[str, str] | None = None) -> httpx.Response:
-        """Fetch an absolute URL (attachment link) without this client's credentials."""
+    def download(self, url: str, *, headers: Mapping[str, str] | None = None) -> Download:
+        """Fetch an absolute URL (an attachment link) without this client's credentials.
+
+        `headers` go to the host of `url` only: they are dropped when the answer redirects
+        somewhere else. Reading stops at the size limit instead of after it.
+        """
+        first_host = (urlsplit(url).hostname or "").lower()
+        current = url
         try:
-            with httpx.Client(timeout=self._timeout, follow_redirects=True) as plain:
-                response = plain.get(url, headers=headers)
-        except httpx.TransportError as exc:
+            with httpx.Client(timeout=self._timeout, follow_redirects=False,
+                              headers=DOWNLOAD_HEADERS) as plain:
+                for _ in range(MAX_DOWNLOAD_REDIRECTS + 1):
+                    problem = unsafe_link(current)
+                    if problem:
+                        raise AttachmentUnavailableError(f"attachment not fetched: {problem}")
+                    host = (urlsplit(current).hostname or "").lower()
+                    extra = headers if host == first_host else None
+                    with plain.stream("GET", current, headers=extra) as response:
+                        location = response.headers.get("location")
+                        if response.status_code in (301, 302, 303, 307, 308) and location:
+                            current = urljoin(current, location)
+                            continue
+                        body = bytearray()
+                        for chunk in response.iter_bytes():
+                            body.extend(chunk)
+                            if len(body) > MAX_DOWNLOAD_BYTES:
+                                # Final: asking again would only read 50 MB once more.
+                                raise AttachmentTooLargeError(
+                                    "the file is larger than the 50 MB that are downloaded")
+                        return Download(
+                            status_code=response.status_code, content=bytes(body),
+                            content_type=response.headers.get("content-type", ""), host=host)
+        except (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError) as exc:
             raise BackendError(
                 f"network error downloading an attachment ({type(exc).__name__})"
             ) from exc
-        if len(response.content) > MAX_DOWNLOAD_BYTES:
-            raise BackendError("attachment is larger than the 50 MB limit")
-        return response
+        raise BackendError("too many redirects downloading an attachment")
 
 
 def _error_text(response: httpx.Response) -> str:
@@ -186,11 +377,19 @@ def _error_text(response: httpx.Response) -> str:
         body = response.json()
     except ValueError:
         return ""
-    if isinstance(body, dict):
-        for key in ("error", "detail", "message", "title"):
-            value = body.get(key)
-            if isinstance(value, str) and value:
-                return f" ({value[:200]})"
+    if not isinstance(body, dict):
+        return ""
+    # Validation answers name the fields that are wrong: {"errors": {"body": ["..."]}}.
+    errors = body.get("errors")
+    if isinstance(errors, dict):
+        found = [text for texts in errors.values() if isinstance(texts, list)
+                 for text in texts if isinstance(text, str) and text]
+        if found:
+            return f" ({'; '.join(found)[:200]})"
+    for key in ("error", "detail", "message", "reason_phrase", "title"):
+        value = body.get(key)
+        if isinstance(value, str) and value:
+            return f" ({value[:200]})"
     return ""
 
 
@@ -216,3 +415,33 @@ class Throttle:
             self._sleep(self._min - (now - last))
             now = self._clock()
         self._last[key] = now
+
+
+class Window:
+    """Client-side limit of `calls` calls in any `seconds` for calls that share a key.
+
+    Unlike `Throttle` it does not space the calls out: the first `calls` go through at
+    once, and only the one after them waits.
+    """
+
+    def __init__(
+        self,
+        calls: int,
+        seconds: float,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._calls = calls
+        self._seconds = seconds
+        self._sleep = sleep
+        self._clock = clock
+        self._seen: dict[str, deque[float]] = {}
+
+    def wait(self, key: str = "") -> None:
+        seen = self._seen.setdefault(key, deque(maxlen=self._calls))
+        now = self._clock()
+        if len(seen) == self._calls and now - seen[0] < self._seconds:
+            self._sleep(self._seconds - (now - seen[0]))
+            now = max(self._clock(), seen[0] + self._seconds)
+        seen.append(now)

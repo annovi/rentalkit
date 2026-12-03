@@ -28,6 +28,7 @@ from .models import DocumentType, Guest, Reservation, ReservationStatus, Sender
 from .secrets import ANTHROPIC_KEY, SecretStore, default_secrets
 from .services import (
     assistant,
+    diagnose,
     documents,
     exports,
     idscan,
@@ -41,7 +42,7 @@ from .services import (
 from .services import guests as guest_service
 from .services import sync as sync_service
 from .services.documents import Vault
-from .store import Store
+from .store import MAX_REFUSALS, Store
 
 app = typer.Typer(no_args_is_help=True, add_completion=False,
                   help="Short-term rental toolkit on top of a channel-manager API.")
@@ -115,14 +116,21 @@ class Ctx:
 
 
 @app.callback()
-def _main(verbose: bool = typer.Option(False, "--verbose", "-v", help="Debug logging.")) -> None:
+def _main(
+    verbose: bool = typer.Option(
+        False, "--verbose", "-v",
+        help="Also print rentalkit's own debug lines: each request to the platform's API "
+             "with its path and status, never a whole link or a token."),
+) -> None:
     logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.WARNING,
+        level=logging.WARNING,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         stream=sys.stderr,
     )
-    if not verbose:
-        logging.getLogger("httpx").setLevel(logging.WARNING)
+    # Only this package's loggers go to DEBUG. Other libraries stay at WARNING: at lower
+    # levels they log whole links (httpx), response headers (httpcore) and request
+    # bodies (the assistant's SDK), which must never be in a log.
+    logging.getLogger("rentalkit").setLevel(logging.DEBUG if verbose else logging.NOTSET)
 
 
 def _day(value: str | None, option: str) -> date | None:
@@ -135,7 +143,7 @@ def _day(value: str | None, option: str) -> date | None:
 
 
 def _money(value: Any) -> str:
-    return "" if value is None else f"{value:.2f}"
+    return prices.money(value)
 
 
 # --------------------------------------------------------------------------- auth
@@ -160,13 +168,16 @@ def auth_setup(
     for unit in target.list_units():
         table.add_row(unit.id, unit.property_id or "", escape(unit.name), unit.currency or "")
     out.print(table)
-    out.print(f"Copy the ids into the [{target.name}] section of {config_path()}.")
+    # The bracket is escaped: the console would take the section name for a style.
+    out.print(f"Copy the ids into the \\[{target.name}] section of "
+              f"{escape(str(config_path()))}.")
 
 
 @auth_app.command("status")
 @guarded
 def auth_status() -> None:
-    """Credential health and remaining rate-limit budget."""
+    """Whether the platform accepts the stored credential, with its scopes and the
+    budget left where the platform reports them."""
     ctx = Ctx()
     status = ctx.backend().check_auth()
     table = Table(show_header=False, title=f"{status.backend} credentials")
@@ -252,7 +263,7 @@ def _reservation_table(rows: list[Reservation], title: str) -> Table:
 @guarded
 def reservations_sync(
     from_: str = typer.Option(None, "--from", help="YYYY-MM-DD (default: 12 months back)."),
-    to: str = typer.Option(None, "--to", help="YYYY-MM-DD (default: 12 months ahead)."),
+    to: str = typer.Option(None, "--to", help="YYYY-MM-DD (default: 24 months ahead)."),
 ) -> None:
     """Pull reservations into the local cache."""
     ctx = Ctx()
@@ -390,7 +401,7 @@ def prices_push(
         max_price=ctx.config.prices.max_price,
     )
     backend = ctx.backend()
-    plan = prices.make_plan(backend, ctx.store, ranges)
+    plan = prices.make_plan(backend, ctx.store, ranges, today=ctx.config.today())
     _print_plan(plan)
     if not apply:
         out.print("[bold]Dry run:[/bold] nothing was changed. Re-run with --apply to push.")
@@ -404,10 +415,25 @@ def prices_push(
     if answer.strip() != "apply":
         out.print("Cancelled: nothing was changed.")
         raise typer.Exit(1)
-    audit_id = prices.apply_plan(backend, ctx.store, plan,
-                                 csv_sha256=hashlib.sha256(raw).hexdigest())
-    out.print(f"[green]Prices written and verified on every date.[/green] Audit record "
-              f"{audit_id}.")
+    settle = backend.capabilities().write_settle_seconds
+    if settle:
+        # Said before the wait, so that a silent minute is not taken for a hang.
+        out.print(f"Writing. {backend.name} applies a change in the background, so the "
+                  f"check after it can take up to {settle} s. Let it finish.")
+    done = prices.apply_plan(backend, ctx.store, plan,
+                             csv_sha256=hashlib.sha256(raw).hexdigest())
+    if done.verified:
+        out.print(f"[green]Prices written and verified on every date.[/green] Audit record "
+                  f"{done.audit_id}.")
+        return
+    low, high = plan.span
+    out.print(
+        f"[yellow]{backend.name} took the prices and applies them in the background.[/yellow] "
+        f"After {done.waited_seconds} s {len(done.unseen)} date(s) did not show the new "
+        f"values yet ({escape('; '.join(done.unseen[:3]))}"
+        f"{' ...' if len(done.unseen) > 3 else ''}). Nothing was refused: look again in a few "
+        f"minutes with `rentalkit prices show --from {low} --to {high}` before you write a "
+        f"second time. Audit record {done.audit_id}.")
 
 
 @prices_app.command("show")
@@ -432,6 +458,26 @@ def prices_show(
 
 # ----------------------------------------------------------------------- messages
 
+# Which conversations a sync reads: said the same way by every command that reads them.
+DAYS_HELP = "Read the conversations of the stays that have not ended before this many days ago."
+AHEAD_HELP = ("Read the conversations of the stays that do not begin after this many days "
+              "from now.")
+
+
+def _print_unread(result: messages.MessageSync) -> None:
+    """Say which conversations could not be read and why: ids and status codes only."""
+    if result.failed:
+        err.print(f"[yellow]warning:[/yellow] {len(result.failed)} conversation(s) could not "
+                  f"be read: {escape(result.failures())}. Nothing is lost: run the command "
+                  "again, or leave them to the next scheduled sync.", highlight=False)
+
+
+def _relists(result: messages.MessageSync) -> int:
+    """How many conversations the download step may read again after this reading. None
+    when the reading has just given up because the platform does not answer: each try
+    would cost minutes, and what waits for one of them waits for the next run."""
+    return 0 if result.gave_up else MANUAL_RELISTS
+
 
 def _stamp(ctx: Ctx, message: Any) -> str:
     if message.sent_at is None:
@@ -439,30 +485,141 @@ def _stamp(ctx: Ctx, message: Any) -> str:
     return message.sent_at.astimezone(ctx.config.tz).strftime("%Y-%m-%d %H:%M")
 
 
+# Conversations a command run by hand reads again to get links that still work. The
+# scheduled sync reads fewer (documents.MAX_RELISTS) and leaves the rest for its next run.
+MANUAL_RELISTS = 300
+
+
+def _print_earlier(result: documents.DocSync) -> None:
+    """What a run with --past did about the conversations an earlier version stored as
+    text: how many it read again, how many are left, and which could not be read."""
+    failed = result.earlier_failed
+    waiting = result.earlier_left - len(failed)
+    if result.earlier_read:
+        out.print(f"Read {result.earlier_read} earlier conversation(s) again to find their "
+                  "attachments.")
+        if waiting > 0:
+            out.print(f"{waiting} more {'is' if waiting == 1 else 'are'} still to be read: "
+                      "run `rentalkit docs sync --past` again.")
+    elif waiting > 0:
+        out.print(f"{waiting} earlier conversation(s) {'is' if waiting == 1 else 'are'} still "
+                  "to be read to find their attachments: run `rentalkit docs sync --past` "
+                  "again.")
+    if failed:
+        err.print(f"[yellow]warning:[/yellow] {len(failed)} earlier conversation(s) could not "
+                  f"be read this time: {escape(', '.join(failed))}. The next run of this "
+                  "command tries them again; `rentalkit docs sync --reservation <code>` reads "
+                  "one of them and says what the platform answers.")
+    if result.earlier_refused:
+        err.print(f"[yellow]warning:[/yellow] {escape(_put_aside(result.earlier_refused))}")
+
+
+def _put_aside(refused: dict[str, str], limit: int = 10) -> str:
+    """The sentence about conversations the platform refused more than once: they are no
+    longer asked for with the others, and this is what can still be done."""
+    shown = ", ".join(f"{key}: {answer}" for key, answer in list(refused.items())[:limit])
+    more = f" and {len(refused) - limit} more" if len(refused) > limit else ""
+    return (f"{len(refused)} conversation(s) are put aside: the platform refused "
+            f"{'it' if len(refused) == 1 else 'each of them'} {MAX_REFUSALS} "
+            f"times ({shown}{more}), so whatever pictures they hold cannot be fetched from "
+            "it. They are no longer counted among the ones still to be read. `rentalkit docs "
+            "sync --reservation <code>` asks for one again; a picture saved from the booking "
+            "platform is filed with `rentalkit docs add <code> <files>`.")
+
+
+def _never_read_hint(ctx: Ctx, backend_name: str) -> str | None:
+    """A sentence about ended stays whose conversation was never read, naming the
+    commands that read them; None when there is no such stay."""
+    stays = documents.never_read(ctx.store, backend_name, ctx.config.today())
+    if not stays:
+        return None
+    # The oldest comes first. A sync of this many days reaches back to its arrival.
+    days = max((ctx.config.today() - stays[0].arrival).days, 1)
+    codes = ", ".join(stay.key for stay in stays[:5]) + (", ..." if len(stays) > 5 else "")
+    return (f"{len(stays)} ended stay(s) have no message stored here: their conversations "
+            f"were never read ({codes}). `rentalkit messages sync --days {days}` reads the "
+            f"conversation of every stay of the last {days} days and downloads its pictures; "
+            "`rentalkit docs sync --reservation <code>` does it for one stay.")
+
+
+def _unknown_pictures(ctx: Ctx, found: diagnose.Report, key: str | None) -> list[str]:
+    """What the attachments check cannot count, in sentences that name the command for
+    it: a conversation that was never read, and stored conversations without a reading
+    on record (an earlier version kept no record of what older conversations announce)."""
+    refused = ctx.store.refused_threads(found.backend)
+    if key:
+        if key in refused:
+            return [f"The conversation of {key} is put aside: the platform refused it "
+                    f"{MAX_REFUSALS} times ({refused[key]}). `rentalkit docs "
+                    f"sync --reservation {key}` asks for it again; a picture saved from the "
+                    f"booking platform is filed with `rentalkit docs add {key} <files>`."]
+        if not found.messages and key not in ctx.store.read_threads(found.backend):
+            return [f"The conversation of {key} was never read here: `rentalkit docs sync "
+                    f"--reservation {key}` reads it and downloads its pictures."]
+        if found.unchecked:
+            return [f"The conversation of {key} has no reading on record (an earlier version "
+                    "stored older conversations as text only), so its attachments may not be "
+                    f"counted above: `rentalkit docs sync --reservation {key}` reads it again "
+                    "and downloads its pictures."]
+        return []
+    notes: list[str] = []
+    if found.unchecked:
+        notes.append(f"{found.unchecked} stored conversation(s) have no reading on record "
+                     "(an earlier version stored older conversations as text only), so their "
+                     "attachments may not be counted above: `rentalkit docs sync --past` reads "
+                     "them again and downloads the pictures.")
+    if refused:
+        notes.append(_put_aside(refused))
+    hint = _never_read_hint(ctx, found.backend)
+    return [*notes, hint] if hint else notes
+
+
+def _doc_ids(ids: list[int], limit: int = 20) -> str:
+    """The documents a line of the check is about: all the ids when they are few."""
+    shown = ", ".join(str(doc_id) for doc_id in ids[:limit])
+    more = f" and {len(ids) - limit} more" if len(ids) > limit else ""
+    return f"document{'s' if len(ids) > 1 else ''} {shown}{more}"
+
+
 def _print_doc_sync(result: documents.DocSync) -> None:
+    _print_earlier(result)
     out.print(f"Documents: {result.stored} stored, {result.duplicates} duplicate(s), "
               f"{len(result.failed)} failed (will retry).")
+    if result.discarded:
+        out.print(f"{result.discarded} file(s) stored earlier were not documents (the answer "
+                  "of a link that had expired): removed, and asked for again.")
+    if result.later:
+        out.print(f"{result.later} attachment(s) wait for the next run: their conversations "
+                  "were not read again in this one.")
     if result.missed:
-        err.print(f"[yellow]warning:[/yellow] {len(result.missed)} attachment(s) missed "
-                  f"(link expired). Message ids: {', '.join(result.missed)}")
+        err.print(f"[yellow]warning:[/yellow] {len(result.missed)} attachment(s) could not "
+                  f"be downloaded. Message ids: {', '.join(result.missed)}. "
+                  "`rentalkit docs check` says why for each; `rentalkit docs sync "
+                  "--retry-missed` tries them again.")
+    if result.skipped:
+        out.print(f"{result.skipped} attachment(s) of stays outside the sync window are known "
+                  "and were not downloaded: `rentalkit docs sync --reservation <code>` "
+                  "fetches those of one stay, `rentalkit docs sync --past` those of all.")
 
 
 @messages_app.command("sync")
 @guarded
 def messages_sync(
-    days: int = typer.Option(60, "--days", help="Arrival within this many days of today."),
+    days: int = typer.Option(60, "--days", help=DAYS_HELP),
+    ahead: int = typer.Option(messages.AHEAD_DAYS, "--ahead", metavar="DAYS", help=AHEAD_HELP),
 ) -> None:
-    """Pull message threads, then download any new attachment."""
+    """Read the conversations of the stays that touch the days from --days ago to --ahead
+    days from now, then download any new attachment."""
     ctx = Ctx()
     backend = ctx.backend()
-    result = messages.sync_messages(backend, ctx.store, today=ctx.config.today(), days=days)
+    result = messages.sync_messages(backend, ctx.store, today=ctx.config.today(), days=days,
+                                    ahead_days=ahead)
     out.print(f"Synced {result.threads} thread(s), {result.new_messages} new message(s).")
-    if result.failed:
-        err.print(f"[yellow]warning:[/yellow] {len(result.failed)} thread(s) failed: "
-                  f"{', '.join(result.failed)}")
+    _print_unread(result)
     if backend.capabilities().attachments:
         _print_doc_sync(documents.sync_documents(backend, ctx.store, ctx.vault,
-                                                 fresh=result.fresh_attachments))
+                                                 fresh=result.fresh_attachments,
+                                                 relists=_relists(result)))
     else:
         out.print(f"[dim]Documents skipped: downloading guest attachments is not supported by "
                   f"{backend.name}.[/dim]")
@@ -500,11 +657,32 @@ def messages_show(
     res = reservations.resolve(ctx.store, reservation, ctx.config.backend)
     out.print(f"[bold]{escape(res.guest_name)}[/bold]  {res.arrival} .. {res.departure}  "
               f"({res.key})")
+    attached: dict[str, list[Any]] = {}
+    for row in ctx.store.thread_attachments(res.key):
+        attached.setdefault(row.message_id, []).append(row)
     for message in ctx.store.thread(res.key, ctx.config.backend):
         colour = {"guest": "cyan", "host": "green"}.get(message.sender.value, "dim")
-        out.print(f"[{colour}]{_stamp(ctx, message)} {message.sender.value}[/{colour}]")
-        out.print(escape(message.body), highlight=False)
+        note = ""
+        if message.unchecked:
+            note = (f" [yellow](sent from here, but the conversation at {message.backend} could "
+                    "not be read since: it may not have reached the guest)[/yellow]")
+        elif message.unconfirmed:
+            note = (f" [yellow](sent from here, but not in the conversation at {message.backend} "
+                    "minutes later: it may not have reached the guest)[/yellow]")
+        elif message.pending:
+            note = f" [dim](handed to {message.backend}, being delivered)[/dim]"
+        out.print(f"[{colour}]{_stamp(ctx, message)} {message.sender.value}[/{colour}]{note}")
+        if message.body:
+            out.print(escape(message.body), highlight=False)
+        for row in attached.get(message.id, []):
+            out.print(f"[dim]attachment: {escape(documents.describe(row))}[/dim]",
+                      highlight=False)
         out.print()
+    waiting = [row for rows in attached.values() for row in rows
+               if row.status in ("pending", "missed", "skipped")]
+    if waiting:
+        out.print(f"{len(waiting)} attachment(s) of this conversation are not stored: "
+                  f"`rentalkit docs sync --reservation {res.key}` asks for them again.")
 
 
 @messages_app.command("templates")
@@ -533,9 +711,15 @@ def messages_send(
         template, res, messages.template_dirs(ctx.config.templates_dir)
     )
     out.print(Panel(escape(body.strip()), title=f"To {escape(res.guest_name)} ({res.key})"))
-    sent = messages.send_message(ctx.backend(), ctx.store, res, body, deliver=send)
-    if sent:
-        out.print(f"[green]Sent through {ctx.backend().name}.[/green]")
+    backend = ctx.backend()
+    sent = messages.send_message(backend, ctx.store, res, body, deliver=send)
+    if sent and messages.in_delivery(ctx.store.thread(res.key, backend.name)):
+        out.print(f"[green]Handed to {backend.name}[/green], which delivers it in the "
+                  "background. It is kept here as it was sent. If the conversation does not "
+                  "show it by then, the conversation page says so after the next sync that "
+                  "runs five minutes or more from now.")
+    elif sent:
+        out.print(f"[green]Sent through {backend.name}.[/green]")
     else:
         out.print("[bold]Preview only:[/bold] nothing was sent. Re-run with --send to deliver.")
 
@@ -560,15 +744,151 @@ def messages_mark_read(reservation: str = typer.Argument(...)) -> None:
 @docs_app.command("sync")
 @guarded
 def docs_sync(
-    retry_missed: bool = typer.Option(False, "--retry-missed",
-                                      help="Try expired items again."),
+    retry_missed: bool = typer.Option(
+        False, "--retry-missed",
+        help="Also try again what could not be downloaded before. Each conversation is "
+             "read again first, for the links the platform hands out now."),
+    past: bool = typer.Option(
+        False, "--past",
+        help="Also fetch the pictures of earlier stays: the conversations an earlier "
+             "version stored as text are read again to find their attachments, and the "
+             "pictures of stays outside the days the sync covers are downloaded. It says "
+             "how many conversations are left; run it again until none is."),
+    reservation: str = typer.Option(
+        None, "--reservation", metavar="CODE",
+        help="Ask the platform for this conversation again and store every picture in it "
+             "that is not stored yet, whatever the age of the stay."),
 ) -> None:
-    """Download every attachment not stored yet."""
+    """Download every attachment not stored yet.
+
+    A conversation is read again before its pictures are asked for, because a link the
+    platform handed out earlier may have stopped working.
+    """
     ctx = Ctx()
     for warning in ctx.config.docs_dir_warnings():
         err.print(f"[yellow]warning:[/yellow] {warning}")
-    _print_doc_sync(documents.sync_documents(ctx.backend(), ctx.store, ctx.vault,
-                                             retry_missed=retry_missed))
+    if reservation:
+        res = reservations.resolve(ctx.store, reservation, ctx.config.backend)
+        result = documents.fetch_thread(ctx.backend(), ctx.store, ctx.vault, res)
+        if not ctx.store.thread_attachments(res.key):
+            out.print(f"{ctx.backend().name} reports no attachment in the conversation of "
+                      f"{res.key}. If the booking platform shows pictures there, save them "
+                      f"from it and add them: `rentalkit docs add {res.key} <files>`.")
+            return
+        _print_doc_sync(result)
+        return
+    backend = ctx.backend()
+    _print_doc_sync(documents.sync_documents(backend, ctx.store, ctx.vault,
+                                             retry_missed=retry_missed, past=past,
+                                             relists=MANUAL_RELISTS))
+    # A stay whose conversation was never read has no picture on record to ask for: this
+    # command cannot get at it, so it names the ones that can.
+    hint = _never_read_hint(ctx, backend.name) if past else None
+    if hint:
+        out.print(hint, highlight=False, markup=False)
+
+
+@docs_app.command("dismiss")
+@guarded
+def docs_dismiss(
+    reservation: str = typer.Argument(..., help="Backend id or Airbnb code."),
+    message: str = typer.Option(None, "--message", metavar="ID",
+                                help="Only the attachments of this message."),
+) -> None:
+    """Stop reporting attachments that could not be downloaded (you added the picture by
+    hand, or do not need it). Nothing is deleted."""
+    ctx = Ctx()
+    res = reservations.resolve(ctx.store, reservation, ctx.config.backend)
+    count = ctx.store.dismiss_attachments(res.key, message_id=message)
+    out.print(f"{count} attachment(s) of {res.key} marked as dealt with."
+              if count else f"{res.key} has no attachment that could not be downloaded.")
+
+
+@docs_app.command("check")
+@guarded
+def docs_check(
+    reservation: str = typer.Option(None, "--reservation", metavar="CODE",
+                                    help="Only this conversation."),
+    try_links: int = typer.Option(
+        0, "--try", metavar="N",
+        help="Also try up to N of the attachments that are not stored, now, and say what "
+             "the platform answers. Nothing is stored."),
+) -> None:
+    """What became of every attachment guests sent, and why some are not stored.
+
+    The output holds no name, no message text, no whole link and no token, so it can be
+    passed on when asking for help.
+    """
+    ctx = Ctx()
+    key = None
+    if reservation:
+        key = reservations.resolve(ctx.store, reservation, ctx.config.backend).key
+    backend = ctx.backend()
+    found = diagnose.report(ctx.store, backend.name, res_key=key)
+
+    def say(text: str = "") -> None:
+        out.print(text, highlight=False, markup=False, soft_wrap=True)
+
+    say(f"Attachments check, backend {found.backend}. No names, message texts or whole "
+        "links are shown.")
+    say(f"Messages stored: {found.messages} in {found.conversations} conversation(s). "
+        f"Last sync: {ctx.store.get_meta(sync_service.LAST_SYNC_KEY, found.backend) or 'never'}")
+    total = sum(found.counts.values())
+    states = ", ".join(f"{name} {found.counts.get(name, 0)}"
+                       for name in ("stored", "duplicate", "pending", "missed", "skipped",
+                                    "purged", "dismissed", "ignored"))
+    say(f"Attachments the messages announce: {total} ({states})")
+    # Only where the channel manager passes pictures on is there anything to read again.
+    unknown = _unknown_pictures(ctx, found, key) if backend.capabilities().attachments else []
+    for note in unknown:
+        say(note)
+    if not total and not (unknown and (key or found.unchecked or found.refused)):
+        say("No stored message announces an attachment. If the booking platform shows "
+            "pictures in a conversation, the fields below tell whether the channel manager "
+            "passes them on at all.")
+    for other, count in found.elsewhere.items():
+        say(f"Recorded while {other} was the backend: {count} more attachment(s).")
+    on_disk = diagnose.stored(ctx.store, ctx.vault, res_key=key)
+    kinds = ", ".join(f"{ext} {count}" for ext, count in on_disk.kinds.items())
+    say(f"Documents on disk: {on_disk.total}" + (f" ({kinds})" if kinds else ""))
+    for problem, ids in on_disk.affected.items():
+        say(f"- {len(ids)} document(s): {problem} ({_doc_ids(ids)}). "
+            f"{diagnose.ADVICE[problem]}")
+    if on_disk.total and not on_disk.problems:
+        say("- every one of them can be opened")
+    if on_disk.converted:
+        say(f"- {on_disk.converted} picture(s) are of a kind browsers do not draw (HEIC, "
+            "TIFF): the web pages show them as JPEG, "
+            + ("which works here" if documents.can_convert()
+               else "which needs the packages of `uv sync --extra ocr`"))
+    say()
+    for line in found.lines:
+        row = line.row
+        if row.status in ("stored", "duplicate"):
+            continue
+        say(f"- {row.res_key} (arrival {line.arrival}) message {row.message_id} #{row.idx}: "
+            f"{row.status}, {row.attempts} tr{'y' if row.attempts == 1 else 'ies'}, "
+            f"{line.link}; reason: {row.error or 'none recorded'}")
+    say()
+    say("Fields in the channel manager's own message data whose name suggests a file:")
+    for path, (count, shapes) in found.fields.items():
+        say(f"- {path}: in {count} message(s); {'; '.join(shapes)}")
+    if not found.fields:
+        say("- none")
+    links = ", ".join(f"{host} x{count}" for host, count in found.file_links.items())
+    say(f"Links to picture or PDF files inside guest message texts: {links or 'none'} "
+        f"(other links in guest texts: {found.other_links})")
+    say(f"Messages whose own data holds a picture tag (HTML): {found.embedded}")
+    if try_links > 0:
+        open_lines = [line for line in found.lines
+                      if line.row.status in ("missed", "pending", "skipped")][:try_links]
+        say()
+        say(f"Trying {len(open_lines)} attachment(s) now, each after reading its "
+            "conversation again (nothing is stored):")
+        prober = diagnose.Prober(backend, ctx.store)
+        for line in open_lines:
+            row = line.row
+            say(f"- {row.res_key} message {row.message_id} #{row.idx}: {prober.probe(row)}")
 
 
 @docs_app.command("list")
@@ -686,13 +1006,21 @@ _DOC_COUNTRY = typer.Option(None, "--document-country", help="Issuing state, ISO
 _DOC_PLACE = typer.Option(None, "--document-place", help="Issuing town, where one is asked.")
 
 
+# `guests scan` prints a line of progress after each of this many documents.
+SCAN_PROGRESS_EVERY = 10
+
+
 @guests_app.command("scan")
 @guarded
 def guests_scan(
     reservation: str = typer.Option(None, "--reservation", help="Only this reservation."),
     rescan: bool = typer.Option(False, "--rescan", help="Read again what was read before."),
 ) -> None:
-    """Read the stored documents on this machine and propose guests from them."""
+    """Read the stored documents on this machine and propose guests from them.
+
+    With `retention_days` set, the documents of a stay that ended longer ago than that
+    are read only when the stay is named with --reservation.
+    """
     ctx = Ctx()
     missing = idscan.availability()
     if missing:
@@ -703,12 +1031,25 @@ def guests_scan(
     key = None
     if reservation:
         key = reservations.resolve(ctx.store, reservation, ctx.config.backend).key
+
+    def progress(done: int, total: int) -> None:
+        # Reading takes seconds for each document: say now and then how far it is.
+        if done % SCAN_PROGRESS_EVERY == 0 and done < total:
+            out.print(f"{done} of {total} document(s) read ...")
+
     result = guest_service.scan_documents(
         ctx.store, ctx.vault, guest_service.default_reader(ctx.config), res_key=key,
-        rescan=rescan)
+        rescan=rescan, progress=progress,
+        kept_from=guest_service.retention_cutoff(ctx.config))
     out.print(f"Read {result.documents} document(s): {result.recognised} with a person in it, "
               f"{result.nothing_found} with nothing readable, {result.failed} failed. "
               f"{result.guests_added} guest(s) added, {result.guests_completed} completed.")
+    if result.beyond_retention:
+        days = ctx.config.retention_days
+        out.print(f"{result.beyond_retention} document(s) were not read: they belong to stays "
+                  f"that ended more than {days} day(s) ago, whose guest data is erased "
+                  f"(`retention_days = {days}`). `rentalkit guests scan --reservation <code>` "
+                  "reads the documents of one such stay.")
     for note in result.notes:
         err.print(f"[yellow]note:[/yellow] {escape(note)}")
     out.print("Check every guest that was read automatically: `rentalkit guests show <code>`.")
@@ -756,7 +1097,10 @@ def guests_list(
     for column in ("reservation", "arrival", "departure", "booked", "registered", "to review",
                    "origins", "to do"):
         table.add_column(column)
-    for stay in guest_service.stays(ctx.store, ctx.vault, start, end, ctx.config.home_country):
+    # The country an installed export profile is written for stands in for a config that
+    # names none, so this list asks for what the export will need.
+    home = ctx.config.home_country or exports.home_country(ctx.config.exports_dir)
+    for stay in guest_service.stays(ctx.store, ctx.vault, start, end, home):
         res = stay.reservation
         origins = ", ".join(f"{g.code} x{g.persons}" for g in stay.origins)
         if stay.assumed:
@@ -897,27 +1241,137 @@ def guests_purge(
 # ------------------------------------------------------------------------- export
 
 
+NO_PROFILE_HELP = (
+    "No export profile is installed yet. A profile describes one file an office or a "
+    "portal accepts. If you have a profile bundle (a folder or a zip file), install it "
+    "with `rentalkit export install <folder or zip>`; you only write a profile yourself "
+    "for a file format nobody has described yet (README, \"Export files\")."
+)
+
+
+def _print_todo(todo: dict[str, list[str]]) -> None:
+    for name, missing in todo.items():
+        for value in map(escape, missing):  # a name the profile chose: text, not markup
+            out.print(f"[yellow]to do:[/yellow] profile {name} needs your own {value}: "
+                      f"`rentalkit export set {name} {value} <your {value}>`")
+
+
+def _print_not_usable(problems: list[str]) -> None:
+    """Files in the exports folder that are not a usable profile, one line each."""
+    for problem in problems:
+        out.print(f"[yellow]not usable:[/yellow] {escape(problem)}", soft_wrap=True)
+
+
 @export_app.command("list")
 @guarded
 def export_list() -> None:
     """The export profiles found in the exports folder."""
     ctx = Ctx()
-    table = Table(title=f"Export profiles in {ctx.config.exports_dir}")
+    folder = ctx.config.exports_dir
+    profiles, broken = exports.find_profiles(folder)
+    if not profiles:
+        out.print(f"No {'usable ' if broken else ''}export profile in {folder}.")
+        _print_not_usable(broken)
+        out.print("Correct the file, or install the bundle again: `rentalkit export install "
+                  "<folder or zip>`." if broken else NO_PROFILE_HELP)
+        return
+    table = Table(title=f"Export profiles in {folder}")
     for column in ("name", "one record per", "format", "usual period", "description"):
         table.add_column(column)
-    for profile in exports.list_profiles(ctx.config.exports_dir):
+    for profile in profiles:
         per = "group of guests with one origin" if profile.records == "origin" else "guest"
         table.add_row(profile.name, per, profile.format, profile.period,
                       escape(profile.description))
     out.print(table)
+    written = exports.last_written(ctx.store, ctx.config.tz)
+    for profile in profiles:
+        if profile.name in written:
+            out.print(f"last written: profile {profile.name}: "
+                      f"{escape(written[profile.name].text)}")
+    _print_todo({p.name: exports.empty_values(p) for p in profiles
+                 if exports.empty_values(p)})
+    for profile in profiles:
+        for problem in exports.table_problems(profile):
+            out.print(f"[yellow]to do:[/yellow] profile {profile.name}: {escape(problem)}")
+    _print_not_usable(broken)
+    out.print("Write a file with `rentalkit export run <name> --month YYYY-MM` "
+              "(or `--date YYYY-MM-DD`).")
+
+
+@export_app.command("install")
+@guarded
+def export_install(
+    source: Path = typer.Argument(..., exists=True, readable=True,
+                                  help="A profile bundle: a folder or a zip file."),
+    replace: bool = typer.Option(False, "--replace",
+                                 help="Overwrite profiles you already have (the values you "
+                                      "filled in are carried over)."),
+) -> None:
+    """Install export profiles and their code tables into the exports folder."""
+    ctx = Ctx()
+    report = exports.install_profiles(source, ctx.config.exports_dir, replace=replace)
+    out.print(f"Exports folder: {report.target}")
+    for label, names in (("installed", report.installed), ("replaced", report.replaced),
+                         ("already there, identical", report.unchanged)):
+        if names:
+            out.print(f"Profiles {label}: {', '.join(names)}")
+    if report.kept:
+        out.print(f"[yellow]Profiles kept as they are[/yellow] (yours differ from the bundle; "
+                  f"pass --replace to take the bundle's): {', '.join(report.kept)}")
+    if report.tables:
+        out.print(f"Code tables written: {len(report.tables)}")
+    for table, names in report.shared.items():
+        out.print(f"[yellow]Code table {table}[/yellow] is also read outside this bundle, by "
+                  f"{', '.join(names)}: the new table is now used there too. If that is not "
+                  "meant, give one of the two tables another file name and change the `file` "
+                  "line that names it.")
+    for name, values in report.lost.items():
+        out.print(f"[yellow]Profile {name}[/yellow]: your {escape(', '.join(values))} could "
+                  f"not be carried over. Set it again: `rentalkit export set {name} <value name> "
+                  "<your value>`.")
+    for name, values in report.gone.items():
+        # Nothing can be set under a name the new profile does not have, so no command
+        # with that name is offered.
+        out.print(f"[yellow]Profile {name}[/yellow]: what you had for "
+                  f"{escape(', '.join(values))} was not carried over, because the new profile "
+                  "has no value of that name. If it asks for the same thing under another "
+                  f"name, set it there: `rentalkit export set {name} <value name> <your value>`.")
+    for name, values in report.kept_values.items():
+        out.print(f"[yellow]Profile {name}[/yellow] kept what you had for "
+                  f"{escape(', '.join(values))}, where the bundle has another value. If you "
+                  "did not set it yourself, take the bundle's: it is in the bundle's "
+                  f"{name}.toml, and `rentalkit export set {name} <value name> <value>` "
+                  "writes it.")
+    _print_todo(report.todo)
+    out.print("Next: `rentalkit export list`.")
+
+
+@export_app.command("set")
+@guarded
+def export_set(
+    profile_name: str = typer.Argument(..., metavar="PROFILE",
+                                       help="A name from `rentalkit export list`."),
+    name: str = typer.Argument(..., help="The name of the value, as `export list` shows it."),
+    value: str = typer.Argument(..., help="Your own code or number."),
+) -> None:
+    """Fill in a value a profile needs from you (a property code, an account number)."""
+    ctx = Ctx()
+    profile = exports.get_profile(ctx.config.exports_dir, profile_name)
+    exports.set_value(profile.directory / f"{profile.name}.toml", name, value)
+    out.print(f"{escape(name)} saved in profile {profile.name}.")
 
 
 @export_app.command("run")
 @guarded
 def export_run(
-    profile_name: str = typer.Argument(..., metavar="PROFILE"),
-    month: str = typer.Option(None, "--month", help="Arrivals of this month, YYYY-MM."),
-    day: str = typer.Option(None, "--date", help="Arrivals of this day, YYYY-MM-DD."),
+    profile_name: str = typer.Argument(..., metavar="PROFILE",
+                                       help="A name from `rentalkit export list`."),
+    month: str = typer.Option(None, "--month",
+                              help="Arrivals of this month, YYYY-MM. Without it a monthly "
+                                   "profile takes the month that is still running."),
+    day: str = typer.Option(None, "--date",
+                            help="Arrivals of this day, YYYY-MM-DD. Without it a daily profile "
+                                 "takes today."),
     reservation: str = typer.Option(None, "--reservation", help="Only this reservation."),
     out_file: Path = typer.Option(None, "--out", help="Default: the profile's file name here."),
     replace: bool = typer.Option(False, "--replace",
@@ -930,6 +1384,12 @@ def export_run(
     """Write an export file. Nothing is sent anywhere: you upload the file yourself."""
     ctx = Ctx()
     profile = exports.get_profile(ctx.config.exports_dir, profile_name)
+    missing = exports.empty_values(profile)
+    if missing:
+        _print_todo({profile.name: missing})
+        raise RentalkitError(f"profile {profile.name} is not set up yet, so no file was "
+                             "written")
+    exports.require_tables(profile)
     key = None
     if reservation:
         res = reservations.resolve(ctx.store, reservation, ctx.config.backend)
@@ -940,26 +1400,62 @@ def export_run(
         start, end = _month(month, ctx)
     else:
         start = end = ctx.config.today()
+    # No period was given for a monthly profile, so it is the month that is still running:
+    # whatever comes of it, the output names that month and gives the command for the
+    # last complete one, the month such a file is usually made for.
+    running = profile.period == "month" and not (month or day or reservation)
+    usual = ("A monthly file is usually made for the month that has ended. For last month: "
+             f"`rentalkit export run {profile.name} --month "
+             f"{exports.last_complete_month(ctx.config.today())}`")
+    # The country `guests list` asked the data for, so that a profile which names none
+    # writes what that list shows.
+    home = ctx.config.home_country or exports.home_country(ctx.config.exports_dir)
     result = exports.run_export(
         profile, ctx.store, ctx.vault, start=start, end=end, res_key=key,
-        home_country=ctx.config.home_country, party="group" if group else "family",
-        replace=replace)
+        home_country=home, party="group" if group else "family", replace=replace)
     for res_key, problem in result.problems:
         err.print(f"[yellow]left out:[/yellow] {res_key}: {escape(problem)}")
     if result.problems and not partial:
+        if running:
+            out.print(f"[yellow]note:[/yellow] no month was given, so this looked at "
+                      f"{result.period}, the month that is still running. {usual}")
         raise RentalkitError(
             f"{len(result.problems)} reservation(s) are not ready, so no file was written. "
             "Fix them (`rentalkit guests show <code>`) or pass --partial.")
     if not result.included:
         out.print(f"No arrivals to export for {result.period}: no file was written.")
+        if running:
+            out.print(usual)
         return
-    target = exports.write_export(result, out_file or Path(result.filename), ctx.store)
+    target = out_file or Path(result.filename)
+    try:
+        target = exports.write_export(result, target, ctx.store).resolve()
+    except OSError as exc:
+        raise RentalkitError(f"cannot write {target}: {exc}") from exc
     out.print(f"Wrote {result.records} record(s) for {len(result.included)} reservation(s) "
-              f"to {target}.")
+              f"to {escape(str(target))}.", soft_wrap=True)
+    if running:
+        out.print(f"[yellow]note:[/yellow] this file is for {result.period}, the month that is "
+                  f"still running. {usual}")
+    if result.more_than_booked:
+        # A note, not a refusal: more guests than booked can be right.
+        stays = escape(", ".join(result.more_than_booked))
+        out.print(f"[yellow]note:[/yellow] more guests are registered than booked for {stays}. "
+                  "Check that nobody is there twice, for example as a head count and again "
+                  "from a document (`rentalkit guests show <code>`); a baby, whom a booking "
+                  "does not count, is fine. The file holds everybody who is registered.")
     if result.assumed:
         out.print(f"[yellow]note:[/yellow] the origin of {result.assumed} person(s) was assumed "
                   "from the rest of their party or from the booking. See `rentalkit guests "
                   "list`.")
+    if profile.instructions:
+        out.print("What to do with the file, as this profile says:")
+        # As the profile wrote it: no markup, no emoji codes, no colours.
+        out.print(profile.instructions, markup=False, emoji=False, highlight=False,
+                  soft_wrap=True)
+    else:
+        out.print("Upload that file on the site of the office that asked for it: rentalkit "
+                  "sends nothing.")
     if profile.records == "guest":
         out.print("This file holds personal data: delete it once it is uploaded.")
 
@@ -994,7 +1490,8 @@ def _query_vector(ctx: Ctx, text: str) -> list[float] | None:
 def kb_build(
     history: int = typer.Option(
         0, "--history", metavar="DAYS",
-        help="First fetch the threads of stays that began up to DAYS ago (text only)."),
+        help="First read the conversations of the stays that had not ended DAYS ago (text "
+             "only of those that ended more than 60 days ago)."),
 ) -> None:
     """Index the answered questions of the stored threads (optionally after fetching more)."""
     ctx = Ctx()
@@ -1002,10 +1499,16 @@ def kb_build(
         result = messages.sync_messages(ctx.backend(), ctx.store, today=ctx.config.today(),
                                         back_days=history)
         out.print(f"Fetched {result.threads} thread(s), {result.new_messages} new message(s). "
-                  "Attachments of past stays were not downloaded.")
-        if result.failed:
-            err.print(f"[yellow]warning:[/yellow] {len(result.failed)} thread(s) failed: "
-                      f"{', '.join(result.failed)}")
+                  "Attachments of past stays were not downloaded: `rentalkit docs sync "
+                  "--reservation <code>` fetches those of one stay, `rentalkit docs sync "
+                  "--past` those of all.")
+        _print_unread(result)
+        if ctx.backend().capabilities().attachments:
+            # The pictures of recent stays were queued by this reading: fetch them now,
+            # while the links it came with still work.
+            _print_doc_sync(documents.sync_documents(
+                ctx.backend(), ctx.store, ctx.vault, fresh=result.fresh_attachments,
+                relists=_relists(result)))
     kb = knowledge.load(ctx.store, ctx.config.backend)
     out.print(f"{len(kb)} answered question(s) found in {len(ctx.store.thread_keys())} stored "
               "thread(s).")
@@ -1013,7 +1516,7 @@ def kb_build(
     embed = assistant.embedder(ctx.config)
     if embed is None:
         out.print("Search is by keywords. For search by meaning, which also works across "
-                  "languages, set embeddings_model under [assistant] (see the README).")
+                  "languages, set embeddings_model under \\[assistant] (see the README).")
         return
     added = knowledge.build_vectors(ctx.store, kb, embed, model)
     ctx.store.drop_knowledge_vectors(keep_model=model)
@@ -1152,8 +1655,8 @@ def assistant_setup(
     ctx.secrets.set(ANTHROPIC_KEY, key)
     out.print("Anthropic API key stored. Check it with `rentalkit assistant status --check`.")
     if ctx.config.assistant.provider != "anthropic":
-        out.print(f"To use it, set provider = \"anthropic\" under [assistant] in "
-                  f"{config_path()}.")
+        out.print("To use it, set provider = \"anthropic\" under \\[assistant] in "
+                  f"{escape(str(config_path()))}.")
 
 
 @assistant_app.command("draft")
@@ -1228,20 +1731,25 @@ def invoices_export(
 @guarded
 def sync(
     all_: bool = typer.Option(False, "--all", help="Reservations, messages and documents."),
-    days: int = typer.Option(30, "--days", help="Message window around today."),
+    days: int = typer.Option(30, "--days", help=DAYS_HELP),
+    ahead: int = typer.Option(messages.AHEAD_DAYS, "--ahead", metavar="DAYS", help=AHEAD_HELP),
 ) -> None:
-    """The scheduled job. Prints counts and ids only, so its log holds no guest data."""
+    """The scheduled job. Prints counts and ids only, so its log holds no guest data.
+
+    The conversations read are those of the stays that touch the days from --days ago to
+    --ahead days from now.
+    """
     if not all_:
         raise typer.BadParameter("pass --all (or use the sync command of one area)")
     ctx = Ctx()
-    report = sync_service.sync_all(ctx.backend(), ctx.store, ctx.vault, ctx.config, days=days)
+    report = sync_service.sync_all(ctx.backend(), ctx.store, ctx.vault, ctx.config, days=days,
+                                   ahead_days=ahead)
     out.print(f"sync {report.started_at.isoformat(timespec='seconds')} {report.summary()}",
               highlight=False)
     for note in report.notes:
         out.print(f"note: {note}", highlight=False)
     if report.documents_missed:
-        err.print("missed attachments (message ids): " + ", ".join(report.documents_missed),
-                  highlight=False)
+        err.print(escape(report.missed_line()), highlight=False)
     for error in report.errors:
         err.print(f"error: {escape(error)}", highlight=False)
     if not report.ok:
@@ -1279,10 +1787,18 @@ def web_serve(
     port: int = typer.Option(8765, "--port"),
     sync_every: int = typer.Option(0, "--sync-every", metavar="MINUTES",
                                    help="Also run the full sync on this interval (0 = off)."),
+    sync_days: int = typer.Option(30, "--sync-days", metavar="DAYS", help=DAYS_HELP),
+    sync_ahead: int = typer.Option(messages.AHEAD_DAYS, "--sync-ahead", metavar="DAYS",
+                                   help=AHEAD_HELP),
 ) -> None:
-    """Run the web interface (and optionally the scheduled sync) in one process."""
+    """Run the web interface (and optionally the scheduled sync) in one process.
+
+    --sync-days and --sync-ahead say which conversations that sync reads, and the "Sync
+    now" button with it.
+    """
     web = _web_module()
-    web.serve(host=host, port=port, sync_every_minutes=sync_every)
+    web.serve(host=host, port=port, sync_every_minutes=sync_every, sync_days=sync_days,
+              sync_ahead=sync_ahead)
 
 
 if __name__ == "__main__":

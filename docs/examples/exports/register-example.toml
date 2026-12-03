@@ -1,11 +1,15 @@
 # Example profile: one fixed-width line per guest, the kind of file a guest registration
-# portal accepts. Every code in it and in its tables is invented: replace them with the
-# ones your authority publishes.
+# portal accepts. This is an example: every code in it and in its tables is invented.
+# Install the examples with `rentalkit export install docs/examples/exports`, then try them:
 #
 #   rentalkit export run register-example --date 2027-03-10
 #
-# This file contains personal data. It is written readable by you only; delete it once it
-# is uploaded. A stay is left out until every guest is registered and checked by you.
+# A profile made for a real office is installed the same way and used as it is, not
+# rewritten. Copy this file and change it only to describe a file nobody has described
+# yet, with the codes the office publishes.
+#
+# The file it writes contains personal data. It is written readable by you only; delete it
+# once it is uploaded. A stay is left out until every guest is registered and checked by you.
 
 description = "Example: guest registration, one fixed-width line per guest (personal data)"
 records = "guest"

@@ -69,6 +69,24 @@ def test_answered_questions_become_pairs() -> None:
     assert knowledge.pairs("X", []) == []
 
 
+def test_what_an_automation_sent_is_neither_an_answer_nor_a_break() -> None:
+    """A scheduled message between a question and the host's reply does not become the
+    answer, and a question followed only by one is still waiting for a reply."""
+    scheduled = thread(
+        "7",
+        ("guest", "Is there a parking space for our car near the flat?"),
+        ("automatic", "Your check-in instructions: the key box is at the door."),
+        ("host", "Yes, there is free parking in the courtyard behind the house."),
+        ("guest", "Can we leave our bags after the check-out time?"),
+        ("automatic", "We hope you enjoy your stay. Check-out is at 10:00."),
+    )
+    [pair] = knowledge.pairs("HMSYNTH007", scheduled)
+    assert pair.question.startswith("Is there a parking space")
+    assert pair.answer == "Yes, there is free parking in the courtyard behind the house."
+    assert knowledge.awaiting_reply(scheduled)
+    assert knowledge.last_question(scheduled).startswith("Can we leave our bags")
+
+
 def test_what_the_guest_wrote_last() -> None:
     assert knowledge.last_question(PARKING) == "What time can we check in on Friday?"
     assert knowledge.awaiting_reply(PARKING) and not knowledge.awaiting_reply(TOWELS)

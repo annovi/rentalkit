@@ -216,10 +216,14 @@ def _similar(word: str, other: _Text) -> float:
 
 
 def _runs(thread: list[Message]) -> list[tuple[Sender, list[Message]]]:
-    """Consecutive messages of one sender. System notices and empty messages are skipped."""
+    """Consecutive messages of one sender. System notices, automatic messages and empty
+    messages are skipped: what an automation sent is not an answer to learn from. So is a
+    reply that may not have reached the guest."""
     runs: list[tuple[Sender, list[Message]]] = []
     for message in thread:
-        if message.sender is Sender.system or not message.body.strip():
+        if message.sender in (Sender.system, Sender.automatic) or not message.body.strip():
+            continue
+        if message.unconfirmed:
             continue
         if runs and runs[-1][0] is message.sender:
             runs[-1][1].append(message)

@@ -15,8 +15,14 @@ build/
 *.sqlite
 *.sqlite3
 *.csv
-!docs/examples/*.csv
-!docs/examples/**/*.csv
+# the example code tables, and nothing else: an export file written next to them is ignored
+!docs/examples/exports/*-example.csv
+# export files that `rentalkit export run` writes into the folder it is run from: the top
+# of the checkout, or the folder of the examples (a profile's file ends in .json, .csv or .txt)
+/*.json
+/*.txt
+/docs/examples/exports/*.json
+/docs/examples/exports/*.txt
 *.enc
 .env
 config.toml

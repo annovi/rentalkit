@@ -11,7 +11,7 @@ from rentalkit.backends.http import Throttle, redact_headers
 from rentalkit.backends.util import classify_line, num, parse_date, parse_dt
 from rentalkit.config import Config, load_config, write_default_config
 from rentalkit.errors import ConfigError, RentalkitError
-from rentalkit.models import InvoiceKind, Message, ReservationStatus, Sender
+from rentalkit.models import Attachment, InvoiceKind, Message, ReservationStatus, Sender
 from rentalkit.secrets import FileSecrets, default_secrets
 from rentalkit.services import invoices, reservations
 from rentalkit.store import Store
@@ -126,6 +126,58 @@ def test_invoice_export_rows_and_total(store) -> None:
     assert rows[-1]["amount"] == "620" and rows[0]["reservation_code"] == "HM1"
     assert '"total": "620"' in invoices.to_json(records)
     assert len(store.invoice(records[0].reservation)) == 3
+
+
+def test_invoice_export_keeps_going_when_one_reservation_cannot_be_read(store) -> None:
+    import json
+
+    from rentalkit.errors import AuthError, BackendError
+    from rentalkit.models import InvoiceKind, InvoiceLine
+
+    class Patchy(FakeBackend):
+        def get_invoice(self, reservation_id: str):
+            if reservation_id == "2":
+                raise BackendError("fake did not return booking 2")
+            return [
+                InvoiceLine(kind=InvoiceKind.accommodation, description="Stay",
+                            amount=Decimal("500"), currency="EUR"),
+                InvoiceLine(kind=InvoiceKind.payment, description="Card",
+                            amount=Decimal("500"), currency="EUR"),
+            ]
+
+    backend = Patchy()
+    store.upsert_reservations([
+        make_reservation("1", "HM1", backend="fake"),
+        make_reservation("2", "HM2", backend="fake", arrival=date(2027, 5, 1),
+                         departure=date(2027, 5, 3)),
+        make_reservation("3", "HM3", backend="fake", arrival=date(2027, 6, 1),
+                         departure=date(2027, 6, 3)),
+    ])
+    cached = [InvoiceLine(kind=InvoiceKind.accommodation, description="Earlier",
+                          amount=Decimal("300"), currency="EUR")]
+    store.save_invoice(store.find_reservation("HM2", "fake"), cached)
+
+    records = invoices.collect(backend, store, date(2027, 1, 1), date(2027, 12, 31))
+    assert [(r.reservation.airbnb_code, bool(r.problem)) for r in records] == [
+        ("HM1", False), ("HM2", True), ("HM3", False)]
+    assert records[0].total == Decimal("500"), "a payment is not added to the charges"
+    rows = invoices.to_rows(records)
+    assert [(r["reservation_code"], r["kind"], r["amount"]) for r in rows] == [
+        ("HM1", "accommodation", "500"), ("HM1", "payment", "500"), ("HM1", "total", "500"),
+        ("HM2", "unavailable", ""),
+        ("HM3", "accommodation", "500"), ("HM3", "payment", "500"), ("HM3", "total", "500"),
+    ]
+    exported = json.loads(invoices.to_json(records))
+    assert exported[1]["total"] is None and "could not be read" in exported[1]["unavailable"]
+    assert "unavailable" not in exported[0]
+    assert store.invoice(records[1].reservation) == cached, "what was cached is left alone"
+
+    class Locked(FakeBackend):
+        def get_invoice(self, reservation_id: str):
+            raise AuthError("token expired")
+
+    with pytest.raises(AuthError):
+        invoices.collect(Locked(), store, date(2027, 1, 1), date(2027, 12, 31))
 
 
 # ------------------------------------------------------------------ small helpers
@@ -259,3 +311,112 @@ def test_default_secrets_selection(tmp_path, monkeypatch) -> None:
     store = default_secrets()
     store.set("a", "b")
     assert default_secrets().get("a") == "b"
+
+
+def test_a_database_from_an_earlier_version_is_upgraded_in_place(tmp_path) -> None:
+    """A stored database keeps working: the attachments table gains what it lacks."""
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript("""
+        CREATE TABLE attachments (
+            backend TEXT NOT NULL, message_id TEXT NOT NULL, idx INTEGER NOT NULL,
+            res_key TEXT NOT NULL, name TEXT, mime_type TEXT, url TEXT,
+            status TEXT NOT NULL DEFAULT 'pending', document_id INTEGER, error TEXT,
+            updated_at TEXT NOT NULL, PRIMARY KEY (backend, message_id, idx));
+        INSERT INTO attachments (backend, message_id, idx, res_key, url, status, error,
+                                 updated_at)
+        VALUES ('fake', 'm1', 0, 'HMSYNTH001', 'https://files.example.invalid/a', 'missed',
+                'link expired or content gone', '2026-12-01T10:00:00+00:00');
+    """)
+    old.commit()
+    old.close()
+
+    store = Store(path)
+    (row,) = store.attachments("fake", ["missed"])
+    assert (row.message_id, row.attempts, row.error) == ("m1", 0, "link expired or content gone")
+    store.set_attachment_status(row, "missed", error="again", attempted=True)
+    assert store.thread_attachments("HMSYNTH001")[0].attempts == 1
+    store.close()
+    assert Store(path).attachment_counts("fake") == {"missed": 1}, "opening twice is harmless"
+
+
+def _stored_picture(store, reservation, message_id: str) -> int:
+    """A message with a picture, stored under `message_id` as an earlier version did."""
+    when = datetime(2027, 3, 1, 10, 0, tzinfo=UTC)
+    store.upsert_messages(reservation, [Message(
+        backend="fake", id=message_id, reservation_id="1", sender=Sender.guest, sent_at=when,
+        body="my ID", attachments=[Attachment(
+            backend="fake", message_id=message_id, url="https://files.example.invalid/a")])])
+    (row,) = store.thread_attachments(reservation.key)
+    doc_id = store.add_document(sha256="a" * 64, size=3, ext="jpg", mime_type="image/jpeg",
+                                path="2027-03/x/1.jpg.enc", attachment=row)
+    store.set_attachment_status(row, "stored", document_id=doc_id)
+    return doc_id
+
+
+def test_a_message_keeps_what_is_stored_for_it_when_its_id_changes(store) -> None:
+    """A new version of an adapter may name messages differently: nothing shows up twice,
+    and nothing is downloaded twice."""
+    reservation = make_reservation()
+    store.upsert_reservations([reservation])
+    doc_id = _stored_picture(store, reservation, "0123456789abcdef")
+    store.mark_local_read(reservation.key)
+    renamed = Message(
+        backend="fake", id="airbnb-77", reservation_id="1", sender=Sender.guest, body="my ID",
+        sent_at=datetime(2027, 3, 1, 10, 0, tzinfo=UTC), previous_ids=["0123456789abcdef"],
+        attachments=[Attachment(backend="fake", message_id="airbnb-77",
+                                url="https://files.example.invalid/b")])
+
+    for _ in range(2):  # the second time there is nothing left to move
+        assert store.upsert_messages(reservation, [renamed]) == 0, "not a new message"
+        (only,) = store.thread(reservation.key)
+        assert only.id == "airbnb-77" and only.local_read
+        (row,) = store.thread_attachments(reservation.key)
+        assert (row.message_id, row.status, row.document_id) == ("airbnb-77", "stored", doc_id)
+        assert store.document(doc_id).message_id == "airbnb-77"
+
+
+def test_an_id_that_stood_for_several_messages_is_checked_again(store) -> None:
+    reservation = make_reservation()
+    store.upsert_reservations([reservation])
+    doc_id = _stored_picture(store, reservation, "shared")
+    when = datetime(2027, 3, 1, 10, 0, tzinfo=UTC)
+
+    def picture(id_: str) -> Message:
+        return Message(
+            backend="fake", id=id_, reservation_id="1", sender=Sender.guest, sent_at=when,
+            previous_ids=["shared"], previous_shared=True,
+            attachments=[Attachment(backend="fake", message_id=id_,
+                                    url=f"https://files.example.invalid/{id_}")])
+
+    assert store.upsert_messages(reservation, [picture("mshared"), picture("mshared-2")]) == 1
+    assert [m.id for m in store.thread(reservation.key)] == ["mshared", "mshared-2"]
+    rows = {row.message_id: row for row in store.thread_attachments(reservation.key)}
+    assert sorted(rows) == ["mshared", "mshared-2"]
+    assert all(row.status == "pending" and row.document_id is None for row in rows.values()), \
+        "whose picture the stored one is, is found out by its content at the next download"
+    assert store.document(doc_id) is not None, "the stored file is kept meanwhile"
+
+
+def test_pictures_put_aside_are_not_revived_by_a_sync(store) -> None:
+    reservation = make_reservation()
+    store.upsert_reservations([reservation])
+    when = datetime(2027, 3, 1, 10, 0, tzinfo=UTC)
+
+    def listing(url: str) -> list[Message]:
+        return [Message(backend="fake", id="m1", reservation_id="1", sender=Sender.guest,
+                        sent_at=when, attachments=[Attachment(
+                            backend="fake", message_id="m1", url=url)])]
+
+    store.upsert_messages(reservation, listing("https://files.example.invalid/1"))
+    (row,) = store.thread_attachments(reservation.key)
+    store.set_attachment_status(row, "missed", error="expired", attempted=True)
+    assert store.attachment_keys("fake", ["missed"]) == [reservation.key]
+    assert store.dismiss_attachments(reservation.key, message_id="m1") == 1
+    store.upsert_messages(reservation, listing("https://files.example.invalid/2"))
+    assert store.thread_attachments(reservation.key)[0].status == "dismissed"
+    assert store.attachments(None, ["missed"]) == []
+    assert store.requeue_attachments("fake", reservation.key) == 0, "not without being asked"
+    assert store.requeue_attachments("fake", reservation.key, ["dismissed"]) == 1

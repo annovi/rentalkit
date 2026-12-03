@@ -16,9 +16,13 @@
     <span class="muted">Last sync: {{ last_sync or "never" }}</span>
   </form>
 </div>
+{% if last_error %}<p class="flash warn">The last sync had an error: {{ last_error }}</p>{% endif %}
 {% if missed %}
-<p class="flash warn">{{ missed | length }} attachment(s) could not be downloaded because the link had expired
-(message ids: {% for m in missed %}{{ m.message_id }}{{ ", " if not loop.last }}{% endfor %}).</p>
+<p class="flash warn">{{ missed | length }} attachment(s) could not be downloaded.
+The <a href="/documents">Documents</a> page says which and why, and can try them again.</p>
+{% endif %}
+{% if waiting %}
+<p class="muted">{{ waiting }} attachment(s) are waiting to be downloaded: the next sync fetches them.</p>
 {% endif %}
 <div class="grid">
   <div class="panel">

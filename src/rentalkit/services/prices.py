@@ -4,18 +4,37 @@ from __future__ import annotations
 
 import csv
 import io
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from ..backends.base import RentalBackend, require
 from ..backends.util import daterange
-from ..errors import BackendError, RentalkitError, WriteError
+from ..errors import BackendError, NotSentError, RentalkitError, WriteError
 from ..models import CalendarDay, PriceRange, ReservationStatus
 from ..store import Store
 
 REQUIRED_COLUMNS = ("start_date", "end_date", "price")
 MIN_STAY_LIMITS = (1, 30)
+# Seconds between the readings that wait for a write the platform applies in the
+# background: short at first, since such a write mostly shows within a few seconds.
+SETTLE_PAUSES = (2, 3, 5, 10, 15, 25)
+
+
+def money(value: Decimal | None) -> str:
+    """An amount as it is shown: with the decimals it has, at least two and at most the
+    four a currency can have.
+
+    Two fixed decimals would show a price in a three-decimal currency, or one with a
+    third decimal typed into the file, as another amount than is compared and written.
+    """
+    if value is None:
+        return ""
+    exponent = value.as_tuple().exponent
+    places = min(4, max(2, -exponent)) if isinstance(exponent, int) else 2
+    return f"{value:.{places}f}"
 
 
 @dataclass(frozen=True)
@@ -191,9 +210,25 @@ class PricePlan:
         return min(r.start for r in self.ranges), max(r.end for r in self.ranges)
 
 
-def make_plan(backend: RentalBackend, store: Store, ranges: list[PriceRange]) -> PricePlan:
-    """Read the live calendar for the covered span and work out what would change."""
+def make_plan(
+    backend: RentalBackend, store: Store, ranges: list[PriceRange], *, today: date | None = None
+) -> PricePlan:
+    """Read the live calendar for the covered span and work out what would change.
+
+    What the write would refuse is refused here, in the dry run, and not only when the
+    write is tried: with `today`, dates further ahead than the platform's calendar can be
+    written, and a price that its calendar cannot hold.
+    """
     require(backend, "set_prices", "writing prices")
+    horizon = backend.capabilities().price_horizon_days
+    if today is not None and horizon is not None:
+        limit = today + timedelta(days=horizon)
+        last = max(r.end for r in ranges)
+        if last > limit:
+            raise RentalkitError(
+                f"{backend.name} takes prices up to {horizon} days ahead (until {limit}); "
+                f"the file goes on until {last}. Shorten it and try again."
+            )
     warnings: list[str] = []
     if any(r.min_stay is not None for r in ranges) and not backend.capabilities().set_min_stay:
         warnings.append(
@@ -203,6 +238,7 @@ def make_plan(backend: RentalBackend, store: Store, ranges: list[PriceRange]) ->
     low = min(r.start for r in ranges)
     high = max(r.end for r in ranges)
     calendar = backend.get_calendar(low, high)
+    _refuse_unwritable(backend, ranges)
     if not calendar:
         warnings.append(
             "the backend returned no calendar for this span, so old prices are unknown"
@@ -219,6 +255,24 @@ def make_plan(backend: RentalBackend, store: Store, ranges: list[PriceRange]) ->
                     f"({res.arrival}..{res.departure}, {res.key})"
                 )
     return PricePlan(ranges=ranges, rows=build_diff(ranges, calendar), warnings=warnings)
+
+
+def _refuse_unwritable(backend: RentalBackend, ranges: list[PriceRange]) -> None:
+    """Refuse a price that is not a whole number of the platform's smallest amount.
+
+    Asked after the reading of the calendar: that reading is where a backend learns the
+    currency the calendar is priced in.
+    """
+    step = backend.price_step()
+    if not step:
+        return
+    off = [f"{r.price} ({r.start}..{r.end})" for r in ranges if r.price % step != 0]
+    if off:
+        raise RentalkitError(
+            f"{'; '.join(off[:8])}{' ...' if len(off) > 8 else ''} cannot be written: the "
+            f"smallest amount {backend.name} takes for this calendar is {step}. Round the "
+            "price in the file and try again."
+        )
 
 
 # -------------------------------------------------------------------------- apply
@@ -259,44 +313,187 @@ def verify(ranges: list[PriceRange], calendar: list[CalendarDay]) -> list[str]:
     return problems
 
 
-def apply_plan(backend: RentalBackend, store: Store, plan: PricePlan, *, csv_sha256: str) -> int:
+@dataclass(frozen=True)
+class Applied:
+    """What became of a price write that the platform took."""
+
+    audit_id: int
+    # Every date shows the new values. False: the platform applies a write in the
+    # background and had not shown all of this one when the waiting ended.
+    verified: bool
+    waited_seconds: int = 0
+    unseen: tuple[str, ...] = ()  # what the last reading still showed differently
+
+
+def settle_pauses(total: float) -> Iterator[float]:
+    """The pauses between the readings after a write: short at first, and adding up to
+    `total` seconds."""
+    left = float(total)
+    steps = iter(SETTLE_PAUSES)
+    while left > 0:
+        step = min(float(next(steps, SETTLE_PAUSES[-1])), left)
+        yield step
+        left -= step
+
+
+@dataclass
+class _Check:
+    """What the readings after a write showed. It is filled in as they go, so that the
+    audit record can be written from it wherever they stop."""
+
+    after: list[CalendarDay] | None = None  # the last reading that worked
+    mismatches: list[str] = field(default_factory=list)
+    waited: float = 0.0
+    problem: str | None = "the check did not finish"  # None once it has finished
+
+
+def _read_back(
+    backend: RentalBackend, plan: PricePlan, check: _Check, *, wait: bool,
+    sleep: Callable[[float], None],
+) -> None:
+    """Read the calendar after a write and compare every date. With `wait`, read again
+    for as long as the backend says a write may take to show."""
+    low, high = plan.span
+    settle = backend.capabilities().write_settle_seconds
+    pauses = settle_pauses(settle) if wait else iter(())
+    while True:
+        check.after = backend.get_calendar(low, high)
+        check.mismatches = verify(plan.ranges, check.after)
+        pause = next(pauses, None) if check.mismatches else None
+        if pause is None:
+            break
+        sleep(pause)
+        check.waited += pause
+    check.problem = None
+
+
+def _sentences(first: str, second: str) -> str:
+    """Two sentences as one text, whether or not the first ends with a full stop."""
+    return f"{first.rstrip('. ')}. {second}"
+
+
+def _listed(mismatches: list[str]) -> str:
+    return (f"{len(mismatches)} date(s) do not match after re-reading: "
+            f"{'; '.join(mismatches[:8])}")
+
+
+def _what_went_wrong(
+    name: str, write_error: str | None, unsure: bool, check: _Check, background: bool
+) -> str:
+    """The text for a write that did not end as written and checked."""
+    if write_error is None:
+        if check.problem:
+            return _sentences(
+                f"{name} took the prices, but they could not be checked: {check.problem}",
+                "Look at the calendar before you write a second time")
+        return f"the write was accepted but {_listed(check.mismatches)}"
+    if background:
+        # A reading right after the write says nothing here: what the platform took of
+        # it is applied later. So the dates are not listed as different.
+        text = _sentences(write_error, (
+            f"{name} applies a write in the background, so the dates it took may still "
+            "change: read the calendar again in a few minutes") if unsure
+            else "Nothing was changed")
+    elif check.mismatches:
+        text = _sentences(write_error, _listed(check.mismatches))
+    elif check.problem is None:
+        # The reading after it worked and nothing differs (the whole write had gone out
+        # when its answer was lost, or when it was interrupted). Said in so many words:
+        # the error alone would leave open what became of the dates.
+        text = _sentences(
+            write_error, "The calendar was read again and every date shows the new values")
+    else:
+        text = write_error
+    if check.problem:
+        text = _sentences(
+            text, f"The calendar could not be read again after that: {check.problem}")
+    return text.rstrip(". ")
+
+
+def apply_plan(
+    backend: RentalBackend, store: Store, plan: PricePlan, *, csv_sha256: str,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Applied:
     """Write the prices, re-read, verify every date and store an audit record.
 
-    Returns the audit id. Raises WriteError when the write or the verification fails;
-    the audit record is stored in both cases.
+    Where the platform applies a write in the background, the reading is repeated for as
+    long as the backend says such a write may take to show. A write it took that still
+    does not show everywhere after that is not a failure: it is returned as not verified,
+    with the dates that were still different.
+
+    Raises WriteError when the write is refused or interrupted, when a platform that
+    writes at once does not show what was written, and when the calendar cannot be read
+    again after the write or the wait for it is interrupted: the text then says that the
+    platform took the write. The audit record is stored however the write ended (taken,
+    refused, failed, interrupted) and whatever happens in the check after it. A refusal
+    made before anything was sent (NotSentError) passes through as it is: there is no
+    write to check or to record. An error nobody expected in the write (a defect) is
+    raised again as it is, after the reading and the record.
     """
     require(backend, "set_prices", "writing prices")
     low, high = plan.span
     before = backend.get_calendar(low, high)
     write_error: str | None = None
+    unsure = False
+    defect: Exception | None = None
     try:
         backend.set_prices(plan.ranges)
+    except NotSentError:
+        raise
     except BackendError as exc:
         write_error = str(exc)
-    after = backend.get_calendar(low, high)
-    mismatches = verify(plan.ranges, after)
-    audit_id = store.audit(
-        backend.name,
-        "prices.apply",
-        {
-            "csv_sha256": csv_sha256,
-            "ranges": [
-                [r.start.isoformat(), r.end.isoformat(), str(r.price), r.min_stay]
-                for r in plan.ranges
-            ],
-            "before": _runs(before),
-            "after": _runs(after),
-            "write_error": write_error,
-            "verified": not mismatches and write_error is None,
-            "mismatches": mismatches[:50],
-        },
-    )
-    if write_error or mismatches:
-        details = "; ".join(mismatches[:8])
-        raise WriteError(
-            (write_error or "the write was accepted")
-            + (f" but {len(mismatches)} date(s) do not match after re-reading: {details}"
-               if mismatches else "")
-            + f" (audit record {audit_id})"
+        # A WriteError leaves open what the platform did with the write (a later part of
+        # it failed, or its answer was lost). Any other error is a refusal of the whole.
+        unsure = isinstance(exc, WriteError)
+    except KeyboardInterrupt:
+        # Stopped while the write was on its way (a long one goes out in parts): what
+        # had been sent stays sent, so it is read back and recorded like any other.
+        write_error = "the write was interrupted"
+        unsure = True
+    except Exception as exc:  # noqa: BLE001 - what was sent must be recorded whatever happens
+        # Not an answer of the platform: a defect, here or in the adapter (an answer in
+        # a shape nobody expected, say). Part of the write may have gone out before it,
+        # so it is read back and recorded like any other. The text of such an error may
+        # quote data: only its kind is kept.
+        write_error = f"the write ended with an unexpected error ({type(exc).__name__})"
+        unsure = True
+        defect = exc
+    settle = backend.capabilities().write_settle_seconds
+    check = _Check()
+    try:
+        _read_back(backend, plan, check, wait=write_error is None, sleep=sleep)
+    except BackendError as exc:
+        check.problem = str(exc)
+    except KeyboardInterrupt:
+        check.problem = "the check was interrupted"
+    finally:
+        # Also on the way out with an error nobody expected: the write was sent, and
+        # this is the only record of it and of the prices before it.
+        checked = check.problem is None and write_error is None
+        audit_id = store.audit(
+            backend.name,
+            "prices.apply",
+            {
+                "csv_sha256": csv_sha256,
+                "ranges": [
+                    [r.start.isoformat(), r.end.isoformat(), str(r.price), r.min_stay]
+                    for r in plan.ranges
+                ],
+                "before": _runs(before),
+                "after": None if check.after is None else _runs(check.after),
+                "write_error": write_error,
+                "read_error": check.problem,
+                "verified": checked and not check.mismatches,
+                # Taken by the platform and not shown yet: neither verified nor failed.
+                "pending": checked and bool(check.mismatches) and settle > 0,
+                "waited_seconds": check.waited,
+                "mismatches": check.mismatches[:50],
+            },
         )
-    return audit_id
+    if defect is not None:
+        raise defect  # recorded; a defect stays visible as what it is
+    if checked and (not check.mismatches or settle):
+        return Applied(audit_id=audit_id, verified=not check.mismatches,
+                       waited_seconds=int(check.waited), unseen=tuple(check.mismatches))
+    text = _what_went_wrong(backend.name, write_error, unsure, check, settle > 0)
+    raise WriteError(f"{text} (audit record {audit_id})")

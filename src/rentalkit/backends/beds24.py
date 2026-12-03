@@ -13,7 +13,8 @@ import json
 import logging
 import time
 from collections.abc import Callable, Iterator
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -58,7 +59,30 @@ _STATUS = {
 _SENDER = {"guest": Sender.guest, "host": Sender.host}
 MAX_PAGES = 200
 CALENDAR_CHUNK = 200
+INVOICE_FROM = "2000-01-01"
+# The oldest messages the API hands out: `maxAge` is documented as 1 to 999 days, and what
+# happens without it is not.
+MESSAGE_MAX_AGE_DAYS = 999
 TOKEN_MARGIN_SECONDS = 300
+
+
+def _decode_content(content: str) -> bytes | None:
+    """An attachment sent inline as base64, or None when it is not that.
+
+    Decoding is strict: a lenient decoder turns any text (a path, an error message) into
+    a few bytes of junk that would then be filed as a document.
+    """
+    text = content.strip()
+    if text.startswith("data:"):
+        head, _, text = text.partition(",")
+        if not head.endswith(";base64"):
+            return None
+    text = "".join(text.split()).replace("-", "+").replace("_", "/")
+    text += "=" * (-len(text) % 4)
+    try:
+        return base64.b64decode(text, validate=True) or None
+    except (binascii.Error, ValueError):
+        return None
 
 
 def _header(headers: httpx.Headers, *names: str) -> str | None:
@@ -267,16 +291,22 @@ class Beds24Backend:
     def list_reservations(
         self, start: date, end: date, *, modified_since: datetime | None = None
     ) -> list[Reservation]:
+        # The description says "arrival date before this" and "departure date after
+        # this" without saying whether the day itself counts, so one more day is asked
+        # for on each side and the stays that do not touch the window are dropped here.
         params: dict[str, Any] = {
             **self._scope_params(),
-            "arrivalTo": end.isoformat(),
-            "departureFrom": start.isoformat(),
+            "arrivalTo": (end + timedelta(days=1)).isoformat(),
+            "departureFrom": (start - timedelta(days=1)).isoformat(),
             "status": ALL_STATUSES,
             "includeInvoiceItems": True,
         }
         if modified_since is not None:
+            if modified_since.tzinfo is not None:
+                modified_since = modified_since.astimezone(UTC)  # a naive value counts as UTC
             params["modifiedFrom"] = modified_since.strftime("%Y-%m-%dT%H:%M:%SZ")
-        return [self._map_booking(b) for b in self._paged("/bookings", params)]
+        found = [self._map_booking(b) for b in self._paged("/bookings", params)]
+        return [r for r in found if r.arrival <= end and r.departure >= start]
 
     def _map_booking(self, b: dict[str, Any]) -> Reservation:
         raw_status = str(b.get("status") or "").lower()
@@ -298,7 +328,7 @@ class Beds24Backend:
             departure=parse_date(b.get("departure")),
             adults=to_int(b.get("numAdult")),
             children=to_int(b.get("numChild")),
-            guest_name=f"{first} {last}".strip() or (b.get("title") or ""),
+            guest_name=f"{first} {last}".strip(),  # `title` is the form of address
             guest_first_name=first or None,
             guest_last_name=last or None,
             guest_country=country,
@@ -370,6 +400,9 @@ class Beds24Backend:
                 + ". Some changes may still have been applied; re-read before retrying."
             )
 
+    def price_step(self) -> Decimal | None:
+        return None  # the published description names no smallest amount
+
     def set_prices(self, ranges: list[PriceRange]) -> None:
         room_id = self._room_id()
         entries: list[dict[str, Any]] = []
@@ -394,23 +427,28 @@ class Beds24Backend:
         message_id = str(m.get("id"))
         attachments: list[Attachment] = []
         content = raw.pop("attachment", None)
-        if content or m.get("attachmentName"):
+        name = m.get("attachmentName")
+        mime_type = m.get("attachmentMimeType")
+        if content or name:
             attachment = Attachment(
                 backend=self.name,
                 message_id=message_id,
                 index=0,
-                name=m.get("attachmentName"),
-                mime_type=m.get("attachmentMimeType"),
+                name=name if isinstance(name, str) else None,
+                mime_type=mime_type if isinstance(mime_type, str) else None,
             )
             if isinstance(content, str) and content.startswith(("http://", "https://")):
+                # The API description calls this field base64 content; the control panel
+                # shows attachments as links. Both are accepted.
                 attachment.url = content
+                raw["attachment"] = "<stripped: a link>"
             elif isinstance(content, str) and content:
                 # Keep the document out of the raw JSON that goes to SQLite.
-                raw["attachment"] = f"<stripped: {len(content)} base64 characters>"
-                try:
-                    attachment.inline_data = base64.b64decode(content, validate=False)
-                except (binascii.Error, ValueError):
-                    attachment.inline_data = None
+                attachment.inline_data = _decode_content(content)
+                state = "" if attachment.inline_data is not None else ", not readable"
+                raw["attachment"] = f"<stripped: {len(content)} base64 characters{state}>"
+            elif content:
+                raw["attachment"] = f"<stripped: {type(content).__name__}>"
             attachments.append(attachment)
         source = str(m.get("source") or "").lower()
         return Message(
@@ -426,7 +464,7 @@ class Beds24Backend:
         )
 
     def list_messages(self, reservation_id: str) -> list[Message]:
-        params = {"bookingId": to_int(reservation_id), "maxAge": 365}
+        params = {"bookingId": to_int(reservation_id), "maxAge": MESSAGE_MAX_AGE_DAYS}
         return [self._map_message(m) for m in self._paged("/bookings/messages", params)]
 
     def send_message(self, reservation_id: str, body: str) -> None:
@@ -451,47 +489,79 @@ class Beds24Backend:
         if attachment.inline_data:
             return attachment.inline_data
         if attachment.url:
-            response = self.client.download(attachment.url)
-            if response.status_code >= 400:
-                raise AttachmentUnavailableError(
-                    f"attachment of message {attachment.message_id} is no longer downloadable "
-                    f"(HTTP {response.status_code})"
-                )
-            return response.content
-        # Stored row without content: ask for the message again.
-        for m in self._paged("/bookings/messages", {"id": to_int(attachment.message_id)}):
+            return self._download(attachment)
+        # No content at hand (a stored row): ask for that one message again.
+        params = {"id": to_int(attachment.message_id), "maxAge": MESSAGE_MAX_AGE_DAYS}
+        for m in self._paged("/bookings/messages", params):
             mapped = self._map_message(m)
+            if mapped.id != attachment.message_id:
+                continue  # never file another message's picture under this one
             for candidate in mapped.attachments:
+                if candidate.index != attachment.index:
+                    continue
                 if candidate.inline_data:
                     return candidate.inline_data
                 if candidate.url:
-                    return self.fetch_attachment(candidate)
+                    return self._download(candidate)
+                raise AttachmentUnavailableError(
+                    f"beds24 names an attachment for message {attachment.message_id} but "
+                    "sends no readable content for it")
         raise AttachmentUnavailableError(
             f"beds24 no longer returns the attachment of message {attachment.message_id}"
         )
 
+    def _download(self, attachment: Attachment) -> bytes:
+        response = self.client.download(attachment.url or "")
+        status = response.status_code
+        if status in (401, 403, 404, 410):
+            raise AttachmentUnavailableError(
+                f"the link of message {attachment.message_id} answered HTTP {status}: it has "
+                "expired or was withdrawn"
+            )
+        if status >= 400:
+            raise BackendError(
+                f"attachment download failed with HTTP {status} (message {attachment.message_id})"
+            )
+        return response.content
+
     # -------------------------------------------------------------------- invoices
 
     def get_invoice(self, reservation_id: str) -> list[InvoiceLine]:
+        # "By default only upcoming bookings will be returned": whether asking by id
+        # lifts that is not said, so a date far in the past is given as well.
         params = {
             "id": to_int(reservation_id),
+            "departureFrom": INVOICE_FROM,
             "includeInvoiceItems": True,
             "status": ALL_STATUSES,
         }
         lines: list[InvoiceLine] = []
+        found = False
         for booking in self._paged("/bookings", params):
+            if str(booking.get("id")) != str(to_int(reservation_id)):
+                continue
+            found = True
             for item in booking.get("invoiceItems") or []:
                 description = str(item.get("description") or "")
                 amount = dec(item.get("lineTotal"))
                 if amount is None:
-                    amount = (dec(item.get("amount")) or 0) * (dec(item.get("qty")) or 1)
+                    quantity = dec(item.get("qty"))  # may be 0 or negative; 1 when missing
+                    amount = (dec(item.get("amount")) or 0) * (1 if quantity is None
+                                                               else quantity)
+                # The `type` of an item says whether it is a charge or a payment; its
+                # wording only decides what kind of charge, or which payment is the payout.
+                kind = classify_line(description, default=InvoiceKind.other)
                 if str(item.get("type") or "").lower() == "payment":
-                    kind = classify_line(description)
-                    kind = kind if kind is InvoiceKind.payout else InvoiceKind.other
-                else:
-                    kind = classify_line(description, default=InvoiceKind.other)
+                    kind = kind if kind is InvoiceKind.payout else InvoiceKind.payment
+                elif kind is InvoiceKind.payout:
+                    kind = InvoiceKind.other
                 lines.append(
                     InvoiceLine(kind=kind, description=description, amount=amount,
                                 currency=self._currency)
                 )
+        if not found:
+            raise BackendError(
+                f"beds24 did not return booking {reservation_id}: it may have been deleted "
+                "there"
+            )
         return lines

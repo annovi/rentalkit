@@ -89,7 +89,8 @@ def test_documents_become_proposals_to_check(store, vault, reservation) -> None:
     listed = guest_service.entries(store, vault, reservation.key)
     assert [e.guest.given_names for e in listed] == ["ADA", "BEN"]
     assert all(not e.confirmed and e.source == "scan" for e in listed)
-    assert [store.document_scan(d.sha256) for d in store.documents()] == ["mrz", "licence"]
+    assert [store.document_scan(d.sha256, reservation.key) for d in store.documents()] == [
+        "mrz", "licence"]
 
     again = guest_service.scan_documents(store, vault, reader)
     assert again.documents == 0, "a document is read once"
@@ -134,7 +135,8 @@ def test_unreadable_documents_are_counted_not_fatal(store, vault, reservation) -
     result = guest_service.scan_documents(store, vault, reader)
     assert (result.failed, result.nothing_found, result.guests_added) == (1, 1, 0)
     assert result.notes == ["cannot open this .png file as an image"]
-    assert sorted(store.document_scan(d.sha256) for d in store.documents()) == ["failed", "none"]
+    assert sorted(store.document_scan(d.sha256, reservation.key)
+                  for d in store.documents()) == ["failed", "none"]
 
 
 def test_manual_upload_is_stored_once_and_only_pictures_are_taken(

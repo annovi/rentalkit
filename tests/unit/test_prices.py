@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
 
-from rentalkit.errors import NotSupportedError, WriteError
+from rentalkit.errors import BackendError, NotSupportedError, RentalkitError, WriteError
 from rentalkit.models import CalendarDay, PriceRange
 from rentalkit.services import prices
 from rentalkit.services.prices import PriceCsvError, parse_price_csv
@@ -139,13 +139,15 @@ def test_apply_writes_verifies_and_audits(store) -> None:
     backend = FakeBackend()
     backend.set_calendar(date(2027, 1, 1), date(2027, 1, 10), "100")
     plan = prices.make_plan(backend, store, _ranges())
-    audit_id = prices.apply_plan(backend, store, plan, csv_sha256="abc")
+    done = prices.apply_plan(backend, store, plan, csv_sha256="abc")
+    assert done.verified and done.unseen == () and done.waited_seconds == 0
     assert backend.calendar[date(2027, 1, 4)].price == Decimal("130")
     assert backend.calendar[date(2027, 1, 5)].price == Decimal("100"), "outside the range"
     (record,) = store.audit_log()
-    assert record["id"] == audit_id and record["action"] == "prices.apply"
+    assert record["id"] == done.audit_id and record["action"] == "prices.apply"
     detail = record["detail"]
     assert detail["verified"] is True and detail["csv_sha256"] == "abc"
+    assert detail["pending"] is False
     assert detail["before"] == [["2027-01-01", "2027-01-04", "100", 2]]
     assert detail["after"] == [["2027-01-01", "2027-01-04", "130", 3]]
 
@@ -158,3 +160,83 @@ def test_apply_detects_a_write_that_did_not_stick(store) -> None:
     with pytest.raises(WriteError, match="4 date"):
         prices.apply_plan(backend, store, plan, csv_sha256="abc")
     assert store.audit_log()[0]["detail"]["verified"] is False
+
+
+def test_apply_waits_for_a_write_that_is_applied_in_the_background(store) -> None:
+    backend = FakeBackend(write_settle_seconds=60)
+    backend.set_calendar(date(2027, 1, 1), date(2027, 1, 10), "100")
+    plan = prices.make_plan(backend, store, _ranges())
+    backend.stale_reads = 3  # the reading right after the write and two more
+    pauses: list[float] = []
+    done = prices.apply_plan(backend, store, plan, csv_sha256="abc", sleep=pauses.append)
+    assert pauses == [2, 3, 5], "it stops waiting as soon as the write shows"
+    assert done.verified and done.waited_seconds == 10 and done.unseen == ()
+    detail = store.audit_log()[0]["detail"]
+    assert store.audit_log()[0]["id"] == done.audit_id
+    assert detail["verified"] is True and detail["waited_seconds"] == 10
+    assert detail["pending"] is False
+    assert detail["after"] == [["2027-01-01", "2027-01-04", "130", 3]]
+
+
+def test_a_write_that_was_taken_and_does_not_show_yet_is_not_a_failure(store) -> None:
+    """The platform said yes and applies the write in the background. Not seeing it
+    after the wait is its own outcome: nothing was refused, and nothing is verified."""
+    backend = FakeBackend(write_settle_seconds=60)
+    backend.set_calendar(date(2027, 1, 1), date(2027, 1, 10), "100")
+    backend.ignore_writes = True
+    plan = prices.make_plan(backend, store, _ranges())
+    pauses: list[float] = []
+    done = prices.apply_plan(backend, store, plan, csv_sha256="abc", sleep=pauses.append)
+    assert sum(pauses) == 60 and pauses == [2, 3, 5, 10, 15, 25]
+    assert not done.verified and done.waited_seconds == 60 and len(done.unseen) == 4
+    assert done.unseen[0] == "2027-01-01: price is 100, expected 130"
+    (record,) = store.audit_log()
+    detail = record["detail"]
+    assert record["id"] == done.audit_id
+    assert (detail["verified"], detail["pending"], detail["write_error"]) == (False, True, None)
+    assert detail["waited_seconds"] == 60 and len(detail["mismatches"]) == 4
+
+
+def test_apply_does_not_wait_after_a_refused_write_or_on_a_platform_that_writes_at_once(
+        store) -> None:
+    pauses: list[float] = []
+    backend = FakeBackend()
+    backend.set_calendar(date(2027, 1, 1), date(2027, 1, 10), "100")
+    backend.ignore_writes = True
+    with pytest.raises(WriteError, match="do not match after re-reading"):
+        prices.apply_plan(backend, store, prices.make_plan(backend, store, _ranges()),
+                          csv_sha256="abc", sleep=pauses.append)
+
+    class Refusing(FakeBackend):
+        def set_prices(self, ranges):
+            raise BackendError("refused by the platform")
+
+    refusing = Refusing(write_settle_seconds=60)
+    refusing.set_calendar(date(2027, 1, 1), date(2027, 1, 10), "100")
+    # Refused as a whole: nothing was taken, so nothing can still change. What is said
+    # when the platform may hold part of a write is in test_prices_outcomes.py.
+    with pytest.raises(WriteError, match=r"refused by the platform\. Nothing was changed "
+                                         r"\(audit record 2\)$"):
+        prices.apply_plan(refusing, store, prices.make_plan(refusing, store, _ranges()),
+                          csv_sha256="abc", sleep=pauses.append)
+    assert pauses == []
+    assert store.audit_log()[0]["detail"]["pending"] is False, "refused, not pending"
+
+
+def test_dates_beyond_what_the_calendar_takes_are_refused_in_the_dry_run(store) -> None:
+    backend = FakeBackend(price_horizon_days=30)
+    today = date(2026, 12, 20)
+    backend.set_calendar(date(2027, 1, 1), date(2027, 1, 30), "100")
+    inside = [PriceRange(start=date(2027, 1, 1), end=today + timedelta(days=30),
+                         price=Decimal("130"))]
+    assert prices.make_plan(backend, store, inside, today=today).dates_total == 19
+    beyond = [PriceRange(start=date(2027, 1, 1), end=today + timedelta(days=31),
+                         price=Decimal("130"))]
+    with pytest.raises(RentalkitError, match=r"up to 30 days ahead \(until 2027-01-19\); "
+                                             r"the file goes on until 2027-01-20") as refused:
+        prices.make_plan(backend, store, beyond, today=today)
+    assert not isinstance(refused.value, WriteError), "nothing was tried"
+    assert prices.make_plan(backend, store, beyond).dates_total == 20, "no date, no check"
+    unlimited = FakeBackend()
+    unlimited.set_calendar(date(2027, 1, 1), date(2027, 1, 30), "100")
+    assert prices.make_plan(unlimited, store, beyond, today=today).dates_total == 20

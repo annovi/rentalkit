@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from ..backends.base import RentalBackend
 from ..config import Config
-from ..errors import AuthError, NotSupportedError, RateLimitError, RentalkitError
+from ..errors import AuthError, BackendError, NotSupportedError, RateLimitError, RentalkitError
 from ..store import Store
 from . import documents, idscan, messages, reservations
 from . import guests as guest_service
 from .documents import Vault
 
 LAST_SYNC_KEY = "last_sync"
+# The first error line of the last run, empty after a good one. The Overview shows it:
+# nobody reads the notices of a scheduled run, and the counts do not say what to do.
+LAST_ERROR_KEY = "last_sync_error"
+# What to do about attachments that could not be downloaded: the two commands that
+# `rentalkit docs sync` names for them.
+MISSED_HINT = ("`rentalkit docs check` says why for each; `rentalkit docs sync --retry-missed` "
+               "tries them again.")
+log = logging.getLogger("rentalkit.sync")
 
 
 @dataclass
@@ -26,7 +35,10 @@ class SyncReport:
     documents_duplicate: int = 0
     documents_missed: list[str] = field(default_factory=list)
     documents_failed: list[str] = field(default_factory=list)
+    documents_later: int = 0
+    documents_discarded: int = 0
     documents_read: int = 0
+    documents_unread: int = 0  # still to be read for guest data: this run's time ran out
     guests_added: int = 0
     purged: int = 0
     guests_purged: int = 0
@@ -46,6 +58,8 @@ class SyncReport:
             f"documents_stored={self.documents_stored}",
             f"documents_duplicate={self.documents_duplicate}",
             f"documents_missed={len(self.documents_missed)}",
+            f"documents_failed={len(self.documents_failed)}",
+            f"documents_later={self.documents_later}",
             f"documents_read={self.documents_read}",
             f"guests_added={self.guests_added}",
             f"purged={self.purged}",
@@ -53,29 +67,50 @@ class SyncReport:
         ]
         return " ".join(parts)
 
+    def missed_line(self) -> str:
+        """The attachments that could not be downloaded (message ids only), with what the
+        owner can do about them: the log of the scheduled job is what they read."""
+        return (f"missed attachments (message ids): {', '.join(self.documents_missed)}. "
+                f"{MISSED_HINT}")
+
 
 def _read_documents(
     store: Store, vault: Vault, config: Config, reader: guest_service.Reader | None,
     report: SyncReport,
 ) -> None:
-    """Propose guests from documents not read yet. Local only; never fails the sync."""
-    unread = [doc for doc in store.documents() if store.document_scan(doc.sha256) is None]
+    """Propose guests from documents not read yet. Local only; never fails the sync.
+
+    The newest stays are read first and the reading stops when the time a run may spend
+    on it (guests.READ_BUDGET_SECONDS) is used up: the next run goes on from there.
+    With a retention, the documents of stays whose guests it has erased are left alone:
+    what this run added there, the purge that follows would erase again, and one guest
+    too many would stay in the head count (see guests._to_read).
+    """
+    kept_from = guest_service.retention_cutoff(config)
+    unread = guest_service.unread(store, kept_from)
     if not unread:
         return
     if reader is None:
         missing = idscan.availability()
         if missing:
-            report.notes.append(f"{len(unread)} document(s) not read for guest data: {missing}")
+            report.notes.append(f"{unread} document(s) not read for guest data: {missing}")
             return
         reader = guest_service.default_reader(config)
     try:
-        result = guest_service.scan_documents(store, vault, reader)
+        result = guest_service.scan_documents(store, vault, reader,
+                                              budget=guest_service.READ_BUDGET_SECONDS,
+                                              kept_from=kept_from)
     except RentalkitError as exc:
         report.notes.append(f"guest reading skipped ({exc})")
         return
     report.documents_read = result.documents
+    report.documents_unread = result.left
     report.guests_added = result.guests_added
     report.notes.extend(f"guest reading: {note}" for note in result.notes)
+    if result.left:
+        report.notes.append(
+            f"{result.left} document(s) are still to be read for guest data: the next run "
+            "goes on; `rentalkit guests scan` reads them all now")
 
 
 def sync_all(
@@ -85,52 +120,122 @@ def sync_all(
     config: Config,
     *,
     days: int = 30,
+    ahead_days: int | None = None,
     reader: guest_service.Reader | None = None,
 ) -> SyncReport:
     """Run every sync step. A step the backend cannot do is noted, not silently skipped.
 
+    The conversations read are those of the stays that touch the days from `days` ago to
+    `ahead_days` from now, whatever the day of arrival (see `messages.sync_messages`;
+    without `ahead_days` it is messages.AHEAD_DAYS, since guests write when they book).
     `reader` reads guest data from a stored document; the default is the local reader of
-    this machine, when one is installed.
+    this machine, when one is installed. Whatever happens, the outcome is recorded.
     """
     report = SyncReport(started_at=datetime.now(UTC))
+    try:
+        _run(backend, store, vault, config, report, days=days, ahead_days=ahead_days,
+             reader=reader)
+    except _Stop:
+        pass
+    except Exception as exc:  # noqa: BLE001 - the outcome must be recorded whatever happens
+        # The text of an unexpected error may quote data: only its kind is kept.
+        log.error("sync stopped by an unexpected error: %s", type(exc).__name__)
+        _stopped_by(report, f"unexpected error ({type(exc).__name__}); run the step by "
+                            "itself with --verbose to see where")
+    return _finish(store, backend, report)
+
+
+class _Stop(Exception):
+    """Nothing more can be done in this run (no access, or told to slow down)."""
+
+
+def _stopped(exc: RentalkitError) -> str:
+    """The line for what stopped the run. A rejected token says itself what to do; after
+    a rate limit there is nothing to do, and the line says so."""
+    if isinstance(exc, RateLimitError):
+        return f"{exc}. The run stopped there. Nothing is lost: the next run goes on."
+    return str(exc)
+
+
+def _stopped_by(report: SyncReport, line: str) -> None:
+    """Put the line for what stopped the run before the lines of what only failed in it.
+    The first line is the one kept for the Overview, which has room for one: it must not
+    say that the next run mends a failure while the run is stopped by something else."""
+    report.errors.insert(0, line)
+
+
+def _failed_step(step: str, exc: RentalkitError) -> str:
+    """The line for a step that failed while the run went on. When the platform is the
+    cause there is nothing to do, and the line says so. A rejected token is not such a
+    cause: the next run would fail the same way, and its own text says what to do."""
+    mends_itself = (isinstance(exc, BackendError)
+                    and not isinstance(exc, (AuthError, NotSupportedError)))
+    if mends_itself:
+        return f"{step}: {str(exc).rstrip('.')}. Nothing is lost: the next run retries."
+    return f"{step}: {exc}"
+
+
+def _conversations_read(report: SyncReport, read: messages.MessageSync) -> None:
+    """Carry over what the reading of the conversations did, however it ended: what was
+    stored before a stop is stored, and the counts have to say so."""
+    report.threads = read.threads
+    report.new_messages = read.new_messages
+    if read.failed:
+        report.errors.append(
+            f"messages: {len(read.failed)} conversation(s) could not be read. Nothing is "
+            f"lost: the next run reads them again. {read.failures()}")
+
+
+def _run(
+    backend: RentalBackend, store: Store, vault: Vault, config: Config, report: SyncReport,
+    *, days: int, ahead_days: int | None, reader: guest_service.Reader | None,
+) -> None:
     today = config.today()
-    fresh = None
     try:
         start, end = reservations.default_window(today)
         report.reservations = reservations.sync_reservations(backend, store, start, end)
     except (AuthError, RateLimitError) as exc:
-        report.errors.append(str(exc))
-        return _finish(store, backend, report)
+        _stopped_by(report, _stopped(exc))
+        raise _Stop from exc
     except RentalkitError as exc:
-        report.errors.append(f"reservations: {exc}")
+        report.errors.append(_failed_step("reservations", exc))
 
+    # Filled in as the reading goes: when something stops it, what it had done is known.
+    read = messages.MessageSync()
     try:
-        result = messages.sync_messages(backend, store, today=today, days=days)
-        report.threads = result.threads
-        report.new_messages = result.new_messages
-        fresh = result.fresh_attachments
-        if result.failed:
-            report.errors.append(
-                f"messages: {len(result.failed)} thread(s) failed: {', '.join(result.failed)}"
-            )
+        messages.sync_messages(backend, store, today=today, days=days, ahead_days=ahead_days,
+                               result=read)
     except NotSupportedError as exc:
         report.notes.append(f"messages skipped ({exc})")
     except (AuthError, RateLimitError) as exc:
-        report.errors.append(str(exc))
-        return _finish(store, backend, report)
+        _stopped_by(report, _stopped(exc))
+        raise _Stop from exc
     except RentalkitError as exc:
-        report.errors.append(f"messages: {exc}")
+        report.errors.append(_failed_step("messages", exc))
+    finally:
+        _conversations_read(report, read)
 
     try:
-        docs = documents.sync_documents(backend, store, vault, fresh=fresh)
+        # A platform that gave no answer for the conversations, or for the list they are
+        # chosen from, is not asked for a conversation again in this run: a picture that
+        # waits for one waits for the next run, and none of its tries is used up.
+        relists = 0 if read.gave_up else documents.MAX_RELISTS
+        docs = documents.sync_documents(backend, store, vault, fresh=read.fresh_attachments,
+                                        relists=relists)
         report.documents_stored = docs.stored
         report.documents_duplicate = docs.duplicates
         report.documents_missed = docs.missed
         report.documents_failed = docs.failed
+        report.documents_later = docs.later
+        report.documents_discarded = docs.discarded
+        if docs.discarded:
+            report.notes.append(
+                f"{docs.discarded} stored file(s) were not documents (the answer of a link "
+                "that had expired): removed, and asked for again")
     except NotSupportedError as exc:
         report.notes.append(f"documents skipped ({exc})")
     except RentalkitError as exc:
-        report.errors.append(f"documents: {exc}")
+        report.errors.append(_failed_step("documents", exc))
 
     _read_documents(store, vault, config, reader, report)
 
@@ -144,7 +249,6 @@ def sync_all(
             report.guests_purged = len(erased)
         except RentalkitError as exc:
             report.errors.append(f"purge: {exc}")
-    return _finish(store, backend, report)
 
 
 def _finish(store: Store, backend: RentalBackend, report: SyncReport) -> SyncReport:
@@ -154,4 +258,5 @@ def _finish(store: Store, backend: RentalBackend, report: SyncReport) -> SyncRep
         f"{report.started_at.isoformat(timespec='seconds')} {status} {report.summary()}",
         backend.name,
     )
+    store.set_meta(LAST_ERROR_KEY, report.errors[0] if report.errors else "", backend.name)
     return report

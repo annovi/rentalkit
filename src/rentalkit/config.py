@@ -48,7 +48,7 @@ db_path = "~/.local/share/rentalkit/rentalkit.db"
 retention_days = 0            # 0 = never purge automatically
 home_country = ""             # the property's country (ISO code, e.g. FR): guests from it
                               # are counted by residence region in statistics exports
-exports_dir = "~/.config/rentalkit/exports"   # export profiles (see README, "Exports")
+exports_dir = "~/.config/rentalkit/exports"   # export profiles (see README, "Export files")
 
 [assistant]
 provider = "off"              # off | local | anthropic  (see README, "Reply assistant")

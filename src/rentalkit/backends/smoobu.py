@@ -10,10 +10,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
+import re
 import time
 import uuid
 from collections.abc import Callable, Generator, Iterator
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from urllib.parse import parse_qsl, quote
 
@@ -41,15 +44,21 @@ from .http import ApiClient
 from .util import classify_line, dec, num, parse_date, parse_dt, to_int
 
 KEY_HELP = (
-    "Create an API key and secret in Smoobu (Settings > For Developers) with access to "
-    "guest personal data allowed, then run `rentalkit auth setup --backend smoobu`."
+    "Create an API key and secret in Smoobu (Settings > Advanced > API Keys) with the "
+    "Guest Data (PII) option ticked, then run `rentalkit auth setup --backend smoobu`. "
+    "The secret is shown only once."
 )
+# What a read may answer when it is worth trying again. A plain 500 is not among them:
+# the reference uses it for a wrong request ("Apartment not found for this user").
+RETRY_STATUSES = frozenset({502, 503, 504})
 MAX_PAGES = 200
 # Smoobu's `from`/`to` filter semantics are not documented precisely; fetch a wider
 # window and filter on the stay dates here.
 WINDOW_PAD_DAYS = 45
 _PRICE_KINDS = {
     "baseprice": InvoiceKind.accommodation,
+    "additionalguestfee": InvoiceKind.accommodation,
+    "additionalchildfee": InvoiceKind.accommodation,
     "cleaningfee": InvoiceKind.cleaning,
     "citytax": InvoiceKind.tax,
     "tax": InvoiceKind.tax,
@@ -59,6 +68,16 @@ _PRICE_KINDS = {
 
 
 # ----------------------------------------------------------------------- signing
+
+
+def _plain_text(markup: Any) -> str:
+    """The text of an HTML message body: tags dropped, line breaks kept."""
+    if not isinstance(markup, str) or not markup:
+        return ""
+    text = re.sub(r"(?i)<\s*(br|/p|/div|/li|/tr|/h[1-6])\b[^>]*>", "\n", markup)
+    text = html.unescape(re.sub(r"<[^>]*>", "", text))
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    return "\n".join(line for line in lines if line).strip()
 
 
 def canonical_query(query: str) -> str:
@@ -171,6 +190,7 @@ class SmoobuBackend:
             sleep=sleep,
             rate_limit_parser=_parse_rate_limit,
             retry_after=_retry_after,
+            retry_statuses=RETRY_STATUSES,
         )
 
     def capabilities(self) -> Capabilities:
@@ -186,8 +206,13 @@ class SmoobuBackend:
             notes={
                 "general": "Adapter not live-tested; request signing follows the Smoobu docs.",
                 "attachments": "No attachment field is documented on Smoobu messages.",
+                "read_messages": "No time is documented on a message: where none comes, "
+                "the order of the conversation decides what is unanswered.",
+                "send_messages": "The text is sent as it is; the reference takes HTML or "
+                "plain text and does not say how it tells them apart.",
                 "mark_read": "No mark-read endpoint is documented; read state is kept locally.",
-                "invoices": "Partial: price elements only (base price, cleaning fee, ...).",
+                "invoices": "Partial: price elements only (base price, cleaning fee, ...). "
+                "An element that is included in another one is taken off that one.",
                 "guest_country": "Not in the reservation list; would need the guest endpoint.",
                 "auth": "Keys unused for more than 90 days are switched off.",
             },
@@ -338,6 +363,9 @@ class SmoobuBackend:
 
     # ---------------------------------------------------------------------- writes
 
+    def price_step(self) -> Decimal | None:
+        return None  # the documentation names no smallest amount
+
     def set_prices(self, ranges: list[PriceRange]) -> None:
         operations: list[dict[str, Any]] = []
         for r in ranges:
@@ -373,7 +401,10 @@ class SmoobuBackend:
             reservation_id=reservation_id,
             sent_at=parse_dt(sent),
             sender=sender,
-            body=str(m.get("message") or ""),
+            # The reference names the HTML field both ways, and its own sample has a
+            # message whose plain text is empty.
+            body=(str(m.get("message") or "").strip() and str(m["message"]))
+            or _plain_text(m.get("messageHtml") or m.get("htmlMessage")),
             read=None,
             attachments=attachments,
             raw=m,
@@ -401,8 +432,20 @@ class SmoobuBackend:
 
     def get_invoice(self, reservation_id: str) -> list[InvoiceLine]:
         body = self._call("GET", f"/api/reservations/{reservation_id}/price-elements") or {}
+        elements = [e for e in body.get("priceElements") or [] if isinstance(e, dict)]
+        # `priceIncludedInId` names the element whose amount already holds this one:
+        # that much is taken off the holder, so the lines add up to what was charged.
+        ids = {str(e["id"]) for e in elements if e.get("id") is not None}
+        held: dict[str, Decimal] = {}
+        for element in elements:
+            holder = element.get("priceIncludedInId")
+            amount = dec(element.get("amount"))
+            if holder is None or amount is None or str(holder) == str(element.get("id")):
+                continue
+            if str(holder) in ids:
+                held[str(holder)] = held.get(str(holder), Decimal(0)) + amount
         lines: list[InvoiceLine] = []
-        for element in body.get("priceElements") or []:
+        for element in elements:
             name = str(element.get("name") or element.get("type") or "")
             kind = _PRICE_KINDS.get(str(element.get("type") or "").lower())
             if kind is None:
@@ -410,6 +453,7 @@ class SmoobuBackend:
             amount = dec(element.get("amount"))
             if amount is None:
                 continue
+            amount -= held.get(str(element.get("id")), Decimal(0))
             lines.append(
                 InvoiceLine(kind=kind, description=name, amount=amount,
                             currency=str(element.get("currencyCode") or self._currency))

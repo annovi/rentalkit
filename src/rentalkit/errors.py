@@ -27,8 +27,17 @@ class WriteError(BackendError):
     """A remote write failed, partly failed, or could not be verified."""
 
 
+class NotSentError(WriteError):
+    """A write refused here, before anything was sent: nothing on the platform changed."""
+
+
 class AttachmentUnavailableError(BackendError):
     """An attachment exists but can no longer be downloaded (expired link)."""
+
+
+class AttachmentTooLargeError(AttachmentUnavailableError):
+    """An attachment is larger than what is downloaded. Asking again would only read
+    that much once more, so this answer is final."""
 
 
 class NotSupportedError(BackendError):

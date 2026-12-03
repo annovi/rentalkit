@@ -6,13 +6,13 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from rentalkit.errors import RentalkitError
+from rentalkit.errors import AuthError, RentalkitError
 from rentalkit.models import Attachment, Guest, Message, Sender
 from rentalkit.services import documents, idscan
 from rentalkit.services import guests as guest_service
 from rentalkit.services.documents import Vault
 from rentalkit.services.idscan import Identity
-from rentalkit.services.sync import sync_all
+from rentalkit.services.sync import LAST_SYNC_KEY, sync_all
 from tests.fakes import JPG, PNG, FakeBackend, make_reservation
 
 ADA = Guest(surname="EXAMPLE", given_names="ADA", sex="F", birth_date=date(1985, 5, 5),
@@ -110,3 +110,77 @@ def test_retention_counts_from_the_end_of_the_stay(backend, store, vault, config
 
     off = sync_all(backend, store, vault, config, reader=reader)
     assert (off.purged, off.guests_purged) == (0, 0), "retention_days = 0 never purges"
+
+
+def nothing_to_read(data: bytes, ext: str) -> list[Identity]:
+    return []
+
+
+def test_a_guest_who_books_months_ahead_has_the_picture_fetched_at_once(
+    backend, store, vault, config
+) -> None:
+    """Guests write when they book. A link to a picture does not wait for the arrival."""
+    far = config.today() + timedelta(days=200)
+    backend.reservations.append(make_reservation(
+        "2", "HMSYNTH002", arrival=far, departure=far + timedelta(days=3)))
+    backend.threads["2"] = [
+        Message(backend="fake", id="f1", reservation_id="2", sender=Sender.guest,
+                sent_at=datetime(2026, 12, 1, 9, 0, tzinfo=UTC), body="our IDs",
+                attachments=[Attachment(backend="fake", message_id="f1", inline_data=JPG)])]
+    near = sync_all(backend, store, vault, config, ahead_days=30, reader=nothing_to_read)
+    assert (near.threads, near.documents_stored) == (1, 1)
+    report = sync_all(backend, store, vault, config, reader=nothing_to_read)
+    assert report.ok and (report.threads, report.documents_stored) == (2, 1)
+    assert [doc.res_key for doc in store.documents()] == ["HMSYNTH001", "HMSYNTH002"]
+
+
+def test_the_outcome_is_recorded_whatever_goes_wrong(
+    backend, store, vault, config, monkeypatch
+) -> None:
+    def broken(reservation_id: str) -> list[Message]:
+        raise ValueError("a guest name could be in this text")
+
+    monkeypatch.setattr(backend, "list_messages", broken)
+    report = sync_all(backend, store, vault, config, reader=nothing_to_read)
+    assert not report.ok
+    assert report.errors == ["unexpected error (ValueError); run the step by itself with "
+                             "--verbose to see where"]
+    recorded = store.get_meta(LAST_SYNC_KEY, "fake")
+    assert " error " in recorded and "guest name" not in recorded
+
+
+def test_no_access_in_the_documents_step_is_an_error_and_costs_no_try(
+    backend, store, vault, config, monkeypatch
+) -> None:
+    def refused(attachment: Attachment) -> bytes:
+        raise AuthError("fake: the token was rejected")
+
+    monkeypatch.setattr(backend, "fetch_attachment", refused)
+    report = sync_all(backend, store, vault, config, reader=nothing_to_read)
+    assert report.errors == ["documents: fake: the token was rejected"]
+    (row,) = store.thread_attachments("HMSYNTH001")
+    assert (row.status, row.attempts) == ("pending", 0)
+    assert " error " in store.get_meta(LAST_SYNC_KEY, "fake")
+
+
+def test_the_sync_says_when_it_removed_what_was_no_document(
+    backend, store, vault, config
+) -> None:
+    from pathlib import Path
+
+    backend.threads["1"] = [
+        Message(backend="fake", id="m1", reservation_id="1", sender=Sender.guest,
+                sent_at=datetime(2026, 12, 1, 10, 0, tzinfo=UTC), body="Here is my ID",
+                attachments=[Attachment(backend="fake", message_id="m1",
+                                        url="https://files.example.invalid/a")])]
+    backend.blobs[("m1", 0)] = bytes(range(256))
+    assert sync_all(backend, store, vault, config, reader=nothing_to_read).documents_stored == 1
+    (doc,) = store.documents()
+    vault.write(Path(doc.path), b"<html>Please sign in</html>")
+    store.set_meta(documents.JUNK_CHECKED_KEY, "")
+    backend.blobs[("m1", 0)] = PNG
+
+    report = sync_all(backend, store, vault, config, reader=nothing_to_read)
+    assert report.ok and (report.documents_discarded, report.documents_stored) == (1, 1)
+    assert any("were not documents" in note for note in report.notes)
+    assert [d.ext for d in store.documents()] == ["png"]

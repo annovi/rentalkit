@@ -8,6 +8,7 @@ on purpose. Log lines and audit records carry ids and counts only.
 from __future__ import annotations
 
 import logging
+import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -17,7 +18,7 @@ from ..config import Config
 from ..countries import to_alpha3
 from ..errors import RentalkitError
 from ..models import Guest, Reservation, ReservationStatus
-from ..store import GuestRow, Store
+from ..store import DocumentRow, GuestRow, Store
 from . import idscan
 from .documents import Vault
 from .idscan import Identity
@@ -25,6 +26,16 @@ from .idscan import Identity
 log = logging.getLogger("rentalkit.guests")
 
 Reader = Callable[[bytes, str], list[Identity]]
+# How long a reading that nobody watches may take: the one inside a sync, and the one a
+# web page waits for. Reading one document takes seconds, and a run that brings a year
+# of pictures would otherwise sit for minutes without a word. What is left is read by
+# the next run.
+READ_BUDGET_SECONDS = 120.0
+
+
+def _clock() -> float:
+    """Seconds, to measure how long a reading has taken. Tests put their own here."""
+    return time.monotonic()
 
 
 @dataclass
@@ -46,6 +57,10 @@ class ScanSummary:
     guests_completed: int = 0  # existing guests that gained missing fields
     nothing_found: int = 0
     failed: int = 0
+    left: int = 0  # documents still to be read: the time this run was given ran out
+    # documents not read because every stay they belong to is one whose guests the
+    # retention has erased
+    beyond_retention: int = 0
     notes: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
@@ -136,6 +151,125 @@ def _fill_gaps(base: Guest, extra: Guest) -> Guest:
     return base.model_copy(update=update) if update else base
 
 
+def retention_cutoff(config: Config) -> date | None:
+    """The day before which a stay must have ended for the retention to erase its guest
+    data, or None when `retention_days` is 0 and nothing is erased by itself. It is the
+    day the purge inside a sync works with (see `purge`)."""
+    if config.retention_days < 1:
+        return None
+    return config.today() - timedelta(days=config.retention_days)
+
+
+def past_retention(config: Config, reservation: Reservation) -> bool:
+    """Whether this stay ended so long ago that the retention erases its guest data."""
+    kept_from = retention_cutoff(config)
+    return kept_from is not None and reservation.departure < kept_from
+
+
+def _to_read(
+    store: Store, res_key: str | None, rescan: bool, kept_from: date | None = None
+) -> list[tuple[DocumentRow, list[str]]]:
+    """Each stored document with the stays it still has to be read for.
+
+    A document belongs to the stay it was filed under and to every stay one of whose
+    messages carried the same file again (a guest who comes back): each of them gets its
+    own guests from it. With `res_key` only that stay is looked at; with `rescan` also
+    what was read before. The stays that began last come first, so that a run with
+    limited time reads what matters now; within one stay the documents keep the order
+    in which they came, which is the order of its guests.
+
+    `kept_from` is `retention_cutoff`: a reading of all documents leaves out the stays
+    that ended before that day. Their guests were erased, down to the nationality, so
+    the person in a document cannot be told from them any more: a reading would add
+    that person a second time, with all the personal data, and the next purge would
+    leave one guest too many in the head count. This matters when pictures of earlier
+    stays arrive only now. A stay that is asked for by its key is always read.
+    """
+    known: dict[str, Reservation | None] = {}
+
+    def reservation(stay: str) -> Reservation | None:
+        if stay not in known:
+            known[stay] = store.find_reservation(stay)
+        return known[stay]
+
+    def erased(stay: str) -> bool:
+        if kept_from is None:
+            return False  # no retention: nothing to look up
+        found = reservation(stay)
+        return found is not None and found.departure < kept_from
+
+    work: list[tuple[DocumentRow, list[str]]] = []
+    for doc in store.documents(res_key):
+        stays = [res_key] if res_key else [stay for stay in store.document_keys(doc.id)
+                                           if not erased(stay)]
+        stays = [stay for stay in stays
+                 if rescan or store.document_scan(doc.sha256, stay) is None]
+        if stays:
+            work.append((doc, stays))
+
+    def arrival(stay: str) -> date:
+        found = reservation(stay)
+        return found.arrival if found else date.min
+
+    work.sort(key=lambda item: max(arrival(stay) for stay in item[1]), reverse=True)
+    return work
+
+
+def unread(store: Store, kept_from: date | None = None) -> int:
+    """How many stored documents have not been read for guest data yet. With
+    `kept_from`, those of stays the retention has erased are not counted: no run reads
+    them by itself (see `_to_read`)."""
+    return len(_to_read(store, None, False, kept_from))
+
+
+def _identities(
+    doc: DocumentRow, vault: Vault, reader: Reader, summary: ScanSummary
+) -> list[Identity] | None:
+    """What the reader finds in one document, or None when it could not be read."""
+    try:
+        return reader(vault.read(doc.path), doc.ext)
+    except RentalkitError as exc:
+        summary.failed += 1
+        if str(exc) not in summary.notes:
+            summary.notes.append(str(exc))
+    except Exception as exc:  # noqa: BLE001 - one bad file must not stop the run
+        log.warning("document %s could not be read: %s", doc.id, type(exc).__name__)
+        summary.failed += 1
+    return None
+
+
+def _typed_in(vault: Vault, rows: list[GuestRow], identity: Identity) -> bool:
+    """Whether the person a document shows was typed in by hand for this stay already:
+    a guest that no reading produced, with the same date of birth."""
+    born = identity.guest.birth_date
+    if born is None:
+        return False
+    return any(row.person is None and _entry(vault, row).guest.birth_date == born
+               for row in rows)
+
+
+def _propose(
+    store: Store, vault: Vault, stay: str, doc: DocumentRow, identity: Identity,
+    summary: ScanSummary,
+) -> None:
+    """Make the person read from a document a guest of this stay, unless already one."""
+    person = vault.fingerprint(f"{stay}|{identity.person_key}")
+    rows = store.guests(stay)
+    known = next((row for row in rows if row.person == person), None)
+    if known is None:
+        if _typed_in(vault, rows, identity):
+            return  # the owner's own entry stands as it is
+        store.add_guest(stay, data=_sealed(vault, identity.guest), source="scan",
+                        confirmed=False, person=person, document_sha=doc.sha256)
+        summary.guests_added += 1
+    elif not known.confirmed:
+        current = _entry(vault, known).guest
+        merged = _fill_gaps(current, identity.guest)
+        if merged != current:
+            store.update_guest(known.id, data=_sealed(vault, merged), confirmed=False)
+            summary.guests_completed += 1
+
+
 def scan_documents(
     store: Store,
     vault: Vault,
@@ -143,52 +277,55 @@ def scan_documents(
     *,
     res_key: str | None = None,
     rescan: bool = False,
+    budget: float | None = None,
+    clock: Callable[[], float] | None = None,
+    progress: Callable[[int, int], None] | None = None,
+    kept_from: date | None = None,
 ) -> ScanSummary:
     """Read every stored document not read yet and turn what is found into guests.
 
-    A person already known in the reservation (same birth date) is not added twice: a
-    second document only fills in what is still missing, and never changes a guest that
-    was confirmed by hand.
+    What a document shows is filed under the stay the document belongs to, or under
+    `res_key` when one is asked for. A person already known in the reservation (same
+    birth date) is not added twice: a second document only fills in what is still
+    missing, and never changes a guest that was confirmed by hand. A guest typed in by
+    hand with that birth date is that person: nothing is added and nothing is changed.
+
+    Reading takes seconds for each document. `budget` is how many seconds this run may
+    spend: when they are used up the rest waits for the next run and is counted in
+    `left`. At least one document is read, so every run gets somewhere. `progress` is
+    told after each document how many of how many are done.
+
+    With `kept_from` (`retention_cutoff`) and no `res_key`, the stays whose guests the
+    retention has erased are left out, and `beyond_retention` says how many documents
+    were not read for that reason.
     """
     summary = ScanSummary()
-    for doc in store.documents(res_key):
-        if not rescan and store.document_scan(doc.sha256) is not None:
-            continue
+    work = _to_read(store, res_key, rescan, kept_from)
+    if res_key is None and kept_from is not None:
+        summary.beyond_retention = len(_to_read(store, None, rescan)) - len(work)
+    clock = clock or _clock
+    started = clock()
+    for done, (doc, stays) in enumerate(work):
+        if budget is not None and done and clock() - started >= budget:
+            summary.left = len(work) - done
+            break
         summary.documents += 1
-        try:
-            identities = reader(vault.read(doc.path), doc.ext)
-        except RentalkitError as exc:
-            summary.failed += 1
-            if str(exc) not in summary.notes:
-                summary.notes.append(str(exc))
-            store.set_document_scan(doc.sha256, doc.res_key, "failed")
-            continue
-        except Exception as exc:  # noqa: BLE001 - one bad file must not stop the run
-            log.warning("document %s could not be read: %s", doc.id, type(exc).__name__)
-            summary.failed += 1
-            store.set_document_scan(doc.sha256, doc.res_key, "failed")
-            continue
-        if not identities:
+        identities = _identities(doc, vault, reader, summary)
+        if identities is None:
+            outcome = "failed"
+        elif not identities:
             summary.nothing_found += 1
-            store.set_document_scan(doc.sha256, doc.res_key, "none")
-            continue
-        summary.recognised += 1
-        for identity in identities:
-            person = vault.fingerprint(f"{doc.res_key}|{identity.person_key}")
-            known = next((row for row in store.guests(doc.res_key) if row.person == person),
-                         None)
-            if known is None:
-                store.add_guest(doc.res_key, data=_sealed(vault, identity.guest), source="scan",
-                                confirmed=False, person=person, document_sha=doc.sha256)
-                summary.guests_added += 1
-            elif not known.confirmed:
-                current = _entry(vault, known).guest
-                merged = _fill_gaps(current, identity.guest)
-                if merged != current:
-                    store.update_guest(known.id, data=_sealed(vault, merged), confirmed=False)
-                    summary.guests_completed += 1
-        store.set_document_scan(doc.sha256, doc.res_key, identities[0].kind)
-        log.info("document %s read: %s person(s)", doc.id, len(identities))
+            outcome = "none"
+        else:
+            summary.recognised += 1
+            outcome = identities[0].kind
+            log.info("document %s read: %s person(s)", doc.id, len(identities))
+        for stay in stays:
+            for identity in identities or []:
+                _propose(store, vault, stay, doc, identity, summary)
+            store.set_document_scan(doc.sha256, stay, outcome)
+        if progress is not None:
+            progress(done + 1, len(work))
     return summary
 
 

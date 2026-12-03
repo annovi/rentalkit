@@ -9,13 +9,17 @@ from ..errors import RentalkitError
 from ..models import Reservation, ReservationStatus
 from ..store import Store
 
-DEFAULT_SPAN_DAYS = 365
+DEFAULT_BACK_DAYS = 365
+# Two years, as for the conversations (messages.AHEAD_DAYS): a booking whose dates are
+# moved to more than a year ahead has to be listed again, or it would keep its old dates
+# in the list, in the monthly report and among the next arrivals.
+DEFAULT_AHEAD_DAYS = 730
 ACTIVE = (ReservationStatus.confirmed, ReservationStatus.request)
 
 
 def default_window(today: date) -> tuple[date, date]:
-    """12 months back, 12 months ahead."""
-    return today - timedelta(days=DEFAULT_SPAN_DAYS), today + timedelta(days=DEFAULT_SPAN_DAYS)
+    """12 months back, 24 months ahead."""
+    return today - timedelta(days=DEFAULT_BACK_DAYS), today + timedelta(days=DEFAULT_AHEAD_DAYS)
 
 
 def sync_reservations(

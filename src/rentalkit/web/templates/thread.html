@@ -13,7 +13,7 @@
   <div class="thumbs">
   {% for d in documents %}
     <a href="/documents/{{ d.id }}/view" target="_blank" rel="noopener">
-      {% if d.mime_type.startswith("image/") and d.ext in ("jpg", "png", "gif", "webp") %}<img src="/documents/{{ d.id }}/view" alt="document {{ d.id }}">{% endif %}
+      {% if d.ext in shown_pictures %}<img src="/documents/{{ d.id }}/view" alt="document {{ d.id }}">{% endif %}
       document {{ d.id }} ({{ d.ext }})
     </a>
   {% endfor %}
@@ -23,13 +23,41 @@
 
 <div class="panel">
   {% for m in thread %}
-  <div class="msg {{ m.sender.value }}">
-    <div class="meta">{{ m.sender.value }} · {{ m.sent_at | stamp }}</div>
+  <div class="msg {{ m.sender.value }}{{ " unconfirmed" if m.unconfirmed }}">
+    <div class="meta">{{ m.sender.value }} · {{ m.sent_at | stamp }}{% if m.pending and not m.unconfirmed %} · handed to {{ backend_name }}, being delivered{% endif %}</div>
     <div class="body">{{ m.body }}</div>
+    {% if m.unconfirmed %}
+    <div class="attached missed">{% if m.unchecked %}Sent from here, but the conversation at {{ backend_name }} could not be
+    read since{% else %}Sent from here, but the conversation at {{ backend_name }} did not show it
+    minutes later{% endif %}: it may not have reached the guest. Look on the booking platform before you write again.</div>
+    {% endif %}
+    {% for a in pictures.get(m.id, []) %}
+    <div class="attached {{ a.status }}">attachment{{ " " ~ loop.index if loop.length > 1 }}:
+      {% if a.document_id %}<a href="/documents/{{ a.document_id }}/view" target="_blank" rel="noopener">{{ a | attachment_state }}</a>
+      {% else %}{{ a | attachment_state }}{% endif %}
+    </div>
+    {% endfor %}
   </div>
   {% else %}
   <p class="muted">No messages cached for this reservation.</p>
   {% endfor %}
+  {% if caps.attachments %}
+  {% if unchecked %}
+  <p class="attached missed">An earlier version stored this conversation as text only: the pictures in it are not
+  known here yet. The button below reads it again and downloads them.</p>
+  {% endif %}
+  <form class="row suggest" method="post" action="/messages/{{ reservation.key }}/attachments">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="plain" type="submit">{% if not thread %}Read this conversation and download its attachments{% elif unchecked %}Read this conversation again and download its attachments{% elif open_pictures %}Download the {{ open_pictures }} attachment(s) not stored yet{% else %}Look for attachments again{% endif %}</button>
+    <span class="muted">Asks {{ backend_name }} for this conversation{{ " again" if thread }} and stores what it hands out.
+    A picture that can no longer be fetched has to be saved from the booking platform and added on the
+    <a href="/guests/{{ reservation.key }}">guest page</a>.</span>
+  </form>
+  {% endif %}
+  {% if not caps.attachments and thread %}
+  <p class="muted">{{ backend_name }} does not pass on the pictures guests send: save them from the booking
+  platform and add them on the <a href="/guests/{{ reservation.key }}">guest page</a>.</p>
+  {% endif %}
   {% if unread %}
   <form method="post" action="/messages/{{ reservation.key }}/read">
     <input type="hidden" name="csrf" value="{{ csrf }}">

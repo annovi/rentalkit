@@ -3,5 +3,5 @@
 {% block content %}
 <h1>That did not work</h1>
 <p class="flash error">{{ message }}</p>
-<p><a href="/">Back to the overview</a></p>
+<p>{% if path.startswith("/exports") %}<a href="/exports">Back to Exports</a> · {% elif path.startswith("/guests") %}<a href="/guests">Back to Guests</a> · {% endif %}<a href="/">Back to the overview</a></p>
 {% endblock %}

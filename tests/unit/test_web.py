@@ -214,6 +214,65 @@ def test_reply_is_previewed_before_it_is_sent(web) -> None:
     assert empty.status_code == 400 and "write a message" in empty.text
 
 
+def test_a_reply_delivered_in_the_background_is_shown_and_flagged_when_it_never_shows(
+        web, monkeypatch) -> None:
+    client, state, backend, _, csrf = synced(web)
+    backend.delivers_later = True
+    sent = client.post("/messages/HMSYNTH001/send", data={"csrf": csrf, "body": "See you soon"})
+    assert sent.status_code == 303
+    page = client.get("/messages/HMSYNTH001").text
+    assert "Message handed to fake, which delivers it in the background" in page
+    assert "handed to fake, being delivered" in page and "See you soon" in page
+    assert "may not have reached the guest" not in page
+
+    # Ten minutes on, a reading of the conversation still does not show it.
+    from rentalkit import store as store_module
+    moment = datetime.now(UTC) + timedelta(minutes=10)
+    monkeypatch.setattr(store_module, "_now", lambda: moment.isoformat(timespec="seconds"))
+    assert client.post("/sync", data={"csrf": csrf}).status_code == 303
+    page = client.get("/messages/HMSYNTH001").text
+    assert "it may not have reached the guest" in page and "See you soon" in page
+    assert "being delivered" not in page
+
+    # The platform's copy arrives after all: one message, no warning.
+    backend.threads["1"].append(Message(
+        backend="fake", id="m9", reservation_id="1", sender=Sender.host, body="See you soon",
+        sent_at=datetime.now(UTC)))
+    assert client.post("/sync", data={"csrf": csrf}).status_code == 303
+    page = client.get("/messages/HMSYNTH001").text
+    assert page.count("See you soon") == 1 and "may not have reached" not in page
+
+
+def test_a_price_write_taken_and_not_shown_yet_is_not_called_verified(web) -> None:
+    client, state, backend, arrival, csrf = synced(web)
+    state.backend = backend = type(backend)(write_settle_seconds=0.02)
+    start, end = arrival + timedelta(days=30), arrival + timedelta(days=33)
+    backend.set_calendar(start, end, "100")
+    backend.ignore_writes = True
+    csv_bytes = f"start_date,end_date,price\n{start},{end},130\n".encode()
+    preview = client.post("/prices/preview", data={"csrf": csrf},
+                          files={"csv_file": ("prices.csv", csv_bytes, "text/csv")})
+    pending = re.search(r'name="token" value="([^"]+)"', preview.text).group(1)
+    done = client.post("/prices/apply", data={"csrf": csrf, "token": pending, "confirm": "apply"})
+    assert done.status_code == 303
+    page = client.get("/prices").text
+    assert "took the 4 date(s) and applies them in the background" in page
+    assert "4 did not show the new values yet. Nothing was refused." in page
+    assert "written and verified" not in page
+    detail = state.open_store().audit_log()[0]["detail"]
+    assert (detail["verified"], detail["pending"]) == (False, True)
+
+
+def test_prices_further_ahead_than_the_calendar_takes_are_refused_at_the_preview(web) -> None:
+    client, state, backend, arrival, csrf = synced(web)
+    state.backend = type(backend)(price_horizon_days=30)
+    start = state.config.today() + timedelta(days=20)
+    csv_bytes = f"start_date,end_date,price\n{start},{start + timedelta(days=20)},130\n".encode()
+    preview = client.post("/prices/preview", data={"csrf": csrf},
+                          files={"csv_file": ("prices.csv", csv_bytes, "text/csv")})
+    assert preview.status_code == 400 and "up to 30 days ahead" in preview.text
+
+
 def test_mark_read(web) -> None:
     client, _, backend, _, csrf = synced(web)
     assert client.post("/messages/HMSYNTH001/read", data={"csrf": csrf}).status_code == 303
@@ -432,7 +491,7 @@ def test_reading_documents_says_what_is_missing(web) -> None:
 
 def test_export_preview_and_download(web) -> None:
     client, state, _, arrival, csrf = synced(web)
-    assert "No export profile found" in client.get("/exports").text
+    assert "No export profile is installed yet" in client.get("/exports").text
     shutil.copytree(EXAMPLES, state.config.exports_dir)
     (state.config.exports_dir / "broken.toml").write_text('records = "nonsense"\n')
     page = client.get("/exports")
@@ -587,3 +646,278 @@ def test_a_suggested_reply_lands_in_the_box_and_is_never_sent(web, monkeypatch) 
     failed = client.post("/messages/HMSYNTH001/suggest", data={"csrf": csrf})
     assert failed.status_code == 400 and "does not answer" in failed.text
     assert "Traceback" not in failed.text and len(backend.sent) == 1
+
+
+def bundle_zip(tmp_path: Path, *, code: str = "") -> bytes:
+    """The example profiles as a bundle whose statistics profile still needs a code."""
+    import zipfile
+
+    path = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        for source in sorted(EXAMPLES.iterdir()):
+            data = source.read_bytes()
+            if source.name == "statistics-example.toml":
+                data = data.replace(b'property_code = "EXAMPLE-0001"',
+                                    f'property_code = "{code}"'.encode())
+            archive.writestr(f"bundle/exports/{source.name}", data)
+        archive.writestr("bundle/README.md", "notes")
+    return path.read_bytes()
+
+
+def test_profiles_are_installed_and_set_up_in_the_browser(web, tmp_path) -> None:
+    client, state, _, arrival, csrf = synced(web)
+    month = f"{arrival:%Y-%m}"
+    empty = client.get("/exports")
+    assert "No export profile is installed yet" in empty.text
+    assert 'action="/exports/install"' in empty.text and "you only write a profile" in empty.text
+
+    upload = client.post("/exports/install", data={"csrf": csrf}, files=[
+        ("files", ("bundle.zip", bundle_zip(tmp_path), "application/zip"))])
+    assert upload.status_code == 303 and upload.headers["location"] == "/exports"
+    page = client.get("/exports")
+    assert "2 profile(s) installed (register-example, statistics-example)" in page.text
+    assert "3 code table(s) written" in page.text
+    assert "needs your own <strong>property_code</strong>" in page.text
+    assert sorted(p.name for p in state.config.exports_dir.iterdir()) == sorted(
+        p.name for p in EXAMPLES.iterdir())
+
+    not_yet = client.post("/exports/preview", data={
+        "csrf": csrf, "profile": "statistics-example", "month": month})
+    assert not_yet.status_code == 400 and "still needs your own property_code" in not_yet.text
+    assert client.post("/exports/value", data={
+        "csrf": csrf, "profile": "statistics-example", "name": "property_code",
+        "value": " "}).status_code == 400
+    saved = client.post("/exports/value", data={
+        "csrf": csrf, "profile": "statistics-example", "name": "property_code",
+        "value": "MY-CODE-7"})
+    assert saved.status_code == 303
+    page = client.get("/exports")
+    assert "property_code saved in profile statistics-example" in page.text
+    assert "needs your own" not in page.text
+    download = client.post("/exports/download", data={
+        "csrf": csrf, "profile": "statistics-example", "month": month})
+    assert json.loads(download.content)[0]["property"] == "MY-CODE-7"
+
+    files = [("files", (p.name, p.read_bytes(), "text/plain")) for p in sorted(EXAMPLES.iterdir())]
+    again = client.post("/exports/install", data={"csrf": csrf}, files=files)
+    assert again.status_code == 303
+    page = client.get("/exports")
+    assert "Kept as they are, because yours differ from the upload: statistics-example" in \
+        page.text and "1 profile(s) already there (register-example)" in page.text
+    replaced = client.post("/exports/install", data={"csrf": csrf, "replace": "true"},
+                           files=files)
+    assert replaced.status_code == 303
+    assert "1 profile(s) replaced (statistics-example)" in client.get("/exports").text
+    kept = client.post("/exports/download", data={
+        "csrf": csrf, "profile": "statistics-example", "month": month})
+    assert json.loads(kept.content)[0]["property"] == "MY-CODE-7", "the code is carried over"
+
+    for name, data, why in (
+        ("notes.txt", b"hello", "not a usable file name"),
+        ("broken.toml", b'records = "nonsense"\n', "invalid export profile broken.toml"),
+        ("evil.zip", b"PK\x03\x04 not a zip", "cannot read the zip file"),
+    ):
+        refused = client.post("/exports/install", data={"csrf": csrf},
+                              files=[("files", (name, data, "application/octet-stream"))])
+        assert refused.status_code == 400 and why in refused.text, name
+    assert not (state.config.exports_dir / "broken.toml").exists()
+    assert client.post("/exports/install", files=files).status_code == 403, "CSRF"
+    assert client.post("/exports/value", data={
+        "csrf": csrf, "profile": "../x", "name": "a", "value": "b"}).status_code == 400
+    client.cookies.clear()
+    assert client.post("/exports/install", data={"csrf": csrf}, files=files).status_code in (
+        303, 403)
+    assert client.get("/exports").status_code == 303
+
+
+def test_the_thread_says_what_became_of_each_attachment(web) -> None:
+    client, state, backend, _ = web
+    sent = datetime(2026, 12, 1, 11, 0, tzinfo=UTC)
+    backend.threads["1"].append(
+        Message(backend="fake", id="m2", reservation_id="1", sender=Sender.guest, sent_at=sent,
+                body="and my partner's", attachments=[Attachment(
+                    backend="fake", message_id="m2",
+                    url="https://files.example.invalid/secret-path?signature=abc")]))
+    csrf = login(client)
+    assert client.post("/sync", data={"csrf": csrf}).status_code == 303
+    assert "The <a href=\"/documents\">Documents</a> page says which and why" in \
+        client.get("/").text
+
+    page = client.get("/messages/HMSYNTH001").text
+    assert "stored as document 1" in page and 'href="/documents/1/view"' in page
+    assert "could not be downloaded: expired" in page
+    assert "Download the 1 attachment(s) not stored yet" in page
+    assert "secret-path" not in page and "signature" not in page, "links are never shown"
+    listing = client.get("/documents").text
+    assert "Attachments that could not be downloaded" in listing and "expired" in listing
+    assert 'href="/messages/HMSYNTH001"' in listing and "secret-path" not in listing
+
+    backend.blobs[("m2", 0)] = JPG  # the platform hands the picture out again
+    fetched = client.post("/messages/HMSYNTH001/attachments", data={"csrf": csrf})
+    assert fetched.status_code == 303 and fetched.headers["location"] == "/messages/HMSYNTH001"
+    page = client.get("/messages/HMSYNTH001").text
+    assert "1 attachment(s) stored, 0 already there, 0 could not be downloaded." in page
+    assert "stored as document 2" in page and "Look for attachments again" in page
+    assert "Attachments that could not be downloaded" not in client.get("/documents").text
+    assert client.get("/documents/2/view").content == JPG
+
+    assert client.post("/messages/HMSYNTH001/attachments").status_code == 403, "CSRF"
+    assert client.post("/messages/NOPE/attachments", data={"csrf": csrf}).status_code == 400
+
+
+def test_pictures_of_an_older_stay_can_be_fetched_from_its_thread(web) -> None:
+    from rentalkit.services import messages
+
+    client, state, backend, _ = web
+    past = state.config.today() - timedelta(days=200)
+    backend.reservations.append(make_reservation(
+        "4", "HMSYNTH004", arrival=past, departure=past + timedelta(days=3)))
+    backend.threads["4"] = [
+        Message(backend="fake", id="old1", reservation_id="4", sender=Sender.guest,
+                sent_at=datetime(2026, 5, 1, 10, 0, tzinfo=UTC), body="our passports",
+                attachments=[Attachment(backend="fake", message_id="old1", inline_data=JPG)]),
+        Message(backend="fake", id="old2", reservation_id="4", sender=Sender.host,
+                sent_at=datetime(2026, 5, 1, 11, 0, tzinfo=UTC), body="thank you"),
+    ]
+    backend.threads["1"] = [backend.threads["1"][0].model_copy(update={"attachments": []})]
+    csrf = login(client)
+    store = state.open_store()
+    messages.sync_messages(backend, store, today=state.config.today(), back_days=365)
+    store.close()
+
+    page = client.get("/messages/HMSYNTH004").text
+    assert "not downloaded, because this stay is outside the days the sync covers" in page
+    assert "Download the 1 attachment(s) not stored yet" in page
+    assert "1 attachment(s) of stays outside the days the sync covers" in \
+        client.get("/documents").text
+    assert client.post("/messages/HMSYNTH004/attachments",
+                       data={"csrf": csrf}).status_code == 303
+    page = client.get("/messages/HMSYNTH004").text
+    assert "1 attachment(s) stored" in page and "stored as document 1" in page
+
+    nothing = client.post("/messages/HMSYNTH001/attachments", data={"csrf": csrf})
+    assert nothing.status_code == 303
+    assert "fake reports no attachment in this conversation" in \
+        client.get("/messages/HMSYNTH001").text
+
+
+def test_no_attachment_button_without_attachment_support(tmp_path) -> None:
+    config = Config(docs_dir=tmp_path / "docs", db_path=tmp_path / "db" / "r.db",
+                    templates_dir=tmp_path / "templates", exports_dir=tmp_path / "exports")
+    secrets = MemorySecrets()
+    set_password(secrets, PASSWORD)
+    backend = FakeBackend(attachments=False)
+    arrival = config.today() + timedelta(days=5)
+    backend.reservations = [make_reservation("1", "HMSYNTH001", arrival=arrival,
+                                             departure=arrival + timedelta(days=2))]
+    backend.threads["1"] = [Message(backend="fake", id="m1", reservation_id="1",
+                                    sender=Sender.guest, body="hello",
+                                    sent_at=datetime(2026, 12, 1, 10, 0, tzinfo=UTC))]
+    client = TestClient(create_app(WebState(config, secrets, backend)), follow_redirects=False)
+    csrf = login(client)
+    client.post("/sync", data={"csrf": csrf})
+    page = client.get("/messages/HMSYNTH001").text
+    assert "/attachments" not in page
+    assert "fake does not pass on the pictures guests send" in page
+    refused = client.post("/messages/HMSYNTH001/attachments", data={"csrf": csrf})
+    assert refused.status_code == 501 and "not supported by fake" in refused.text
+    assert "Try all of them again" not in client.get("/documents").text
+    assert client.post("/documents/retry", data={"csrf": csrf}).status_code == 501
+
+
+def test_missed_pictures_are_tried_again_or_put_aside_on_the_documents_page(web) -> None:
+    client, state, backend, _ = web
+    for name in ("m2", "m3"):
+        backend.threads["1"].append(
+            Message(backend="fake", id=name, reservation_id="1", sender=Sender.guest,
+                    sent_at=datetime(2026, 12, 1, 11, 0, tzinfo=UTC), body="one more",
+                    attachments=[Attachment(
+                        backend="fake", message_id=name,
+                        url=f"https://files.example.invalid/secret-path/{name}?signature=abc")]))
+    csrf = login(client)
+    assert client.post("/sync", data={"csrf": csrf}).status_code == 303
+    listing = client.get("/documents").text
+    assert "Try all of them again" in listing and listing.count(">Dealt with</button>") == 2
+    assert "secret-path" not in listing and "signature" not in listing
+
+    backend.blobs[("m2", 0)] = JPG  # the platform hands this one out again
+    again = client.post("/documents/retry", data={"csrf": csrf})
+    assert again.status_code == 303 and again.headers["location"] == "/documents"
+    listing = client.get("/documents").text
+    assert "1 attachment(s) stored, 0 already there, 1 could not be downloaded." in listing
+    assert listing.count(">Dealt with</button>") == 1
+
+    aside = client.post("/documents/dismiss",
+                        data={"csrf": csrf, "key": "HMSYNTH001", "message": "m3"})
+    assert aside.status_code == 303
+    listing = client.get("/documents").text
+    assert "1 attachment(s) marked as dealt with" in listing
+    assert "Attachments that could not be downloaded" not in listing
+    assert "you marked it as dealt with" in client.get("/messages/HMSYNTH001").text
+    assert "could not be downloaded" not in client.get("/").text
+
+    assert client.post("/documents/retry").status_code == 403, "CSRF"
+    assert client.post("/documents/dismiss", data={"key": "HMSYNTH001"}).status_code == 403
+    state.sync_lock.acquire()
+    try:
+        client.post("/documents/retry", data={"csrf": csrf})
+    finally:
+        state.sync_lock.release()
+    assert "A sync is running" in client.get("/documents").text
+
+
+def test_pictures_that_wait_are_counted_on_the_overview(web, monkeypatch) -> None:
+    from rentalkit.errors import BackendError
+
+    client, state, backend, _ = web
+
+    def down(attachment: Attachment) -> bytes:
+        raise BackendError("network error downloading an attachment (ConnectTimeout)")
+
+    monkeypatch.setattr(backend, "fetch_attachment", down)
+    csrf = login(client)
+    client.post("/sync", data={"csrf": csrf})
+    assert "1 attachment(s) are waiting to be downloaded" in client.get("/").text
+    assert "1 attachment(s) are waiting to be downloaded" in client.get("/documents").text
+    page = client.get("/messages/HMSYNTH001").text
+    assert "not downloaded yet (last try: network error downloading an attachment" in page
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_picture_browsers_do_not_draw_is_shown_as_a_jpeg(web) -> None:
+    image = pytest.importorskip("PIL.Image")
+    import io
+
+    from rentalkit.services import documents
+
+    client, state, backend, _ = web
+    buffer = io.BytesIO()
+    image.new("RGB", (40, 30), (30, 90, 200)).save(buffer, format="TIFF")
+    tiff = buffer.getvalue()
+    backend.threads["1"] = [backend.threads["1"][0].model_copy(update={
+        "attachments": [Attachment(backend="fake", message_id="m1", inline_data=tiff)]})]
+    csrf = login(client)
+    client.post("/sync", data={"csrf": csrf})
+
+    shown = client.get("/documents/1/view")
+    assert shown.headers["content-type"] == "image/jpeg" and shown.content[:3] == b"\xff\xd8\xff"
+    assert shown.headers["content-disposition"] == 'inline; filename="document-1.jpg"'
+    original = client.get("/documents/1/view?original=1")
+    assert original.content == tiff
+    assert original.headers["content-disposition"] == 'attachment; filename="document-1.tif"'
+    thumbnail = '<img src="/documents/1/view"' in client.get("/messages/HMSYNTH001").text
+    assert thumbnail == documents.can_convert()
+
+
+def test_a_video_is_offered_as_a_download(web) -> None:
+    client, state, backend, _ = web
+    clip = (24).to_bytes(4, "big") + b"ftypmp42\x00\x00\x00\x00isommp42" + b"\x00" * 40
+    backend.threads["1"] = [backend.threads["1"][0].model_copy(update={
+        "attachments": [Attachment(backend="fake", message_id="m1", inline_data=clip)]})]
+    csrf = login(client)
+    client.post("/sync", data={"csrf": csrf})
+    page = client.get("/messages/HMSYNTH001").text
+    assert "document 1 (mp4)" in page and '<img src="/documents/1/view"' not in page
+    served = client.get("/documents/1/view")
+    assert served.headers["content-disposition"] == 'attachment; filename="document-1.mp4"'
+    assert served.headers["content-type"] == "application/octet-stream"

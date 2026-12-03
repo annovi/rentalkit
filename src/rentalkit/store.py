@@ -13,12 +13,20 @@ import os
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from .models import Attachment, InvoiceLine, Message, Reservation, ReservationStatus
+from .models import (
+    PENDING_PREFIX,
+    Attachment,
+    InvoiceLine,
+    Message,
+    Reservation,
+    ReservationStatus,
+    Sender,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS reservations (
@@ -64,6 +72,16 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_key ON messages (res_key);
 
+CREATE TABLE IF NOT EXISTS thread_readings (
+    backend TEXT NOT NULL,
+    res_key TEXT NOT NULL,
+    read_at TEXT,
+    failed_at TEXT,
+    refusals INTEGER NOT NULL DEFAULT 0,
+    refused_with TEXT,
+    PRIMARY KEY (backend, res_key)
+);
+
 CREATE TABLE IF NOT EXISTS attachments (
     backend TEXT NOT NULL,
     message_id TEXT NOT NULL,
@@ -76,6 +94,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     document_id INTEGER,
     error TEXT,
     updated_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (backend, message_id, idx)
 );
 
@@ -107,10 +126,11 @@ CREATE TABLE IF NOT EXISTS guests (
 CREATE INDEX IF NOT EXISTS guests_key ON guests (res_key);
 
 CREATE TABLE IF NOT EXISTS document_scans (
-    sha256 TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
     res_key TEXT NOT NULL,
     status TEXT NOT NULL,
-    scanned_at TEXT NOT NULL
+    scanned_at TEXT NOT NULL,
+    PRIMARY KEY (sha256, res_key)
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_vectors (
@@ -163,6 +183,56 @@ def _json(value: Any) -> str:
     return json.dumps(value, default=str, ensure_ascii=False)
 
 
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+# What can have happened to a picture a message announces:
+#   pending    queued; downloaded at the next sync
+#   stored     saved as a document (document_id)
+#   duplicate  the same content was already saved (document_id)
+#   missed     the platform no longer hands it out, or what it handed out was not a file;
+#              `error` says which. Tried again at later readings of its conversation,
+#              MAX_LINK_RETRIES times in all.
+#   skipped    seen, not asked for: the stay lies outside the window whose pictures are
+#              downloaded. Becomes pending when the owner asks for that conversation.
+#   purged     the document was deleted (retention); never downloaded again
+#   dismissed  missed, and the owner said it is dealt with (uploaded by hand, not needed)
+#   ignored    not kept: of a kind that is not (a video), or larger than what is
+#              downloaded; `error` says which. Never asked for again.
+ATTACHMENT_STATUSES = ("pending", "stored", "duplicate", "missed", "skipped", "purged",
+                       "dismissed", "ignored")
+# A missed picture is tried again by itself, at later readings of its conversation, until
+# it has been tried this many times. A refusal is often a passing one (a picture asked
+# for seconds after it was sent); one that lasts costs these few tries and no more.
+MAX_LINK_RETRIES = 5
+# A conversation the platform refuses by itself this many times (its answer about that one
+# conversation, not a platform that is down) is put aside: it is named, and no longer
+# asked for with the others. Reading it on request, or a sync that reaches it, lifts that.
+MAX_REFUSALS = 2
+VIDEO_REASON = ("it is a video; only pictures and PDF files are kept here (watch it on the "
+                "booking platform)")
+# Stands where a backend's name would, for a file the owner handed in: no channel manager
+# delivered it.
+MANUAL = "manual"
+# A reply sent from here is kept as it was sent until a reading of the conversation
+# brings the platform's own copy. One that a reading still does not show this long after
+# it was sent is marked as not confirmed; the mark is shown for PENDING_KEPT, counted
+# from the reading that set it, and then the reply is dropped.
+PENDING_GRACE = timedelta(minutes=5)
+PENDING_KEPT = timedelta(days=7)
+# A reply whose conversation could not be read at all since it was sent is marked the
+# same way once it is this old: nothing is known about it, and that must be said.
+UNREAD_GRACE = timedelta(days=1)
+# How far the platform's clock and this machine's may be apart.
+CLOCK_SKEW = timedelta(minutes=2)
+
+
+def not_kept(mime_type: str | None) -> str | None:
+    """Why an attachment announced as this kind is not downloaded, or None."""
+    return VIDEO_REASON if (mime_type or "").strip().lower().startswith("video/") else None
+
+
 @dataclass(frozen=True)
 class AttachmentRow:
     backend: str
@@ -174,6 +244,9 @@ class AttachmentRow:
     url: str | None
     status: str
     document_id: int | None
+    error: str | None = None
+    attempts: int = 0
+    updated_at: datetime | None = None
 
     def to_attachment(self) -> Attachment:
         return Attachment(
@@ -226,7 +299,39 @@ class Store:
         self._db = sqlite3.connect(self.path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(SCHEMA)
+        self._migrate()
         self._db.commit()
+
+    def _migrate(self) -> None:
+        """What changed in a table after a database may already exist."""
+        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(attachments)")}
+        if "attempts" not in columns:
+            self._db.execute(
+                "ALTER TABLE attachments ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(thread_readings)")}
+        if "refusals" not in columns:
+            self._db.execute(
+                "ALTER TABLE thread_readings ADD COLUMN refusals INTEGER NOT NULL DEFAULT 0")
+            self._db.execute("ALTER TABLE thread_readings ADD COLUMN refused_with TEXT")
+        key = [row["name"] for row in self._db.execute("PRAGMA table_info(document_scans)")
+               if row["pk"]]
+        if key == ["sha256"]:
+            # One record for each document became one for each document and stay: the
+            # same file can belong to two stays, and each is read for its own guests.
+            # What is on record stands for the stay the document was filed under. In one
+            # transaction, so that a run cut short leaves the table as it was.
+            self._db.commit()
+            self._db.execute("BEGIN")
+            self._db.execute("ALTER TABLE document_scans RENAME TO document_scans_before")
+            self._db.execute(
+                "CREATE TABLE document_scans (sha256 TEXT NOT NULL, res_key TEXT NOT NULL, "
+                "status TEXT NOT NULL, scanned_at TEXT NOT NULL, "
+                "PRIMARY KEY (sha256, res_key))")
+            self._db.execute(
+                "INSERT INTO document_scans (sha256, res_key, status, scanned_at) "
+                "SELECT sha256, res_key, status, scanned_at FROM document_scans_before")
+            self._db.execute("DROP TABLE document_scans_before")
+            self._db.commit()
 
     def close(self) -> None:
         self._db.close()
@@ -381,11 +486,20 @@ class Store:
     ) -> int:
         """Store messages and register their attachments. Returns how many are new.
 
-        With attachments=False only the text is kept: nothing is queued for download.
+        With attachments=False the text is kept and each attachment is only noted as
+        `skipped`: it is known to exist, and nothing is queued for download.
+
+        `messages` is a conversation as the platform listed it just now, so the reading
+        is put on record too (see `unchecked_threads`). A reply kept as it was sent is
+        not a reading and goes through `add_sent`.
         """
         now = _now()
         new = 0
+        messages = list(messages)
         for m in messages:
+            for old_id in m.previous_ids:
+                if old_id != m.id:
+                    self._adopt(m.backend, old_id, m.id, recheck=m.previous_shared)
             exists = self._db.execute(
                 "SELECT 1 FROM messages WHERE backend = ? AND id = ?", (m.backend, m.id)
             ).fetchone()
@@ -415,28 +529,254 @@ class Store:
                     now,
                 ),
             )
-            for a in m.attachments if attachments else []:
-                self._db.execute(
-                    """
-                    INSERT OR IGNORE INTO attachments
-                        (backend, message_id, idx, res_key, name, mime_type, url, updated_at)
-                    VALUES (?,?,?,?,?,?,?,?)
-                    """,
-                    (a.backend, a.message_id, a.index, reservation.key, a.name, a.mime_type,
-                     a.url, now),
-                )
-                if a.url:
-                    # A fresh link may replace an expired one for items not yet stored.
-                    self._db.execute(
-                        """
-                        UPDATE attachments SET url = ?, updated_at = ?
-                        WHERE backend = ? AND message_id = ? AND idx = ?
-                          AND status IN ('pending', 'missed')
-                        """,
-                        (a.url, now, a.backend, a.message_id, a.index),
-                    )
+            for a in m.attachments:
+                self._note_attachment(reservation.key, a, wanted=attachments, now=now)
+        # Also for a conversation that holds nothing: it was read, and that is known.
+        for backend in {reservation.backend, *(m.backend for m in messages)}:
+            self._note_reading(backend, reservation.key, now)
+        self._settle_sent(reservation.key, messages, now)
         self._db.commit()
         return new
+
+    def add_sent(self, reservation: Reservation, message: Message) -> None:
+        """Keep a reply as it was sent: the platform took it and delivers it in the
+        background, so its conversation does not show it yet. A later reading of the
+        conversation replaces it with the platform's own copy (see `_settle_sent`)."""
+        self._db.execute(
+            """
+            INSERT OR IGNORE INTO messages (backend, id, reservation_id, res_key, sent_at,
+                sender, body, remote_read, raw, synced_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+            (message.backend, message.id, message.reservation_id, reservation.key,
+             _iso(message.sent_at) or _now(), message.sender.value, message.body, None,
+             _json(message.raw), _now()),
+        )
+        self._db.commit()
+
+    def _settle_sent(self, res_key: str, listed: list[Message], now: str) -> None:
+        """What a reading of a conversation means for the replies sent from here that
+        are still kept as they were sent.
+
+        A copy that carries the reference of the reply has taken its place already (see
+        `_adopt`). Otherwise a host message with the same words, not older than the reply,
+        stands for it, whichever backend the reading came through. A reply that is in
+        neither way in a reading made minutes after it was sent is marked as not
+        confirmed, so the pages can say that it may not have reached the guest. The mark
+        stays for some days and then the reply is dropped: never before it was marked,
+        however late the first reading comes, or it would vanish without a word.
+        """
+        rows = self._db.execute(
+            "SELECT backend, id, sent_at, body, raw FROM messages "
+            "WHERE res_key = ? AND id LIKE ? ORDER BY sent_at, id",
+            (res_key, PENDING_PREFIX + "%"),
+        ).fetchall()
+        if not rows:
+            return
+        copies = [
+            m for m in listed
+            if m.sender is Sender.host and not m.pending
+            and not any(old.startswith(PENDING_PREFIX) for old in m.previous_ids)
+        ]
+        moment = datetime.fromisoformat(now)
+        for row in rows:
+            backend = row["backend"]
+            sent = _aware(datetime.fromisoformat(row["sent_at"])) if row["sent_at"] else moment
+            words = " ".join(row["body"].split())
+            copy = next(
+                (m for m in copies if " ".join(m.body.split()) == words
+                 and (m.sent_at is None or _aware(m.sent_at) >= sent - CLOCK_SKEW)), None)
+            raw = json.loads(row["raw"])
+            if copy is not None:
+                copies.remove(copy)
+                over = True  # the platform's copy stands for it
+            elif raw.get("unconfirmed"):
+                # The mark has had its days, counted from the reading that set it.
+                over = moment - self._marked_at(raw, sent) > PENDING_KEPT
+                if not over and raw.get("unread"):
+                    # Marked while the conversation could not be read (`settle_unread`).
+                    # Now it was read and does not show the reply: the mark says that.
+                    self._db.execute(
+                        "UPDATE messages SET raw = ?, synced_at = ? "
+                        "WHERE backend = ? AND id = ?",
+                        (_json({k: v for k, v in raw.items() if k != "unread"}), now,
+                         backend, row["id"]))
+            else:
+                over = False
+                if moment - sent > PENDING_GRACE:
+                    self._db.execute(
+                        "UPDATE messages SET raw = ?, synced_at = ? "
+                        "WHERE backend = ? AND id = ?",
+                        (_json({**raw, "unconfirmed": True, "unconfirmed_at": now}), now,
+                         backend, row["id"]))
+                    self._db.execute(
+                        "INSERT INTO audit (ts, backend, action, detail) VALUES (?,?,?,?)",
+                        (now, backend, "message.unconfirmed",
+                         _json({"reservation": res_key, "characters": len(row["body"])})))
+            if over:
+                self._db.execute(
+                    "DELETE FROM messages WHERE backend = ? AND id = ?", (backend, row["id"]))
+
+    @staticmethod
+    def _marked_at(raw: dict[str, Any], sent: datetime) -> datetime:
+        """When a kept reply was marked as not confirmed. A mark set before that time
+        was written down has none: its days count from the sending, as they did then."""
+        try:
+            return _aware(datetime.fromisoformat(raw["unconfirmed_at"]))
+        except (KeyError, TypeError, ValueError):
+            return sent
+
+    def settle_unread(self, res_key: str) -> None:
+        """What a conversation that cannot be read means for the replies to it that are
+        still kept as they were sent. (`_settle_sent` needs a reading that worked.)
+
+        Nothing is known about such a reply. One that is still kept UNREAD_GRACE after
+        it was sent is marked as not confirmed, so that the pages say it may not have
+        reached the guest; the mark stays for PENDING_KEPT and then the reply is dropped,
+        as after a reading. Without this, a reply to a conversation that the platform no
+        longer hands out would stay "being delivered", and its conversation would be
+        asked for at every run, for good. A reading that works later still puts the
+        platform's copy in its place.
+        """
+        now = _now()
+        moment = datetime.fromisoformat(now)
+        rows = self._db.execute(
+            "SELECT backend, id, sent_at, body, raw FROM messages "
+            "WHERE res_key = ? AND id LIKE ? ORDER BY sent_at, id",
+            (res_key, PENDING_PREFIX + "%"),
+        ).fetchall()
+        for row in rows:
+            sent = _aware(datetime.fromisoformat(row["sent_at"])) if row["sent_at"] else moment
+            raw = json.loads(row["raw"])
+            if raw.get("unconfirmed"):
+                if moment - self._marked_at(raw, sent) > PENDING_KEPT:
+                    self._db.execute("DELETE FROM messages WHERE backend = ? AND id = ?",
+                                     (row["backend"], row["id"]))
+            elif moment - sent > UNREAD_GRACE:
+                self._db.execute(
+                    "UPDATE messages SET raw = ?, synced_at = ? WHERE backend = ? AND id = ?",
+                    (_json({**raw, "unconfirmed": True, "unconfirmed_at": now, "unread": True}),
+                     now, row["backend"], row["id"]))
+                self._db.execute(
+                    "INSERT INTO audit (ts, backend, action, detail) VALUES (?,?,?,?)",
+                    (now, row["backend"], "message.unconfirmed",
+                     _json({"reservation": res_key, "characters": len(row["body"]),
+                            "conversation": "not read"})))
+        self._db.commit()
+
+    def kept_reply_keys(self) -> list[str]:
+        """The reservations that still hold a reply kept as it was sent (see `add_sent`):
+        only a reading of their conversation settles it."""
+        rows = self._db.execute(
+            "SELECT DISTINCT res_key FROM messages WHERE id LIKE ? ORDER BY res_key",
+            (PENDING_PREFIX + "%",),
+        ).fetchall()
+        return [row["res_key"] for row in rows]
+
+    def _adopt(self, backend: str, old_id: str, new_id: str, *, recheck: bool = False) -> None:
+        """A message known under `old_id` is the one now called `new_id`: move what is
+        stored for it, so that a changed id scheme does not show every message twice.
+
+        With `recheck` the old id stood for several messages. A picture stored under it
+        may be another message's, so its row waits for a new download, which finds the
+        stored document again by its content.
+        """
+        old = self._db.execute(
+            "SELECT local_read FROM messages WHERE backend = ? AND id = ?", (backend, old_id)
+        ).fetchone()
+        if old is not None:
+            taken = self._db.execute(
+                "SELECT 1 FROM messages WHERE backend = ? AND id = ?", (backend, new_id)
+            ).fetchone()
+            if taken:
+                self._db.execute(
+                    "UPDATE messages SET local_read = MAX(local_read, ?) "
+                    "WHERE backend = ? AND id = ?", (old["local_read"], backend, new_id))
+                self._db.execute(
+                    "DELETE FROM messages WHERE backend = ? AND id = ?", (backend, old_id))
+            else:
+                self._db.execute(
+                    "UPDATE messages SET id = ? WHERE backend = ? AND id = ?",
+                    (new_id, backend, old_id))
+        settled = ("stored", "duplicate", "purged", "dismissed")
+        for row in self._db.execute(
+            "SELECT idx, status FROM attachments WHERE backend = ? AND message_id = ?",
+            (backend, old_id),
+        ).fetchall():
+            old_key = (backend, old_id, row["idx"])
+            there = self._db.execute(
+                "SELECT status FROM attachments WHERE backend = ? AND message_id = ? AND idx = ?",
+                (backend, new_id, row["idx"]),
+            ).fetchone()
+            if there is not None and (there["status"] in settled or row["status"] not in settled):
+                self._db.execute(
+                    "DELETE FROM attachments WHERE backend = ? AND message_id = ? AND idx = ?",
+                    old_key)
+                continue
+            if there is not None:
+                self._db.execute(
+                    "DELETE FROM attachments WHERE backend = ? AND message_id = ? AND idx = ?",
+                    (backend, new_id, row["idx"]))
+            if recheck and row["status"] in ("stored", "duplicate"):
+                self._db.execute(
+                    "UPDATE attachments SET status = 'pending', document_id = NULL, "
+                    "attempts = 0, error = NULL "
+                    "WHERE backend = ? AND message_id = ? AND idx = ?", old_key)
+            self._db.execute(
+                "UPDATE attachments SET message_id = ? "
+                "WHERE backend = ? AND message_id = ? AND idx = ?", (new_id, *old_key))
+        self._db.execute(
+            "UPDATE documents SET message_id = ? WHERE backend = ? AND message_id = ?",
+            (new_id, backend, old_id))
+
+    def _note_attachment(self, res_key: str, a: Attachment, *, wanted: bool, now: str) -> None:
+        key = (a.backend, a.message_id, a.index)
+        row = self._db.execute(
+            "SELECT status, url, attempts FROM attachments "
+            "WHERE backend = ? AND message_id = ? AND idx = ?", key,
+        ).fetchone()
+        unwanted = not_kept(a.mime_type)
+        if row is None:
+            status = "ignored" if unwanted else "pending" if wanted else "skipped"
+            self._db.execute(
+                """
+                INSERT INTO attachments (backend, message_id, idx, res_key, name, mime_type,
+                    url, status, error, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+                """,
+                (*key, res_key, a.name, a.mime_type, a.url, status, unwanted, now),
+            )
+            return
+        status = row["status"]
+        if status not in ("pending", "missed", "skipped"):
+            return  # stored, duplicate or purged: nothing left to fetch
+        if unwanted:
+            # Queued before it was known to be of a kind that is not kept.
+            self._db.execute(
+                """
+                UPDATE attachments SET status = 'ignored', error = ?, mime_type = ?,
+                    url = ?, res_key = ?, updated_at = ?
+                WHERE backend = ? AND message_id = ? AND idx = ?
+                """,
+                (unwanted, a.mime_type, a.url or row["url"], res_key, now, *key),
+            )
+            return
+        fresh_link = bool(a.url) and a.url != row["url"]
+        if status == "skipped" and wanted:
+            status = "pending"
+        elif status == "missed" and wanted and row["attempts"] < MAX_LINK_RETRIES:
+            # What could not be had before is tried again at this reading, whether or not
+            # the platform issued a new link for it: a link that stays the same may have
+            # been refused only once.
+            status = "pending"
+        if status != row["status"] or fresh_link:
+            self._db.execute(
+                """
+                UPDATE attachments SET status = ?, url = ?, res_key = ?, updated_at = ?
+                WHERE backend = ? AND message_id = ? AND idx = ?
+                """,
+                (status, a.url or row["url"], res_key, now, *key),
+            )
 
     @staticmethod
     def _message(row: sqlite3.Row) -> Message:
@@ -483,8 +823,107 @@ class Store:
         result.sort(key=order)
         return result
 
+    def raw_messages(self, backend: str, *, res_key: str | None = None) -> list[sqlite3.Row]:
+        """Stored messages of one backend as rows (res_key, id, sender, body, raw)."""
+        query = "SELECT res_key, id, sender, body, raw FROM messages WHERE backend = ?"
+        values: list[Any] = [backend]
+        if res_key is not None:
+            query += " AND res_key = ?"
+            values.append(res_key)
+        return self._db.execute(query, values).fetchall()
+
     def thread_keys(self) -> list[str]:
         rows = self._db.execute("SELECT DISTINCT res_key FROM messages").fetchall()
+        return [row["res_key"] for row in rows]
+
+    # ------------------------------------------------- readings of a conversation
+
+    def _note_reading(self, backend: str, res_key: str, now: str) -> None:
+        self._db.execute(
+            "INSERT INTO thread_readings (backend, res_key, read_at) VALUES (?,?,?) "
+            "ON CONFLICT (backend, res_key) DO UPDATE SET read_at = excluded.read_at, "
+            "failed_at = NULL, refusals = 0, refused_with = NULL",
+            (backend, res_key, now),
+        )
+
+    def note_reading(self, backend: str, res_key: str) -> None:
+        """The conversation of this reservation was read from the platform by this
+        version: whatever it announces is on record from now on."""
+        self._note_reading(backend, res_key, _now())
+        self._db.commit()
+
+    def note_reading_failed(
+        self, backend: str, res_key: str, *, refused: str | None = None
+    ) -> None:
+        """A conversation could not be read. One that waits to be read again stays among
+        the unchecked ones, behind those that were not tried yet.
+
+        `refused` is the platform's answer when it refused this one conversation by
+        itself ("HTTP 404"): such tries are counted, and after MAX_REFUSALS of them the
+        conversation is put aside (see `refused_threads`). A platform that does not
+        answer says nothing about the conversation and is not counted. Never a text of
+        the platform's own: the answer is shown and logged.
+        """
+        self._db.execute(
+            "INSERT INTO thread_readings (backend, res_key, failed_at, refusals, refused_with) "
+            "VALUES (?,?,?,?,?) "
+            "ON CONFLICT (backend, res_key) DO UPDATE SET failed_at = excluded.failed_at, "
+            "refusals = refusals + excluded.refusals, "
+            "refused_with = COALESCE(excluded.refused_with, refused_with)",
+            (backend, res_key, _now(), int(refused is not None), refused),
+        )
+        self._db.commit()
+
+    def read_threads(self, backend: str) -> set[str]:
+        """The reservations whose conversation this version has read from this backend."""
+        rows = self._db.execute(
+            "SELECT res_key FROM thread_readings WHERE backend = ? AND read_at IS NOT NULL",
+            (backend,),
+        ).fetchall()
+        return {row["res_key"] for row in rows}
+
+    def refused_threads(self, backend: str) -> dict[str, str]:
+        """The conversations put aside: never read by this version, and refused by the
+        platform MAX_REFUSALS times or more. Each with the platform's last answer. Only
+        those whose reservation is still known from this backend."""
+        rows = self._db.execute(
+            """
+            SELECT t.res_key AS res_key, t.refused_with AS refused_with
+            FROM thread_readings t
+            WHERE t.backend = ? AND t.read_at IS NULL AND t.refusals >= ?
+                AND EXISTS (SELECT 1 FROM reservations r
+                            WHERE r.backend = t.backend AND r.res_key = t.res_key)
+            ORDER BY t.res_key
+            """,
+            (backend, MAX_REFUSALS),
+        ).fetchall()
+        return {row["res_key"]: row["refused_with"] or "refused" for row in rows}
+
+    def unchecked_threads(self, backend: str) -> list[str]:
+        """Conversations of this backend that hold stored messages and that this version
+        never read: never checked for attachments.
+
+        An earlier version kept the conversations of older stays as text and recorded
+        nothing for what they announce, so their pictures are unknown here until each is
+        read once more. Only conversations whose reservation is known from this backend
+        are returned: no other can be asked for. The stays that began last come first;
+        conversations that could not be read at an earlier try come after all the others,
+        the one tried longest ago first, so that they cannot hold the others up. One the
+        platform refused MAX_REFUSALS times is left out: it is put aside
+        (`refused_threads`).
+        """
+        rows = self._db.execute(
+            """
+            SELECT m.res_key AS res_key, MAX(r.arrival) AS arrival, t.failed_at AS failed_at
+            FROM messages m
+            JOIN reservations r ON r.backend = m.backend AND r.res_key = m.res_key
+            LEFT JOIN thread_readings t ON t.backend = m.backend AND t.res_key = m.res_key
+            WHERE m.backend = ? AND t.read_at IS NULL AND COALESCE(t.refusals, 0) < ?
+            GROUP BY m.res_key
+            ORDER BY t.failed_at IS NOT NULL, t.failed_at, arrival DESC, m.res_key
+            """,
+            (backend, MAX_REFUSALS),
+        ).fetchall()
         return [row["res_key"] for row in rows]
 
     def mark_local_read(self, res_key: str) -> int:
@@ -545,17 +984,55 @@ class Store:
             url=row["url"],
             status=row["status"],
             document_id=row["document_id"],
+            error=row["error"],
+            attempts=row["attempts"],
+            updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
-    def attachments(self, backend: str, statuses: Iterable[str]) -> list[AttachmentRow]:
+    def attachments(
+        self, backend: str | None, statuses: Iterable[str], *, res_key: str | None = None
+    ) -> list[AttachmentRow]:
+        """Attachments in the given states, oldest change first: of one backend, or of
+        every backend that was ever used when `backend` is None."""
         wanted = list(statuses)
         marks = ",".join("?" for _ in wanted)
+        query = f"SELECT * FROM attachments WHERE status IN ({marks})"
+        values: list[Any] = [*wanted]
+        if backend is not None:
+            query += " AND backend = ?"
+            values.append(backend)
+        if res_key is not None:
+            query += " AND res_key = ?"
+            values.append(res_key)
+        rows = self._db.execute(query + " ORDER BY updated_at, message_id, idx", values)
+        return [self._attachment(row) for row in rows.fetchall()]
+
+    def thread_attachments(self, res_key: str) -> list[AttachmentRow]:
+        """Everything the messages of one reservation announce, whatever became of it.
+        A file the owner handed in is on record here too (see `link_document`), and no
+        message announced it: it is left out."""
         rows = self._db.execute(
-            f"SELECT * FROM attachments WHERE backend = ? AND status IN ({marks}) "
-            "ORDER BY updated_at, message_id, idx",
-            [backend, *wanted],
+            "SELECT * FROM attachments WHERE res_key = ? AND backend != ? "
+            "ORDER BY message_id, idx", (res_key, MANUAL)
         ).fetchall()
         return [self._attachment(row) for row in rows]
+
+    def attachment_counts(self, backend: str) -> dict[str, int]:
+        rows = self._db.execute(
+            "SELECT status, COUNT(*) AS n FROM attachments WHERE backend = ? GROUP BY status",
+            (backend,),
+        ).fetchall()
+        return {row["status"]: row["n"] for row in rows}
+
+    def attachment_status(self, row: AttachmentRow) -> str | None:
+        """What this attachment is recorded as right now; None when it is no longer on
+        record. A run asks just before it downloads: another run may have dealt with the
+        picture since the list was made."""
+        found = self._db.execute(
+            "SELECT status FROM attachments WHERE backend = ? AND message_id = ? AND idx = ?",
+            (row.backend, row.message_id, row.idx),
+        ).fetchone()
+        return found["status"] if found else None
 
     def set_attachment_status(
         self,
@@ -564,15 +1041,85 @@ class Store:
         *,
         document_id: int | None = None,
         error: str | None = None,
+        attempted: bool = False,
     ) -> None:
+        """Record what became of an attachment. `attempted` counts a download try.
+
+        A picture that is on file stays on file: when another run stored it in the
+        meantime, the outcome of this run's own try (a failure, say) is not recorded.
+        """
+        filed = status in ("stored", "duplicate")
         self._db.execute(
-            """
-            UPDATE attachments SET status = ?, document_id = ?, error = ?, updated_at = ?
+            f"""
+            UPDATE attachments SET status = ?, document_id = ?, error = ?, updated_at = ?,
+                attempts = attempts + ?
             WHERE backend = ? AND message_id = ? AND idx = ?
+                {"" if filed else "AND status NOT IN ('stored', 'duplicate')"}
             """,
-            (status, document_id, error, _now(), row.backend, row.message_id, row.idx),
+            (status, document_id, error, _now(), int(attempted), row.backend, row.message_id,
+             row.idx),
         )
         self._db.commit()
+
+    def strand_attachments(self, active: str) -> int:
+        """Pictures still waiting under a channel manager that is no longer the active
+        one are never asked for again: record them as missed, with that reason, so that
+        they are reported and can be marked as dealt with. Returns how many."""
+        cur = self._db.execute(
+            """
+            UPDATE attachments SET status = 'missed', updated_at = ?,
+                error = 'recorded while ' || backend || ' was the channel manager, '
+                        || 'which is no longer asked'
+            WHERE backend != ? AND status = 'pending'
+            """,
+            (_now(), active),
+        )
+        self._db.commit()
+        return cur.rowcount
+
+    def requeue_attachments(
+        self, backend: str, res_key: str, statuses: Iterable[str] = ("missed", "skipped")
+    ) -> int:
+        """The owner asks for the pictures of one conversation: what is not stored yet is
+        queued again, however often it failed before."""
+        wanted = [status for status in statuses
+                  if status in ("missed", "skipped", "dismissed")]
+        if not wanted:
+            return 0
+        marks = ",".join("?" for _ in wanted)
+        cur = self._db.execute(
+            f"""
+            UPDATE attachments SET status = 'pending', attempts = 0, updated_at = ?
+            WHERE backend = ? AND res_key = ? AND status IN ({marks})
+            """,
+            (_now(), backend, res_key, *wanted),
+        )
+        self._db.commit()
+        return cur.rowcount
+
+    def attachment_keys(self, backend: str, statuses: Iterable[str]) -> list[str]:
+        """The reservations that have an attachment in one of these states."""
+        wanted = list(statuses)
+        marks = ",".join("?" for _ in wanted)
+        rows = self._db.execute(
+            f"SELECT DISTINCT res_key FROM attachments WHERE backend = ? AND status IN ({marks}) "
+            "ORDER BY res_key", [backend, *wanted],
+        ).fetchall()
+        return [row["res_key"] for row in rows]
+
+    def dismiss_attachments(self, res_key: str, *, message_id: str | None = None) -> int:
+        """The owner has dealt with what could not be downloaded (uploaded it by hand, or
+        does not need it): stop reporting it. A sync does not ask for it again; asking for
+        the pictures of that one conversation does."""
+        query = ("UPDATE attachments SET status = 'dismissed', updated_at = ? "
+                 "WHERE res_key = ? AND status = 'missed'")
+        values: list[Any] = [_now(), res_key]
+        if message_id is not None:
+            query += " AND message_id = ?"
+            values.append(message_id)
+        cur = self._db.execute(query, values)
+        self._db.commit()
+        return cur.rowcount
 
     @staticmethod
     def _document(row: sqlite3.Row) -> DocumentRow:
@@ -622,21 +1169,61 @@ class Store:
         return self._document(row) if row else None
 
     def documents(self, res_key: str | None = None) -> list[DocumentRow]:
+        """Every document, or those of one reservation: the ones filed under it and the
+        ones one of its messages carried again (the same file sent for an earlier stay is
+        stored once, under that stay)."""
         if res_key:
             rows = self._db.execute(
-                "SELECT * FROM documents WHERE res_key = ? ORDER BY downloaded_at", (res_key,)
+                """
+                SELECT * FROM documents WHERE res_key = ? OR id IN (
+                    SELECT document_id FROM attachments
+                    WHERE res_key = ? AND document_id IS NOT NULL)
+                ORDER BY downloaded_at, id
+                """,
+                (res_key, res_key),
             ).fetchall()
         else:
             rows = self._db.execute("SELECT * FROM documents ORDER BY downloaded_at").fetchall()
         return [self._document(row) for row in rows]
 
-    def delete_document(self, doc_id: int) -> None:
-        """Remove a document row; its attachment rows stay as 'purged' so it is not re-fetched."""
+    def document_keys(self, doc_id: int) -> list[str]:
+        """Every reservation one of whose messages carried this document."""
+        rows = self._db.execute(
+            "SELECT res_key FROM documents WHERE id = ? UNION "
+            "SELECT res_key FROM attachments WHERE document_id = ?", (doc_id, doc_id),
+        ).fetchall()
+        return [row["res_key"] for row in rows]
+
+    def link_document(self, doc_id: int, res_key: str) -> None:
+        """A file that is on file already was handed in by the owner for another stay:
+        it belongs to that stay as well. Recorded the way a message that carries a stored
+        file again is: as an attachment of that stay that is a duplicate of the document."""
         self._db.execute(
-            "UPDATE attachments SET status = 'purged', document_id = NULL, url = NULL, "
-            "updated_at = ? WHERE document_id = ?",
-            (_now(), doc_id),
+            """
+            INSERT OR IGNORE INTO attachments (backend, message_id, idx, res_key, status,
+                document_id, updated_at)
+            VALUES (?,?,0,?,'duplicate',?,?)
+            """,
+            (MANUAL, f"upload-{doc_id}-{res_key}", res_key, doc_id, _now()),
         )
+        self._db.commit()
+
+    def delete_document(self, doc_id: int, *, requeue: bool = False) -> None:
+        """Remove a document row. Its attachment rows stay as 'purged', so it is not
+        fetched again; with `requeue` they wait for a new download instead (what was
+        stored was not a document at all)."""
+        if requeue:
+            self._db.execute(
+                "UPDATE attachments SET status = 'pending', document_id = NULL, attempts = 0, "
+                "error = NULL, updated_at = ? WHERE document_id = ?",
+                (_now(), doc_id),
+            )
+        else:
+            self._db.execute(
+                "UPDATE attachments SET status = 'purged', document_id = NULL, url = NULL, "
+                "updated_at = ? WHERE document_id = ?",
+                (_now(), doc_id),
+            )
         self._db.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         self._db.commit()
 
@@ -733,18 +1320,21 @@ class Store:
         self._db.commit()
         return cur.rowcount
 
-    def document_scan(self, sha256: str) -> str | None:
-        """How the last read of this document ended, or None when it was never read."""
+    def document_scan(self, sha256: str, res_key: str) -> str | None:
+        """How the last read of this document for the guests of this stay ended, or None
+        when it was never read for it. The same file can belong to two stays (a guest
+        who comes back sends it again): each has its own record."""
         row = self._db.execute(
-            "SELECT status FROM document_scans WHERE sha256 = ?", (sha256,)
+            "SELECT status FROM document_scans WHERE sha256 = ? AND res_key = ?",
+            (sha256, res_key),
         ).fetchone()
         return row["status"] if row else None
 
     def set_document_scan(self, sha256: str, res_key: str, status: str) -> None:
         self._db.execute(
             "INSERT INTO document_scans (sha256, res_key, status, scanned_at) VALUES (?,?,?,?) "
-            "ON CONFLICT (sha256) DO UPDATE SET res_key = excluded.res_key, "
-            "status = excluded.status, scanned_at = excluded.scanned_at",
+            "ON CONFLICT (sha256, res_key) DO UPDATE SET status = excluded.status, "
+            "scanned_at = excluded.scanned_at",
             (sha256, res_key, status, _now()),
         )
         self._db.commit()
@@ -785,6 +1375,17 @@ class Store:
         )
         self._db.commit()
         return int(cur.lastrowid or 0)
+
+    def audit_actions(self, action: str, limit: int = 1000) -> list[dict[str, Any]]:
+        """The newest records of one action, newest first."""
+        rows = self._db.execute(
+            "SELECT * FROM audit WHERE action = ? ORDER BY id DESC LIMIT ?", (action, limit)
+        ).fetchall()
+        return [
+            {"id": row["id"], "ts": row["ts"], "backend": row["backend"],
+             "action": row["action"], "detail": json.loads(row["detail"])}
+            for row in rows
+        ]
 
     def audit_log(self, limit: int = 50) -> list[dict[str, Any]]:
         rows = self._db.execute(

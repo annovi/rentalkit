@@ -11,6 +11,10 @@ It uses the active backend from the config and the credentials stored by
 `rentalkit auth setup`. Raw responses go to spikes/<backend>/out/ (git-ignored, mode
 0600). Long strings (base64 attachments) are cut so that no ID photo is written to disk
 unencrypted. Everything is read-only except `s4 --write-test`.
+
+The write test changes the price of one date by 1 and writes the old price back. On a
+platform that applies a write in the background it reads the date again for as long as
+`rentalkit prices push --apply` would, and says how long the write took to show.
 """
 
 from __future__ import annotations
@@ -19,15 +23,18 @@ import argparse
 import json
 import os
 import sys
-from datetime import timedelta
+import time
+from collections.abc import Callable
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from rentalkit.backends.factory import build_backend
 from rentalkit.config import load_config
-from rentalkit.models import Attachment, PriceRange
+from rentalkit.models import Attachment, CalendarDay, PriceRange
 from rentalkit.secrets import default_secrets
+from rentalkit.services.prices import settle_pauses
 from rentalkit.store import Store
 
 HERE = Path(__file__).resolve().parent
@@ -198,20 +205,71 @@ def s4(ctx: dict[str, Any], args: argparse.Namespace) -> None:
           "then back.")
     if input("Type 'write' to go ahead: ").strip() != "write":
         raise SystemExit("cancelled, nothing written")
-    min_stay = before.min_stay if backend.capabilities().set_min_stay else None
+    caps = backend.capabilities()
+    min_stay = before.min_stay if caps.set_min_stay else None
+    settle = caps.write_settle_seconds
+    sleep = ctx.get("sleep", time.sleep)
+    look = (f"look at the date again in a few minutes (`rentalkit prices show --from {target} "
+            f"--to {target}`), and set {before.price} by hand only if it then shows "
+            "something else.")
+    if settle:
+        print(f"{backend.name} applies a write in the background: the check after each of "
+              f"the two writes can take up to {settle} s.")
+    unseen = False  # the test price was written and never showed
     try:
         backend.set_prices([PriceRange(start=target, end=target, price=test_price,
                                        min_stay=min_stay)])
-        (after,) = backend.get_calendar(target, target)
-        print(f"read back: price {after.price} (expected {test_price}), min stay "
-              f"{after.min_stay}")
+        after, waited = read_until(backend, target, test_price, sleep)
+        unseen = bool(settle) and after.price != test_price
+        if unseen:
+            print(f"not visible yet after {waited:g} s: the calendar shows price "
+                  f"{after.price}, the write asked for {test_price}. {backend.name} took "
+                  "the write; it may still apply it.")
+        else:
+            print(f"read back{took(waited)}: price {after.price} (expected {test_price}), "
+                  f"min stay {after.min_stay}")
     finally:
         backend.set_prices([PriceRange(start=target, end=target, price=before.price,
                                        min_stay=min_stay)])
-        (restored,) = backend.get_calendar(target, target)
-        print(f"restored: price {restored.price} (original {before.price})")
-        if restored.price != before.price:
-            print("!!! THE ORIGINAL PRICE WAS NOT RESTORED. Fix it by hand now.")
+        if unseen:
+            # The date shows the original price whether or not it was written back.
+            print(f"the original price was written back. The test price never showed, so "
+                  f"a reading of {before.price} does not prove it: {look}")
+        else:
+            restored, waited = read_until(backend, target, before.price, sleep)
+            say_restored(backend, restored, before.price, waited, look)
+
+
+def say_restored(backend: Any, restored: CalendarDay, original: Decimal, waited: float,
+                 look: str) -> None:
+    if restored.price == original:
+        print(f"restored{took(waited)}: price {restored.price} (original {original})")
+    elif backend.capabilities().write_settle_seconds:
+        print(f"the original price was written back, but it is not visible yet after "
+              f"{waited:g} s (the calendar shows {restored.price}): {look}")
+    else:
+        print(f"restored: price {restored.price} (original {original})")
+        print("!!! THE ORIGINAL PRICE WAS NOT RESTORED. Fix it by hand now.")
+
+
+def read_until(backend: Any, day: date, price: Decimal,
+               sleep: Callable[[float], None]) -> tuple[CalendarDay, float]:
+    """Read one date until it shows `price`, or until the time the backend gives a write
+    to show has passed: the way `rentalkit prices push --apply` checks what it wrote.
+    Returns the last reading and the seconds waited."""
+    pauses = settle_pauses(backend.capabilities().write_settle_seconds)
+    waited = 0.0
+    while True:
+        (seen,) = backend.get_calendar(day, day)
+        pause = None if seen.price == price else next(pauses, None)
+        if pause is None:
+            return seen, waited
+        sleep(pause)
+        waited += pause
+
+
+def took(waited: float) -> str:
+    return f" after {waited:g} s" if waited else ""
 
 
 def s5(ctx: dict[str, Any], args: argparse.Namespace) -> None:

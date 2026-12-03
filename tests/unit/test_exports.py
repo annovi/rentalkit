@@ -291,7 +291,7 @@ def test_profiles_are_found_by_name_only(profiles) -> None:
         'records = "guest"\nformat = "csv"\n[[fields]]\nname = "a"\nvalue = "sex"\n'
         'table = "t"\n[tables.t]\nfile = "nowhere.csv"\nkeys = ["{x}"]\nvalue = "x"\n')
     profile = exports.get_profile(profiles, "missing-table")
-    with pytest.raises(ConfigError, match="cannot read code table"):
+    with pytest.raises(ConfigError, match="code table nowhere.csv is missing"):
         exports.run_export(profile, None, None, start=MARCH[0], end=MARCH[1])
 
 
@@ -313,3 +313,207 @@ def test_the_written_file_is_private_and_the_audit_holds_counts_only(
     assert entry["action"] == "export.run"
     assert entry["detail"] == {"profile": "register-example", "period": "2027-03",
                                "records": 2, "reservations": 1, "left_out": 0}
+
+
+# ------------------------------------------------------------- install and settings
+
+NEEDS_A_CODE = '''# A profile whose owner still has to give a code.
+records = "origin"
+format = "json"
+
+[values]
+account = ""          # your account at the office
+spare = ""            # not used by any field
+year = 2027
+
+[[fields]]
+name = "account"
+value = "account"
+
+[[fields]]
+name = "persons"
+value = "persons"
+'''
+
+
+def zipped(path: Path, members: dict[str, bytes]) -> Path:
+    import zipfile
+
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return path
+
+
+def example_files() -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in sorted(EXAMPLES.iterdir())}
+
+
+def test_a_bundle_installs_from_a_folder_or_a_zip(tmp_path) -> None:
+    """Nobody has to write a profile that already exists: a bundle is installed in one step."""
+    bundle = tmp_path / "bundle"
+    shutil.copytree(EXAMPLES, bundle / "exports")
+    (bundle / "README.md").write_text("notes")
+    (bundle / "pyproject.toml").write_text("[project]\nname = 'not a profile'\n")
+    target = tmp_path / "config" / "exports"
+
+    report = exports.install_profiles(bundle, target)
+    assert report.installed == ["register-example", "statistics-example"]
+    assert sorted(report.tables) == ["countries-example.csv", "origins-example.csv",
+                                     "towns-example.csv"]
+    assert report.kept == report.replaced == report.unchanged == [] and report.todo == {}
+    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+    assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in target.iterdir())
+    assert not (target / "pyproject.toml").exists(), "only the exports folder is looked at"
+    assert {p.name for p in exports.list_profiles(target)} == {
+        "register-example", "statistics-example"}
+
+    members = {f"bundle-1.0/exports/{name}": data for name, data in example_files().items()}
+    members |= {"bundle-1.0/README.md": b"notes", "bundle-1.0/install.sh": b"#!/bin/sh\n",
+                "__MACOSX/bundle-1.0/exports/._statistics-example.toml": b"\x00junk"}
+    again = exports.install_profiles(zipped(tmp_path / "bundle.zip", members), target)
+    assert again.installed == [] and again.unchanged == ["register-example",
+                                                         "statistics-example"]
+    assert len(again.tables) == 3, "code tables are always refreshed"
+
+    flat = tmp_path / "flat"
+    shutil.copytree(EXAMPLES, flat)
+    other = exports.install_profiles(flat, tmp_path / "other")
+    assert other.installed == ["register-example", "statistics-example"]
+    single = exports.install_profiles(EXAMPLES / "origins-example.csv", tmp_path / "other")
+    assert single.tables == ["origins-example.csv"] and single.installed == []
+
+
+def test_a_profile_you_changed_is_kept_unless_you_ask(tmp_path) -> None:
+    target = tmp_path / "exports"
+    exports.install_profiles(EXAMPLES, target)
+    mine = target / "statistics-example.toml"
+    exports.set_value(mine, "property_code", "MY-CODE-7")
+    assert exports.load_profile(mine).values == {"property_code": "MY-CODE-7"}
+
+    kept = exports.install_profiles(EXAMPLES, target)
+    assert kept.kept == ["statistics-example"] and kept.unchanged == ["register-example"]
+    assert exports.load_profile(mine).values == {"property_code": "MY-CODE-7"}
+
+    replaced = exports.install_profiles(EXAMPLES, target, replace=True)
+    assert replaced.replaced == ["statistics-example"]
+    assert exports.load_profile(mine).values == {"property_code": "MY-CODE-7"}, \
+        "the value the owner had filled in is carried over"
+    text = mine.read_text()
+    assert text.replace('"MY-CODE-7"', '"EXAMPLE-0001"') == \
+        (EXAMPLES / "statistics-example.toml").read_text(), "the rest is the bundle's file"
+
+
+def test_a_value_that_cannot_be_carried_over_is_named(tmp_path) -> None:
+    target = tmp_path / "exports"
+    exports.install_profiles(EXAMPLES, target)
+    mine = target / "statistics-example.toml"
+    exports.set_value(mine, "property_code", "MY-CODE-7")
+
+    # The new version of the profile writes its values in one line, which this package
+    # does not edit by itself.
+    before, _, after = (EXAMPLES / "statistics-example.toml").read_text().partition("[values]\n")
+    inline = before + 'values = { property_code = "" }\n' + after.partition("\n")[2]
+    assert exports._parse_profile(inline, mine).values == {"property_code": ""}
+
+    report = exports.install_files(
+        example_files() | {"statistics-example.toml": inline.encode()}, target, replace=True)
+    assert report.replaced == ["statistics-example"]
+    assert report.lost == {"statistics-example": ["property_code"]}
+    assert report.todo == {"statistics-example": ["property_code"]}, "and it is asked for again"
+    assert mine.read_text() == inline, "the new profile is in place, whole"
+
+
+def test_installing_checks_everything_before_writing_anything(tmp_path) -> None:
+    target = tmp_path / "exports"
+    files = example_files()
+
+    broken = files | {"broken.toml": b'records = "nonsense"\n'}
+    with pytest.raises(ConfigError, match="invalid export profile broken.toml") as refused:
+        exports.install_files(broken, target)
+    assert "rentalkit-exports-" not in str(refused.value), "no temporary path in the message"
+    assert not target.exists(), "one invalid file and nothing is installed"
+
+    alone = {name: data for name, data in files.items() if name.endswith(".toml")}
+    with pytest.raises(RentalkitError, match="needs the code table"):
+        exports.install_files(alone, target)
+    bad_table = files | {"origins-example.csv": b"wrong,columns\n1,2\n"}
+    with pytest.raises(ConfigError, match="has no column"):
+        exports.install_files(bad_table, target)
+    assert not target.exists()
+
+    with pytest.raises(RentalkitError, match="not a usable file name"):
+        exports.uploaded_files([("my profile.toml", b"x")])
+    with pytest.raises(RentalkitError, match="not a usable file name"):
+        exports.uploaded_files([("notes.txt", b"x")])
+    with pytest.raises(RentalkitError, match="two files named"):
+        exports.uploaded_files([("a.csv", b"x"), ("sub/a.csv", b"y")])
+    with pytest.raises(RentalkitError, match="no profile"):
+        exports.install_profiles(zipped(tmp_path / "empty.zip", {"README.md": b"x"}), target)
+    with pytest.raises(RentalkitError, match="not a folder, a zip file"):
+        exports.install_profiles(tmp_path / "nowhere", target)
+    (tmp_path / "fake.zip").write_bytes(b"PK\x03\x04 this is not a zip")
+    with pytest.raises(RentalkitError, match="cannot read the zip file"):
+        exports.uploaded_files([("fake.zip", (tmp_path / "fake.zip").read_bytes())])
+    with pytest.raises(RentalkitError, match="larger than"):
+        exports.uploaded_files([("huge.csv", b"x" * (exports.MAX_BUNDLE_FILE_BYTES + 1))])
+
+
+def test_a_zip_cannot_write_outside_the_exports_folder(tmp_path) -> None:
+    target = tmp_path / "config" / "exports"
+    hostile = {f"../../{name}": data for name, data in example_files().items()}
+    report = exports.install_profiles(zipped(tmp_path / "hostile.zip", hostile), target)
+    assert report.installed == ["register-example", "statistics-example"]
+    assert sorted(path.name for path in target.iterdir()) == sorted(example_files())
+    outside = [path for path in tmp_path.rglob("*.toml") if target not in path.parents]
+    assert outside == [], "member paths are ignored: only the file names are used"
+
+
+def test_values_the_owner_still_has_to_fill_in(tmp_path) -> None:
+    path = tmp_path / "counts.toml"
+    path.write_text(NEEDS_A_CODE)
+    profile = exports.load_profile(path)
+    assert exports.empty_values(profile) == ["account"], \
+        "an empty value no field uses is nobody's problem"
+    assert exports.install_files({"counts.toml": NEEDS_A_CODE.encode()},
+                                 tmp_path / "t").todo == {"counts": ["account"]}
+
+    saved = exports.set_value(path, "account", '  AB-12 "x" #7  ')
+    assert saved.values["account"] == 'AB-12 "x" #7' and exports.empty_values(saved) == []
+    text = path.read_text()
+    assert 'account = "AB-12 \\"x\\" #7"          # your account at the office' in text
+    assert text.startswith("# A profile whose owner") and "spare = \"\"" in text, \
+        "comments and the other lines stay as they were"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    assert exports.set_value(path, "year", "2028").values["year"] == 2028
+    with pytest.raises(RentalkitError, match="year is a number"):
+        exports.set_value(path, "year", "next")
+    with pytest.raises(RentalkitError, match="no value named 'iban'.*account, spare, year"):
+        exports.set_value(path, "iban", "x")
+    for bad in ("two\nlines", "x" * 201):
+        with pytest.raises(RentalkitError, match="one line of at most"):
+            exports.set_value(path, "account", bad)
+    assert exports.load_profile(path).values["account"] == 'AB-12 "x" #7'
+
+    inline = tmp_path / "inline.toml"
+    inline.write_text('records = "origin"\nformat = "json"\nvalues = { account = "" }\n'
+                      '[[fields]]\nname = "a"\nvalue = "account"\n')
+    with pytest.raises(RentalkitError, match="by hand"):
+        exports.set_value(inline, "account", "x")
+    assert 'account = ""' in inline.read_text(), "a file that cannot be edited safely is left"
+
+
+def test_a_profile_names_files_not_paths(tmp_path, profiles, store, vault, stay) -> None:
+    (tmp_path / "escape.toml").write_text(
+        'records = "guest"\nformat = "csv"\n[[fields]]\nname = "a"\nvalue = "sex"\n'
+        'table = "t"\n[tables.t]\nfile = "../secrets.csv"\nkeys = ["{x}"]\nvalue = "x"\n')
+    with pytest.raises(ConfigError, match="a file name, next to the profile"):
+        exports.load_profile(tmp_path / "escape.toml")
+
+    path = profiles / "statistics-example.toml"
+    path.write_text(path.read_text().replace('filename = "arrivals_{period}.json"',
+                                             'filename = "../../outside_{period}.json"'))
+    assert 'outside_' in path.read_text()
+    with pytest.raises(ConfigError, match="a file name, not a path"):
+        run(profiles, "statistics-example", store, vault)

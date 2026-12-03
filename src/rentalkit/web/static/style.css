@@ -62,8 +62,12 @@ button.danger { background: var(--err); border-color: var(--err); color: #fff; }
 .msg.guest { background: var(--guest); }
 .msg.host { background: var(--host); margin-left: auto; }
 .msg.system { color: var(--muted); font-size: .88rem; }
+.msg.automatic { margin-left: auto; color: var(--muted); }
+.msg.unconfirmed { border-color: var(--warn); }
 .msg .meta { font-size: .78rem; color: var(--muted); margin-bottom: .15rem; }
 .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg .attached { font-size: .82rem; color: var(--muted); margin-top: .3rem; overflow-wrap: anywhere; }
+.msg .attached.missed { color: var(--warn); }
 pre.preview { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg);
   border: 1px dashed var(--line); border-radius: 8px; padding: .8rem; font: inherit; margin: 0 0 .8rem; }
 .thumbs { display: flex; flex-wrap: wrap; gap: .6rem; }
@@ -78,6 +82,8 @@ pre.preview { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--
 .past .meta { font-size: .78rem; color: var(--muted); }
 .past .asked { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 600; margin: .15rem 0; }
 .past .answered { white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: .25rem; }
+.note { white-space: pre-wrap; overflow-wrap: anywhere; border-left: 3px solid var(--line);
+  padding: .1rem 0 .1rem .8rem; margin: .3rem 0 .8rem; max-width: 52rem; }
 .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .6rem .8rem; }
 .fields input, .fields select { width: 100%; }
 .spaced { margin-top: .8rem; }

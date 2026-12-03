@@ -21,6 +21,14 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(skip)
 
 
+@pytest.fixture(autouse=True)
+def no_name_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test asks a real name server. A host name in a link leads to no address here,
+    which the link check lets through (see `unsafe_link`); a test that is about the
+    look-up puts its own answers in this place."""
+    monkeypatch.setattr("rentalkit.backends.http.resolve_host", lambda host: [])
+
+
 @pytest.fixture
 def secrets() -> MemorySecrets:
     return MemorySecrets()

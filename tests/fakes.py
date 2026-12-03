@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 from rentalkit.backends.base import Capabilities, CredentialField
 from rentalkit.backends.util import daterange
 from rentalkit.errors import AttachmentUnavailableError, NotSupportedError
 from rentalkit.models import (
+    PENDING_PREFIX,
     Attachment,
     AuthStatus,
     CalendarDay,
@@ -18,6 +19,7 @@ from rentalkit.models import (
     PriceRange,
     Reservation,
     ReservationStatus,
+    Sender,
     Unit,
 )
 
@@ -50,16 +52,24 @@ def make_reservation(
 class FakeBackend:
     name = "fake"
 
-    def __init__(self, **caps: bool) -> None:
+    def __init__(self, **caps: bool | float | None) -> None:
         flags = dict(set_prices=True, set_min_stay=True, read_messages=True, send_messages=True,
                      mark_read=True, attachments=True, invoices=True, guest_country=True)
         flags.update(caps)
         self._caps = Capabilities(notes={"general": "fake"}, **flags)
+        # Readings that still show the old calendar after a write (a platform that
+        # applies writes in the background).
+        self.stale_reads = 0
+        self._stale: dict[date, CalendarDay] | None = None
         self.reservations: list[Reservation] = []
         self.calendar: dict[date, CalendarDay] = {}
         self.threads: dict[str, list[Message]] = {}
         self.blobs: dict[tuple[str, int], bytes] = {}
         self.sent: list[tuple[str, str]] = []
+        # A platform that only takes a message and delivers it in the background answers
+        # a send with the message as it was sent, under a reference.
+        self.delivers_later = False
+        self.now = lambda: datetime.now(UTC)
         self.read: list[str] = []
         self.price_writes: list[list[PriceRange]] = []
         self.ignore_writes = False  # simulate a write the platform silently drops
@@ -91,7 +101,17 @@ class FakeBackend:
                                              available=True)
 
     def get_calendar(self, start: date, end: date) -> list[CalendarDay]:
-        return [self.calendar[d] for d in daterange(start, end) if d in self.calendar]
+        source = self.calendar
+        if self._stale is not None:
+            if self.stale_reads > 0:
+                self.stale_reads -= 1
+                source = self._stale
+            else:
+                self._stale = None
+        return [source[d] for d in daterange(start, end) if d in source]
+
+    def price_step(self) -> Decimal | None:
+        return None  # a test that needs a smallest amount overrides this
 
     def set_prices(self, ranges: list[PriceRange]) -> None:
         if not self._caps.set_prices:
@@ -99,6 +119,8 @@ class FakeBackend:
         self.price_writes.append(ranges)
         if self.ignore_writes:
             return
+        if self.stale_reads:
+            self._stale = dict(self.calendar)
         for r in ranges:
             for day in daterange(r.start, r.end):
                 old = self.calendar.get(day)
@@ -112,8 +134,13 @@ class FakeBackend:
     def list_messages(self, reservation_id: str) -> list[Message]:
         return list(self.threads.get(reservation_id, []))
 
-    def send_message(self, reservation_id: str, body: str) -> None:
+    def send_message(self, reservation_id: str, body: str) -> Message | None:
         self.sent.append((reservation_id, body))
+        if not self.delivers_later:
+            return None
+        return Message(backend=self.name, id=f"{PENDING_PREFIX}ref{len(self.sent)}",
+                       reservation_id=reservation_id, sent_at=self.now(),
+                       sender=Sender.host, body=body)
 
     def mark_read(self, message_ids: list[str]) -> None:
         if not self._caps.mark_read:

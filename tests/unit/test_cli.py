@@ -20,7 +20,7 @@ from rentalkit.services import assistant, assistant_local, idscan
 from rentalkit.services import guests as guest_service
 from rentalkit.services.idscan import Identity
 from rentalkit.store import Store
-from tests.fakes import PNG, FakeBackend, make_reservation
+from tests.fakes import JPG, PNG, FakeBackend, make_reservation
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "docs" / "examples" / "exports"
 
@@ -37,6 +37,9 @@ def env(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("RENTALKIT_CONFIG", str(config))
     monkeypatch.setenv("COLUMNS", "200")
+    # A command that writes into the folder it is run from (`export run` without --out)
+    # writes into the temp dir, where a test can see the file, and never into the checkout.
+    monkeypatch.chdir(tmp_path)
     backend = FakeBackend()
     today = load_config().today()
     arrival = today + timedelta(days=10)
@@ -151,6 +154,41 @@ def test_prices_push_apply_needs_the_typed_word(env) -> None:
 
     again = run("prices", "push", csv_path, "--apply")
     assert "Nothing to change" in again.output and len(backend.price_writes) == 1
+
+
+def test_prices_push_says_when_the_platform_took_a_write_it_does_not_show_yet(
+        env, monkeypatch) -> None:
+    _, tmp_path, arrival = env
+    backend = FakeBackend(write_settle_seconds=0.02, price_horizon_days=400)
+    monkeypatch.setattr(cli, "build_backend", lambda config, secrets, name=None: backend)
+    start, end = arrival + timedelta(days=30), arrival + timedelta(days=33)
+    backend.set_calendar(start, end, "100")
+    backend.ignore_writes = True
+    csv_path = write_csv(tmp_path, start, end)
+    applied = run("prices", "push", csv_path, "--apply", input="apply\n")
+    assert applied.exit_code == 0, applied.output
+    text = " ".join(applied.output.split())
+    assert "fake took the prices and applies them in the background" in text
+    assert "4 date(s) did not show the new values yet" in text and "Nothing was refused" in text
+    assert f"rentalkit prices show --from {start} --to {end}" in text
+    assert "written and verified" not in text
+
+    far = write_csv(tmp_path, start, load_config().today() + timedelta(days=401))
+    refused = run("prices", "push", far)
+    assert refused.exit_code == 1 and "up to 400 days ahead" in refused.output
+    assert len(backend.price_writes) == 1
+
+
+def test_a_message_the_platform_delivers_later_is_said_to_be_handed_over(env) -> None:
+    backend, _, _ = env
+    backend.delivers_later = True
+    run("messages", "sync")
+    sent = run("messages", "send", "1", "--text", "See you soon", "--send")
+    text = " ".join(sent.output.split())
+    assert sent.exit_code == 0 and "Handed to fake, which delivers it in the background" in text
+    assert "Sent through" not in text
+    shown = " ".join(run("messages", "show", "HMSYNTH001").output.split())
+    assert "See you soon" in shown and "(handed to fake, being delivered)" in shown
 
 
 def test_prices_push_reports_csv_problems_without_a_stack_trace(env) -> None:
@@ -478,3 +516,186 @@ def test_assistant_key_is_stored_hidden(env) -> None:
     assert "removed" in run("assistant", "setup", "--remove").output
     assert cli.default_secrets().get(ANTHROPIC_KEY) is None
     assert run("assistant", "setup", input="\n").exit_code == 1
+
+
+def test_export_profiles_are_installed_and_set_up_from_the_command_line(env) -> None:
+    _, tmp_path, arrival = env
+    configure(tmp_path, f'exports_dir = "{tmp_path}/exports"\n')
+    run("reservations", "sync")
+    nothing = run("export", "list")
+    assert nothing.exit_code == 0 and "No export profile is installed yet" in nothing.output
+    assert "export install" in nothing.output
+    unknown = run("export", "run", "statistics-example")
+    assert unknown.exit_code == 1 and "none is installed" in " ".join(unknown.output.split())
+
+    bundle = tmp_path / "bundle" / "exports"
+    shutil.copytree(EXAMPLES, bundle)
+    profile = bundle / "statistics-example.toml"
+    profile.write_text(profile.read_text().replace('property_code = "EXAMPLE-0001"',
+                                                   'property_code = ""'))
+    installed = run("export", "install", str(tmp_path / "bundle"))
+    assert installed.exit_code == 0, installed.output
+    assert "Profiles installed: register-example, statistics-example" in installed.output
+    assert "Code tables written: 3" in installed.output
+    assert "to do: profile statistics-example needs your own property_code" in installed.output
+    assert "rentalkit export set statistics-example property_code" in installed.output
+
+    listed = run("export", "list")
+    assert "statistics-example" in listed.output and "to do:" in listed.output
+    refused = run("export", "run", "statistics-example", "--month", f"{arrival:%Y-%m}")
+    assert refused.exit_code == 1 and "is not set up yet" in refused.output
+    assert not list(tmp_path.glob("arrivals_*.json"))
+
+    assert run("export", "set", "statistics-example", "property_code", "MY-CODE-7").exit_code == 0
+    assert "to do:" not in run("export", "list").output
+    target = tmp_path / "out.json"
+    done = run("export", "run", "statistics-example", "--month", f"{arrival:%Y-%m}",
+               "--out", str(target))
+    assert done.exit_code == 0, done.output
+    assert json.loads(target.read_text())[0]["property"] == "MY-CODE-7"
+
+    again = run("export", "install", str(tmp_path / "bundle"))
+    assert "Profiles kept as they are" in again.output and "statistics-example" in again.output
+    assert run("export", "install", str(tmp_path / "bundle"), "--replace").exit_code == 0
+    assert json.loads(target.read_text())[0]["property"] == "MY-CODE-7"
+    wrong = run("export", "set", "statistics-example", "iban", "x")
+    assert wrong.exit_code == 1 and "no value named 'iban'" in wrong.output
+    assert run("export", "install", str(tmp_path / "nowhere")).exit_code != 0
+
+
+def test_pictures_of_one_stay_and_why_some_are_missing(env) -> None:
+    backend, tmp_path, arrival = env
+    past = load_config().today() - timedelta(days=200)
+    backend.reservations.append(make_reservation(
+        "4", "HMSYNTH004", arrival=past, departure=past + timedelta(days=3),
+        name="Zed Private"))
+    backend.threads["4"] = [
+        Message(backend="fake", id="old1", reservation_id="4", sender=Sender.guest,
+                sent_at=datetime(2026, 5, 1, 10, 0, tzinfo=UTC),
+                body="our passports, see https://pics.example.invalid/zed-private.jpg",
+                attachments=[Attachment(backend="fake", message_id="old1", inline_data=JPG)],
+                raw={"attachments": [{"type": "image", "url": "https://files.example.invalid/x"}],
+                     "sender": {"picture_url": "https://files.example.invalid/face.jpg"}}),
+    ]
+    backend.threads["1"].append(
+        Message(backend="fake", id="m2", reservation_id="1", sender=Sender.guest,
+                sent_at=datetime(2026, 12, 1, 11, 0, tzinfo=UTC), body="and the second one",
+                attachments=[Attachment(
+                    backend="fake", message_id="m2",
+                    url="https://files.example.invalid/secret-path/id.jpg?signature=abc&w=9")]))
+
+    synced = run("sync", "--all")
+    assert "documents_stored=1" in synced.output and "documents_missed=1" in synced.output
+    assert "documents_failed=0" in synced.output
+    history = run("kb", "build", "--history", "365")
+    assert "Attachments of past stays were not downloaded" in history.output
+    assert "docs sync --reservation" in history.output
+
+    check = run("docs", "check")
+    assert check.exit_code == 0, check.output
+    text = check.output
+    assert "Attachments the messages announce: 3 (stored 1, duplicate 0, pending 0, " \
+           "missed 1, skipped 1, purged 0, dismissed 0, ignored 0)" in text
+    assert "Documents on disk: 1 (png 1)" in text and "every one of them can be opened" in text
+    assert "Messages whose own data holds a picture tag (HTML): 0" in text
+    # Two tries: the sync, and the reading of the conversation by `kb build --history`.
+    assert "HMSYNTH001" in text and "message m2 #0: missed, 2 tries" in text
+    assert "https://files.example.invalid/....jpg ?signature,w (" in text
+    assert "reason: expired" in text
+    assert "message old1 #0: skipped, 0 tries, no link; reason: none recorded" in text
+    assert "attachments[].url: in 1 message(s); link to files.example.invalid" in text
+    assert "attachments[].type: in 1 message(s); text" in text
+    assert "sender.picture_url: in 1 message(s); link to files.example.invalid" in text
+    assert "inside guest message texts: pics.example.invalid x1 (other links in guest " \
+           "texts: 0)" in text
+    for private in ("secret-path", "abc", "Zed", "Private", "passports", "Ada", "Example",
+                    "second one", "zed-private", "face.jpg"):
+        assert private not in text, f"{private!r} must not be in a report meant to be shared"
+
+    shown = run("messages", "show", "HMSYNTH001")
+    assert "attachment: stored as document 1" in shown.output
+    assert "attachment: could not be downloaded: expired" in shown.output
+    assert "docs sync --reservation HMSYNTH001" in shown.output
+
+    backend.blobs[("m2", 0)] = b"<html>Please sign in</html>"
+    tried = run("docs", "check", "--reservation", "HMSYNTH001", "--try", "5")
+    assert "Trying 1 attachment(s) now, each after reading its conversation again" \
+        in tried.output
+    assert "what came back is a web page, not a picture or a PDF" in tried.output
+    assert "old1" not in tried.output, "only the reservation that was asked for"
+    store = Store(load_config().db_path)
+    assert [row.status for row in store.thread_attachments("HMSYNTH001")] == [
+        "stored", "missed"], "trying stores nothing"
+
+    one = run("docs", "sync", "--reservation", "HMSYNTH004")
+    assert one.exit_code == 0 and "Documents: 1 stored" in one.output
+    assert [d.res_key for d in Store(load_config().db_path).documents()] == [
+        "HMSYNTH001", "HMSYNTH004"]
+    backend.threads["4"] = [backend.threads["4"][0].model_copy(update={"attachments": []})]
+    backend.reservations.append(make_reservation(
+        "5", "HMSYNTH005", arrival=arrival, departure=arrival + timedelta(days=2)))
+    backend.threads["5"] = talk("5", "Is there parking?", "Yes.", 6)
+    run("messages", "sync")
+    none = run("docs", "sync", "--reservation", "HMSYNTH005")
+    assert "reports no attachment in the conversation of HMSYNTH005" in none.output
+    assert "docs add HMSYNTH005" in none.output
+
+
+def test_missed_and_older_pictures_are_fetched_for_every_stay_or_put_aside(env) -> None:
+    backend, tmp_path, arrival = env
+    past = load_config().today() - timedelta(days=200)
+    backend.reservations.append(make_reservation(
+        "4", "HMSYNTH004", arrival=past, departure=past + timedelta(days=3)))
+    backend.threads["4"] = [
+        Message(backend="fake", id="old1", reservation_id="4", sender=Sender.guest,
+                sent_at=datetime(2026, 5, 1, 10, 0, tzinfo=UTC), body="our passports",
+                attachments=[Attachment(backend="fake", message_id="old1", inline_data=JPG)])]
+    for name in ("m2", "m3"):
+        backend.threads["1"].append(
+            Message(backend="fake", id=name, reservation_id="1", sender=Sender.guest,
+                    sent_at=datetime(2026, 12, 1, 11, 0, tzinfo=UTC), body="one more",
+                    attachments=[Attachment(backend="fake", message_id=name,
+                                            url=f"https://files.example.invalid/{name}")]))
+    assert "documents_missed=2" in run("sync", "--all").output
+    assert run("kb", "build", "--history", "365").exit_code == 0
+
+    def states() -> dict[str, str]:
+        store = Store(load_config().db_path)
+        found = {row.message_id: row.status
+                 for key in ("HMSYNTH001", "HMSYNTH004")
+                 for row in store.thread_attachments(key)}
+        store.close()
+        return found
+
+    assert states() == {"m1": "stored", "m2": "missed", "m3": "missed", "old1": "skipped"}
+    backend.blobs[("m2", 0)] = JPG + b"-another"  # the platform hands this one out again
+    again = run("docs", "sync", "--retry-missed")
+    assert again.exit_code == 0 and "Documents: 1 stored" in again.output
+    assert "docs sync --retry-missed" in again.output, "the one still missing is named"
+    assert states() == {"m1": "stored", "m2": "stored", "m3": "missed", "old1": "skipped"}
+
+    everything = run("docs", "sync", "--past")
+    assert "Documents: 1 stored" in everything.output
+    assert states()["old1"] == "stored"
+
+    aside = run("docs", "dismiss", "HMSYNTH001", "--message", "m3")
+    assert "1 attachment(s) of HMSYNTH001 marked as dealt with" in aside.output
+    assert states()["m3"] == "dismissed"
+    assert "no attachment that could not be downloaded" in run(
+        "docs", "dismiss", "HMSYNTH001").output
+    quiet = run("sync", "--all")
+    assert "documents_missed=0" in quiet.output and "missed attachments" not in quiet.output
+    assert "dismissed 1" in run("docs", "check").output
+    assert "you marked it as dealt with" in run("messages", "show", "HMSYNTH001").output
+
+
+def test_the_window_ahead_can_be_set(env) -> None:
+    backend, tmp_path, arrival = env
+    far = load_config().today() + timedelta(days=200)
+    backend.reservations.append(make_reservation(
+        "6", "HMSYNTH006", arrival=far, departure=far + timedelta(days=2)))
+    backend.threads["6"] = talk("6", "Can we check in early?", "Yes, from noon.", 7)
+    assert "threads=1 " in run("sync", "--all", "--ahead", "30").output
+    assert "threads=2 " in run("sync", "--all").output
+    assert "Synced 1 thread(s)" in run("messages", "sync", "--ahead", "30").output
+    assert "Synced 2 thread(s)" in run("messages", "sync").output

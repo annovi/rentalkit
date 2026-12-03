@@ -159,11 +159,14 @@ class HospitableHarness(Harness):
     def seed_credentials(self) -> None:
         self.secrets.set(HOSPITABLE_PAT, "synthetic-hospitable-pat")
 
-    def backend(self) -> Any:
+    def backend(self, **kwargs: Any) -> Any:
+        from datetime import date
+
         from rentalkit.backends.hospitable import HospitableBackend
 
+        kwargs.setdefault("today", lambda: date(2026, 12, 2))
         return HospitableBackend(HospitableConfig(property_uuid=self.prop), currency="EUR",
-                                 secrets=self.secrets, sleep=self.sleeps.append)
+                                 secrets=self.secrets, sleep=self.sleeps.append, **kwargs)
 
     def auth(self, router, *, accepted=True):
         response = ok("hospitable", "properties.json") if accepted else httpx.Response(
@@ -186,8 +189,16 @@ class HospitableHarness(Harness):
             return_value=ok("hospitable", "calendar.json"))
 
     def price_write(self, router, *, fail=False):
-        response = httpx.Response(422, json={"message": "The given data was invalid."}) \
-            if fail else httpx.Response(200, json={"data": {}})
+        # As published: 202 for a write that was taken, 422 with a reason for a refusal.
+        response = httpx.Response(422, json={
+            "status_code": "422",
+            "reason_phrase": "Hospitable Dynamic Pricing is enabled, therefore prices cannot "
+                             "be updated via the API.",
+        }) if fail else httpx.Response(202, json={"status": "accepted"})
+        # A write names no currency: the property is asked for the one it is priced in
+        # when no reading of the calendar has shown it. Published without an envelope.
+        router.get(f"{self.base}/properties/{self.prop}").mock(
+            return_value=httpx.Response(200, json={"id": self.prop, "currency": "EUR"}))
         return router.put(f"{self.base}/properties/{self.prop}/calendar").mock(
             return_value=response)
 
@@ -206,7 +217,8 @@ class HospitableHarness(Harness):
 
     def send(self, router):
         return router.post(f"{self.base}/reservations/{self.r1_id}/messages").mock(
-            return_value=httpx.Response(202, json={"data": {}}))
+            return_value=httpx.Response(202, json={"data": {
+                "sent_reference_id": "2d637b98-2e20-470e-a582-83c4304d48a8"}}))
 
     def sent_body(self, route):
         return json.loads(route.calls.last.request.content)["body"]

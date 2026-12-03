@@ -7,9 +7,77 @@
 {% endif %}
 <p class="muted">Stored encrypted in {{ docs_dir }}. Opening one decrypts it in memory only.
 Retention: {{ (retention ~ " day(s)") if retention else "no automatic purge" }}.</p>
+{% if waiting %}
+<p class="muted">{{ waiting }} attachment(s) are waiting to be downloaded: the next sync fetches them.</p>
+{% endif %}
 {% if missed %}
-<p class="flash warn">{{ missed | length }} attachment(s) were missed because the link had expired
-(message ids: {% for m in missed %}{{ m.message_id }}{{ ", " if not loop.last }}{% endfor %}).</p>
+<div class="panel scroll">
+<h2>Attachments that could not be downloaded</h2>
+<table>
+  <thead><tr><th>Reservation</th><th>Message</th><th class="num">Tries</th><th>Why</th><th></th></tr></thead>
+  <tbody>
+  {% for m in missed %}
+  <tr><td><a href="/messages/{{ m.res_key }}">{{ m.res_key }}</a>{{ " (" ~ m.backend ~ ")" if m.backend != backend_name }}</td><td>{{ m.message_id }}</td>
+      <td class="num">{{ m.attempts }}</td><td class="wrap">{{ m.error or "no reason recorded" }}</td>
+      <td><form method="post" action="/documents/dismiss">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="key" value="{{ m.res_key }}">
+        <input type="hidden" name="message" value="{{ m.message_id }}">
+        <button class="plain" type="submit">Dealt with</button></form></td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if caps.attachments %}
+<form class="row suggest" method="post" action="/documents/retry">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="plain" type="submit">Try all of them again</button>
+  <span class="muted">Reads these conversations again, for the links {{ backend_name }} hands out now, and stores what comes back.
+  It can take a minute.</span>
+</form>
+{% endif %}
+<p class="muted">What the channel manager no longer hands out has to be saved from the booking platform and added on the
+guest page. Then press <em>Dealt with</em>, and it is no longer listed here.</p>
+</div>
+{% endif %}
+{% if unchecked or skipped %}
+<div class="panel">
+<h2>Pictures of earlier stays</h2>
+{% if unchecked %}
+<p>{{ unchecked }} stored conversation(s) have no reading on record: an earlier version stored older
+conversations as text only, so whatever pictures they hold may not be known here yet.</p>
+{% endif %}
+{% if skipped %}
+<p>{{ skipped }} attachment(s) of stays outside the days the sync covers are known and
+were not downloaded. Open such a conversation under <a href="/messages">Messages</a> to download its attachments,
+or fetch them all:</p>
+{% endif %}
+{% if caps.attachments %}
+<form class="row suggest" method="post" action="/documents/past">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="plain" type="submit">Fetch the pictures of earlier stays</button>
+  <span class="muted">Reads up to {{ batch }} of these conversations again and stores the pictures {{ backend_name }} hands out.
+  It says how many are left: press again until none is. <code>rentalkit docs sync --past</code> does the same for more of them
+  at a run. It can take a minute.</span>
+</form>
+{% endif %}
+</div>
+{% endif %}
+{% if never_read %}
+<p class="muted">{{ never_read | length }} ended stay(s) have no message stored here: their conversations were never read.
+Open one and press the button under its messages:
+{% for r in never_read[-10:] | reverse %}<a href="/messages/{{ r.key }}">{{ r.key }}</a>{{ ", " if not loop.last }}{% endfor %}{{ " and earlier ones (see Reservations)" if never_read | length > 10 }}.
+To read them all at once, run <code>rentalkit docs sync --past</code>: it names the command for it.</p>
+{% endif %}
+{% if too_large %}
+<p class="muted">{{ too_large | length }} attachment(s) were left out for their size:
+{% for a in too_large[:10] %}<a href="/messages/{{ a.res_key }}">{{ a.res_key }}</a> ({{ a.error or "too large" }}){{ ", " if not loop.last }}{% endfor %}{{ " and " ~ (too_large | length - 10) ~ " more" if too_large | length > 10 }}.
+If one of them is a document you need, save it from the booking platform and add it on the guest page of the stay.</p>
+{% endif %}
+{% if refused %}
+<p class="muted">{{ refused | length }} conversation(s) are put aside: {{ backend_name }} refused {{ "it" if refused | length == 1 else "each of them" }}
+{{ refusals }} times, so whatever pictures they hold cannot be fetched from it:
+{% for key, answer in refused.items() %}{% if loop.index <= 10 %}<a href="/messages/{{ key }}">{{ key }}</a> ({{ answer }}){{ ", " if not loop.last and loop.index < 10 }}{% endif %}{% endfor %}{{ " and " ~ (refused | length - 10) ~ " more" if refused | length > 10 }}.
+The button on the page of such a conversation asks for it again. A picture saved from the booking platform is added on the guest page of the stay.</p>
 {% endif %}
 <div class="panel scroll">
 <table>

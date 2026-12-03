@@ -1,8 +1,12 @@
 # Example profile: arrivals by origin, as JSON, for a tourism statistics office.
-# Copy it to your exports folder (see `rentalkit config show`, exports_dir), rename it and
-# change the field names, the date format and the codes to what your office asks for.
+# This is an example: its codes are invented and no office accepts its file. Install the
+# examples with `rentalkit export install docs/examples/exports`, then try them:
 #
 #   rentalkit export run statistics-example --month 2027-03
+#
+# A profile made for a real office is installed the same way and used as it is, not
+# rewritten: you only fill in the values that are yours (`rentalkit export set`). Copy
+# this file and change it only to describe a file nobody has described yet.
 #
 # One record per group of guests of a stay who come from the same place. No names and no
 # document data are written: only what is listed under [[fields]].
@@ -17,6 +21,13 @@ filename = "arrivals_{period}.json"
 # A correction (`--replace`) puts, before the records of each stay, one record holding only
 # these fields. Offices that work this way read it as "drop what you hold for this stay".
 replace_fields = ["property", "arrival"]
+
+# Optional: what to do with the file once it is written. It is shown under the profile on
+# the Exports page, next to the Download button and after `export run`, as plain text
+# (at most 2000 characters, never as a link).
+instructions = """
+This is an example: no office accepts this file.
+A real profile says here where the file is uploaded, by when, and what comes back."""
 
 [values]
 property_code = "EXAMPLE-0001"   # the code the office gave your property

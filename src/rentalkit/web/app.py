@@ -11,6 +11,7 @@ no external assets. Guest text is untrusted input and is always HTML-escaped by 
 import hashlib
 import hmac
 import io
+import json
 import logging
 import re
 import secrets as pysecrets
@@ -32,7 +33,13 @@ from ..backends.base import RentalBackend
 from ..backends.factory import build_backend
 from ..config import Config, load_config
 from ..countries import COUNTRIES, country_name
-from ..errors import BackendError, ConfigError, NotSupportedError, RentalkitError
+from ..errors import (
+    AuthError,
+    BackendError,
+    NotSupportedError,
+    RateLimitError,
+    RentalkitError,
+)
 from ..models import DocumentType, Guest, ReservationStatus
 from ..secrets import SecretStore, default_secrets
 from ..services import (
@@ -50,7 +57,7 @@ from ..services import (
 from ..services import guests as guest_service
 from ..services import sync as sync_service
 from ..services.documents import Vault
-from ..store import Store
+from ..store import MAX_REFUSALS, Store, not_kept
 from .auth import WEB_PASSWORD, LoginThrottle, session_secret, verify_password
 
 log = logging.getLogger("rentalkit.web")
@@ -64,6 +71,12 @@ GUEST_FIELDS = ("surname", "given_names", "sex", "birth_date", "birth_country", 
                 "nationality", "residence_region", "document_type", "document_number",
                 "document_country", "document_place")
 EXPORT_MEDIA = {"json": "application/json", "csv": "text/csv", "fixed": "text/plain"}
+# The notices of a page travel in the session cookie, and a browser drops a cookie beyond
+# 4096 bytes without a word: the owner would then see no notice at all. This is what the
+# notices together may take of it, in bytes as the cookie holds them before it is encoded.
+FLASH_ROOM = 2700
+NO_ROOM = "More notices than fit on this page: the command line prints them all."
+CUT_SHORT = " ... (cut short)"
 CSP = ("default-src 'none'; style-src 'self'; img-src 'self'; object-src 'self'; "
        "frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'")
 
@@ -76,6 +89,10 @@ class WebState:
         self.secrets = secrets
         self.backend = backend
         self.sync_lock = threading.Lock()
+        # Which conversations a full sync reads: those of the stays that touch the days
+        # from `sync_days` ago to `sync_ahead` days from now (None: two years ahead).
+        self.sync_days = 30
+        self.sync_ahead: int | None = None
         self.login_throttle = LoginThrottle()
         self.pending_prices: dict[str, tuple[float, bytes]] = {}
         # Reads guest data from a document. None = the local reader, when one is installed.
@@ -90,14 +107,15 @@ class WebState:
     def vault(self) -> Vault:
         return Vault(self.config.docs_dir, self.secrets)
 
-    def run_sync(self, days: int = 30) -> sync_service.SyncReport | None:
+    def run_sync(self) -> sync_service.SyncReport | None:
         """Full sync, or None when one is already running."""
         if not self.sync_lock.acquire(blocking=False):
             return None
         store = self.open_store()
         try:
             return sync_service.sync_all(self.backend, store, self.vault, self.config,
-                                         days=days, reader=self.reader)
+                                         days=self.sync_days, ahead_days=self.sync_ahead,
+                                         reader=self.reader)
         finally:
             store.close()
             self.sync_lock.release()
@@ -149,6 +167,12 @@ def _parse_day(value: str | None) -> date | None:
         raise RentalkitError(f"{value!r} is not a YYYY-MM-DD date") from None
 
 
+def _notice_size(text: str) -> int:
+    """What a notice takes of the session cookie: its text as JSON writes it, and the
+    few bytes around it."""
+    return len(json.dumps(text)) + 30
+
+
 def create_app(state: WebState) -> FastAPI:
     app = FastAPI(title="rentalkit", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
@@ -161,10 +185,16 @@ def create_app(state: WebState) -> FastAPI:
     )
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
-    templates.env.filters["money"] = lambda v: "" if v is None else f"{v:.2f}"
+    templates.env.filters["money"] = prices.money
     templates.env.filters["stamp"] = lambda v: (
         v.astimezone(state.config.tz).strftime("%Y-%m-%d %H:%M") if v else "?"
     )
+    templates.env.filters["attachment_state"] = documents.describe
+    # Kinds of picture the pages can show: what a browser draws, plus what this machine
+    # can turn into a JPEG for it.
+    shown = documents.BROWSER_PICTURES + (
+        documents.CONVERTED_PICTURES if documents.can_convert() else ())
+    templates.env.globals["shown_pictures"] = shown
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Any) -> Response:
@@ -187,9 +217,23 @@ def create_app(state: WebState) -> FastAPI:
         return token
 
     def flash(request: Request, text: str, kind: str = "ok") -> None:
+        """Show this notice on the next page. One that does not fit any more (see
+        FLASH_ROOM) is cut short, and once there is no room left a last notice says that
+        there were more: a few notices that arrive beat a cookie the browser drops."""
+        waiting = list(request.session.get("flash", []))
+        if waiting and waiting[-1]["text"] == NO_ROOM:
+            return
+        room = FLASH_ROOM - _notice_size(NO_ROOM) - sum(
+            _notice_size(item["text"]) for item in waiting)
+        if _notice_size(text) > room:
+            if room < 300:
+                text, kind = NO_ROOM, "warn"
+            else:
+                while _notice_size(text + CUT_SHORT) > room:
+                    text = text[:len(text) * 9 // 10]
+                text += CUT_SHORT
         # Reassign instead of appending in place: the session only saves tracked changes.
-        request.session["flash"] = [*request.session.get("flash", []),
-                                    {"text": text, "kind": kind}]
+        request.session["flash"] = [*waiting, {"text": text, "kind": kind}]
 
     def render(request: Request, name: str, status_code: int = 200, **context: Any) -> Response:
         context.update(
@@ -275,6 +319,12 @@ def create_app(state: WebState) -> FastAPI:
     @app.get("/", dependencies=auth)
     def dashboard(request: Request, store: Store = Depends(get_store)) -> Response:
         today = state.config.today()
+        # Why the last run failed, for the owner who was not there when it ran: the
+        # scheduled job has nobody to tell. Right after "Sync now" the notices of that
+        # run say it already.
+        last_error = store.get_meta(sync_service.LAST_ERROR_KEY, state.backend.name)
+        if any(item["text"] == last_error for item in request.session.get("flash", [])):
+            last_error = None
         return render(
             request,
             "dashboard.html",
@@ -284,8 +334,10 @@ def create_app(state: WebState) -> FastAPI:
                       for r in reservations.upcoming(store, today, 5)],
             unread=messages.inbox(store, state.backend.name, unread_only=True),
             missed=store.attachments(state.backend.name, ["missed"]),
+            waiting=len(store.attachments(state.backend.name, ["pending"])),
             documents=len(store.documents()),
             last_sync=store.get_meta(sync_service.LAST_SYNC_KEY, state.backend.name),
+            last_error=last_error,
             warnings=state.config.docs_dir_warnings(),
         )
 
@@ -315,7 +367,8 @@ def create_app(state: WebState) -> FastAPI:
     ) -> Response:
         today = state.config.today()
         first = _parse_day(start) or today - timedelta(days=30)
-        last = _parse_day(end) or today + timedelta(days=365)
+        # As far ahead as the reservations are synced: a booking for next year is there.
+        last = _parse_day(end) or today + timedelta(days=reservations.DEFAULT_AHEAD_DAYS)
         statuses = None if show_all else reservations.ACTIVE
         rows = reservations.list_reservations(store, first, last, statuses=statuses)
         return render(request, "reservations.html", rows=rows, start=first, end=last,
@@ -334,11 +387,24 @@ def create_app(state: WebState) -> FastAPI:
         thread = store.thread(reservation.key, state.backend.name)
         # Help with a reply is offered while the guest is waiting for one.
         question = knowledge.last_question(thread) if knowledge.awaiting_reply(thread) else ""
+        pictures: dict[str, list[Any]] = {}
+        for row in store.thread_attachments(reservation.key):
+            pictures.setdefault(row.message_id, []).append(row)
         return dict(
             reservation=reservation,
             thread=thread,
             unread=messages.unread_count(thread),
+            # What each message announces and what became of it, by message id.
+            pictures=pictures,
+            # What the button can still fetch: only the active backend is ever asked.
+            open_pictures=sum(row.status in ("pending", "missed", "skipped")
+                              and row.backend == state.backend.name
+                              for rows in pictures.values() for row in rows),
             documents=store.documents(reservation.key),
+            # Stored as text by an earlier version and not read since: whatever pictures
+            # it holds are not known here, so the page says so next to the button.
+            unchecked=(state.backend.capabilities().attachments
+                       and reservation.key in store.unchecked_threads(state.backend.name)),
             registered=len(store.guests(reservation.key)),
             question=question,
             # One search serves both the page (three shown) and the model's examples.
@@ -404,7 +470,57 @@ def create_app(state: WebState) -> FastAPI:
     ) -> Response:
         reservation = reservations.resolve(store, key, state.backend.name)
         messages.send_message(state.backend, store, reservation, body, deliver=True)
-        flash(request, f"Message sent through {state.backend.name}.")
+        if messages.in_delivery(store.thread(reservation.key, state.backend.name)):
+            # Only a reading of the conversation can tell, and the pages do not read by
+            # themselves: no moment is promised that only a sync brings.
+            flash(request, f"Message handed to {state.backend.name}, which delivers it in the "
+                           "background. It is shown below as it was sent. If the conversation "
+                           "does not show it by then, this page says so after the next sync "
+                           "that runs five minutes or more from now.")
+        else:
+            flash(request, f"Message sent through {state.backend.name}.")
+        return back(f"/messages/{reservation.key}")
+
+    @app.post("/messages/{key}/attachments", dependencies=write)
+    def message_attachments(request: Request, key: str,
+                            store: Store = Depends(get_store)) -> Response:
+        """Fetch one conversation again and store every picture in it not stored yet."""
+        reservation = reservations.resolve(store, key, state.backend.name)
+        try:
+            result = documents.fetch_thread(state.backend, store, state.vault, reservation)
+        except (AuthError, RateLimitError, NotSupportedError):
+            raise
+        except BackendError as exc:
+            # One conversation that cannot be read is no reason for an error page: say
+            # what the platform answered (its status, never its words) and stay here.
+            name = state.backend.name
+            answer = messages.failure_reason(exc)
+            if answer.startswith("HTTP 429"):
+                text = (f"{name} allows two readings of a conversation a minute, and this "
+                        "one was read just before: press the button again in a minute.")
+            else:
+                text = (f"The conversation could not be read from {name} ({answer}). "
+                        "Nothing was changed. Press the button again later; if the booking "
+                        "platform shows pictures there, save them from it and add them on "
+                        "the guest page.")
+            flash(request, text, "warn")
+            return back(f"/messages/{reservation.key}")
+        known = len(store.thread_attachments(reservation.key))
+        if not known:
+            flash(request, f"{state.backend.name} reports no attachment in this conversation. "
+                           "If the booking platform shows pictures there, save them from it "
+                           "and add them on the guest page.", "warn")
+        else:
+            flash(request, *fetched(result))
+        # The pictures were asked for here, not the guests: for a stay whose guests the
+        # retention has erased they are not read by the way, as the sync does not read
+        # them (see guests._to_read). The guest page of the stay reads them when asked.
+        if (result.stored and reader_problem() is None
+                and not guest_service.past_retention(state.config, reservation)):
+            read = guest_service.scan_documents(store, state.vault, state.document_reader(),
+                                                res_key=reservation.key)
+            flash(request, f"Read {read.documents} document(s): {read.guests_added} guest(s) "
+                           "proposed on the guest page.")
         return back(f"/messages/{reservation.key}")
 
     @app.post("/messages/{key}/read", dependencies=write)
@@ -447,7 +563,7 @@ def create_app(state: WebState) -> FastAPI:
         ranges = prices.parse_price_csv(
             text, today=state.config.today(), min_price=state.config.prices.min_price,
             max_price=state.config.prices.max_price)
-        return prices.make_plan(state.backend, store, ranges)
+        return prices.make_plan(state.backend, store, ranges, today=state.config.today())
 
     @app.post("/prices/preview", dependencies=write)
     def prices_preview(request: Request, csv_file: UploadFile = File(...),
@@ -478,31 +594,140 @@ def create_app(state: WebState) -> FastAPI:
         if plan.dates_changed == 0:
             flash(request, "Nothing to change.", "warn")
             return back("/prices")
-        audit_id = prices.apply_plan(state.backend, store, plan,
-                                     csv_sha256=hashlib.sha256(raw).hexdigest())
-        flash(request, f"{plan.dates_changed} date(s) written and verified. "
-                       f"Audit record {audit_id}.")
+        done = prices.apply_plan(state.backend, store, plan,
+                                 csv_sha256=hashlib.sha256(raw).hexdigest())
+        if done.verified:
+            flash(request, f"{plan.dates_changed} date(s) written and verified. "
+                           f"Audit record {done.audit_id}.")
+        else:
+            flash(request,
+                  f"{state.backend.name} took the {plan.dates_changed} date(s) and applies "
+                  f"them in the background: after {done.waited_seconds} s {len(done.unseen)} "
+                  "did not show the new values yet. Nothing was refused. Look at the calendar "
+                  "again in a few minutes before you write a second time. "
+                  f"Audit record {done.audit_id}.", "warn")
         return back("/prices")
 
     # ---------------------------------------------------------------- documents
 
     @app.get("/documents", dependencies=auth)
     def documents_page(request: Request, store: Store = Depends(get_store)) -> Response:
+        # What could not be had is listed for every backend ever used: after a change of
+        # channel manager the earlier misses are still pictures that are not here.
+        name = state.backend.name
+        # Only where the channel manager passes pictures on is there anything to read
+        # again: stored conversations without a reading on record (an earlier version
+        # kept no record of what older ones announce), and ended stays never read.
+        pictures = state.backend.capabilities().attachments
         return render(request, "documents.html", docs=store.documents(),
-                      missed=store.attachments(state.backend.name, ["missed"]),
+                      missed=store.attachments(None, ["missed"]),
+                      waiting=len(store.attachments(name, ["pending"])),
+                      skipped=len(store.attachments(name, ["skipped"])),
+                      unchecked=len(store.unchecked_threads(name)) if pictures else 0,
+                      never_read=(documents.never_read(store, name, state.config.today())
+                                  if pictures else []),
+                      refused=store.refused_threads(name) if pictures else {},
+                      refusals=MAX_REFUSALS,
+                      # Left out for its size, not for its kind (a video): a document
+                      # may be among them, and only the owner can save it.
+                      too_large=[row for row in store.attachments(name, ["ignored"])
+                                 if not not_kept(row.mime_type)],
+                      batch=documents.MAX_RELISTS,
                       docs_dir=state.config.docs_dir, retention=state.config.retention_days)
 
+    def fetched(result: documents.DocSync) -> tuple[str, str]:
+        """What a download run did, as one sentence and the kind of notice it is."""
+        text = (f"{result.stored} attachment(s) stored, {result.duplicates} already there, "
+                f"{len(result.missed)} could not be downloaded")
+        if result.failed:
+            text += f", {len(result.failed)} failed and will be tried again"
+        if result.later:
+            text += f", {result.later} wait for the next run"
+        if result.discarded:
+            text += (f". {result.discarded} file(s) stored earlier were not documents and "
+                     "were removed")
+        return text + ".", "warn" if result.missed or result.failed else "ok"
+
+    def caught_up(result: documents.DocSync) -> tuple[str, str]:
+        """What a run did about the conversations an earlier version stored as text."""
+        failed = len(result.earlier_failed)
+        waiting = result.earlier_left - failed
+        parts = []
+        if result.earlier_read:
+            parts.append(f"Read {result.earlier_read} earlier conversation(s) again to find "
+                         "their attachments.")
+        if waiting > 0:
+            parts.append(f"{waiting} {'more ' if result.earlier_read else ''}earlier "
+                         "conversation(s) are still to be read: press the button again.")
+        if failed:
+            parts.append(f"{failed} could not be read this time "
+                         f"({', '.join(result.earlier_failed)}): they are tried again at the "
+                         "next press.")
+        aside = result.earlier_refused
+        if aside:
+            parts.append(f"{len(aside)} conversation(s) are put aside, because "
+                         f"{state.backend.name} refused them again ({', '.join(aside)}): "
+                         "this page names them.")
+        return " ".join(parts), "warn" if failed or aside else "ok"
+
+    @app.post("/documents/retry", dependencies=write)
+    def documents_retry(request: Request, store: Store = Depends(get_store)) -> Response:
+        """Read again the conversations with a picture that could not be had, and try."""
+        if not state.sync_lock.acquire(blocking=False):
+            flash(request, "A sync is running: try again when it has finished.", "warn")
+            return back("/documents")
+        try:
+            result = documents.sync_documents(state.backend, store, state.vault,
+                                              retry_missed=True)
+        finally:
+            state.sync_lock.release()
+        flash(request, *fetched(result))
+        return back("/documents")
+
+    @app.post("/documents/past", dependencies=write)
+    def documents_past(request: Request, store: Store = Depends(get_store)) -> Response:
+        """What `rentalkit docs sync --past` does, a limited number of conversations at
+        a press: read again the ones an earlier version stored as text, then download
+        the pictures of earlier stays that are known and not stored."""
+        if not state.sync_lock.acquire(blocking=False):
+            flash(request, "A sync is running: try again when it has finished.", "warn")
+            return back("/documents")
+        try:
+            result = documents.sync_documents(state.backend, store, state.vault, past=True,
+                                              relists=documents.MAX_RELISTS)
+        finally:
+            state.sync_lock.release()
+        if result.earlier_read or result.earlier_left or result.earlier_refused:
+            flash(request, *caught_up(result))
+        flash(request, *fetched(result))
+        return back("/documents")
+
+    @app.post("/documents/dismiss", dependencies=write)
+    def documents_dismiss(request: Request, key: str = Form(...), message: str = Form(""),
+                          store: Store = Depends(get_store)) -> Response:
+        """The owner has dealt with a picture that could not be downloaded."""
+        count = store.dismiss_attachments(key, message_id=message or None)
+        flash(request, f"{count} attachment(s) marked as dealt with: no longer reported.")
+        return back("/documents")
+
     @app.get("/documents/{doc_id}/view", dependencies=auth)
-    def document_view(doc_id: int, store: Store = Depends(get_store)) -> Response:
+    def document_view(doc_id: int, original: bool = False,
+                      store: Store = Depends(get_store)) -> Response:
         doc = documents.get_document(store, doc_id)
         data = state.vault.read(doc.path)  # decrypted in memory only, never written out
-        inline = doc.mime_type.startswith("image/") or doc.mime_type == "application/pdf"
+        ext, mime = doc.ext, doc.mime_type
+        if ext in documents.CONVERTED_PICTURES and not original:
+            # A browser does not draw this kind: show it as a JPEG made here, in memory.
+            converted = documents.as_jpeg(data, ext)
+            if converted is not None:
+                data, ext, mime = converted, "jpg", "image/jpeg"
+        inline = ext in documents.BROWSER_PICTURES or mime == "application/pdf"
         disposition = "inline" if inline else "attachment"
         return Response(
             content=data,
-            media_type=doc.mime_type if inline else "application/octet-stream",
+            media_type=mime if inline else "application/octet-stream",
             headers={"Content-Disposition": f'{disposition}; filename="document-{doc.id}.'
-                                            f'{doc.ext}"'},
+                                            f'{ext}"'},
         )
 
     # ------------------------------------------------------------------- guests
@@ -519,39 +744,59 @@ def create_app(state: WebState) -> FastAPI:
     def reader_problem() -> str | None:
         return None if state.reader is not None else idscan.availability()
 
+    def home_country() -> str:
+        """The property's country: the config's, otherwise the one the installed export
+        profiles are written for. The guest pages then ask for what an export will need."""
+        return state.config.home_country or exports.home_country(state.config.exports_dir)
+
     @app.get("/guests", dependencies=auth)
     def guests_page(request: Request, month: str = "",
                     store: Store = Depends(get_store)) -> Response:
         month = month or f"{state.config.today():%Y-%m}"
         start, end = exports.month_window(month)
-        stays = guest_service.stays(store, state.vault, start, end, state.config.home_country)
-        unread = [d for d in store.documents() if store.document_scan(d.sha256) is None]
-        return render(request, "guests.html", month=month, stays=stays, unread=len(unread),
-                      reader_problem=reader_problem(), home_country=state.config.home_country)
+        home = home_country()
+        stays = guest_service.stays(store, state.vault, start, end, home)
+        # Counted like the sync counts them: without the documents of stays whose
+        # guests the retention has erased, which the button does not read either.
+        kept_from = guest_service.retention_cutoff(state.config)
+        return render(request, "guests.html", month=month, stays=stays,
+                      unread=guest_service.unread(store, kept_from),
+                      reader_problem=reader_problem(), home_country=home)
 
     @app.post("/guests/scan", dependencies=write)
     def guests_scan(request: Request, store: Store = Depends(get_store)) -> Response:
-        result = guest_service.scan_documents(store, state.vault, state.document_reader())
+        # The page waits for the answer, and reading takes seconds for each document:
+        # this press gets the time a sync gets, and the next one goes on.
+        result = guest_service.scan_documents(
+            store, state.vault, state.document_reader(),
+            budget=guest_service.READ_BUDGET_SECONDS,
+            kept_from=guest_service.retention_cutoff(state.config))
         flash(request, f"Read {result.documents} document(s): {result.guests_added} guest(s) "
                        f"added, {result.guests_completed} completed, {result.nothing_found} "
                        f"with nothing readable, {result.failed} failed.")
+        if result.left:
+            flash(request, f"{result.left} more document(s) are still to be read: press the "
+                           "button again, or leave them to the next sync.")
         for note in result.notes:
             flash(request, note, "warn")
         return back("/guests")
 
     def guest_context(store: Store, key: str) -> dict[str, Any]:
         reservation = reservations.resolve(store, key, state.backend.name)
-        stay = guest_service.stay(store, state.vault, reservation, state.config.home_country)
+        home = home_country()
+        stay = guest_service.stay(store, state.vault, reservation, home)
         docs = store.documents(reservation.key)
         return dict(
             reservation=reservation,
             stay=stay,
-            documents=[(doc, store.document_scan(doc.sha256)) for doc in docs],
+            # How the reading of each document for the guests of this stay ended.
+            documents=[(doc, store.document_scan(doc.sha256, reservation.key))
+                       for doc in docs],
             reader_problem=reader_problem(),
             countries=sorted((code, name) for code, (_, name) in COUNTRIES.items()),
             country_name=country_name,
             document_types=[kind.value for kind in DocumentType],
-            home_country=state.config.home_country,
+            home_country=home,
         )
 
     @app.get("/guests/{key}", dependencies=auth)
@@ -646,21 +891,15 @@ def create_app(state: WebState) -> FastAPI:
 
     # ------------------------------------------------------------------ exports
 
-    def export_profiles() -> tuple[list[exports.Profile], list[str]]:
-        """The usable profiles, and what is wrong with the others."""
-        good: list[exports.Profile] = []
-        broken: list[str] = []
-        directory = state.config.exports_dir
-        for path in sorted(directory.glob("*.toml")) if directory.is_dir() else []:
-            try:
-                good.append(exports.load_profile(path))
-            except ConfigError as exc:
-                broken.append(str(exc))
-        return good, broken
-
     def run_export(store: Store, profile_name: str, month: str, day: str, replace: bool,
                    group: bool) -> exports.ExportResult:
         profile = exports.get_profile(state.config.exports_dir, profile_name)
+        missing = exports.empty_values(profile)
+        if missing:
+            raise RentalkitError(
+                f"profile {profile.name} still needs your own {', '.join(missing)}: fill it "
+                "in on the Exports page first")
+        exports.require_tables(profile)
         if day:
             start = end = _parse_day(day)
         elif month:
@@ -668,18 +907,124 @@ def create_app(state: WebState) -> FastAPI:
         else:
             raise RentalkitError("choose a month or a day")
         assert start and end
+        # The country the Guests pages asked the data for, so that a profile which names
+        # none writes what those pages show.
         return exports.run_export(
             profile, store, state.vault, start=start, end=end,
-            home_country=state.config.home_country, party="group" if group else "family",
+            home_country=home_country(), party="group" if group else "family",
             replace=replace)
 
     @app.get("/exports", dependencies=auth)
-    def exports_page(request: Request) -> Response:
-        profiles, broken = export_profiles()
+    def exports_page(request: Request, store: Store = Depends(get_store)) -> Response:
+        profiles, broken = exports.find_profiles(state.config.exports_dir)
         today = state.config.today()
         return render(request, "exports.html", profiles=profiles, broken=broken,
-                      exports_dir=state.config.exports_dir, month=f"{today:%Y-%m}",
-                      today=today)
+                      todo={p.name: exports.empty_values(p) for p in profiles},
+                      missing={p.name: exports.table_problems(p) for p in profiles},
+                      written=exports.last_written(store, state.config.tz),
+                      exports_dir=state.config.exports_dir,
+                      last_month=exports.last_complete_month(today), today=today)
+
+    def some(names: list[str], room: int = 600) -> str:
+        """These names in a row, or as many of the first as fit and how many more there
+        are. `room` is what the names may take of the session cookie, in bytes; the first
+        name is always given."""
+        shown: list[str] = []
+        for name in names:
+            room -= len(json.dumps(name))
+            if room < 0 and shown:
+                break
+            shown.append(name)
+        if len(shown) == len(names):
+            return ", ".join(names)
+        return f"{', '.join(shown)} and {len(names) - len(shown)} more"
+
+    def flash_all(request: Request, notices: list[tuple[str, str]], room: int = 2400) -> None:
+        """Show these notices (text, kind), or as many of the first as fit and one that
+        counts the rest.
+
+        The notices travel in the session cookie, and a browser drops a cookie beyond 4096
+        bytes without a word: the owner would see no notice at all, not even what was
+        installed. `room` is what the notices may take of it, in bytes as the cookie
+        holds them before it is encoded. Each notice cuts its own lists of names short
+        (see `some`), so the first one, which says what was done, always fits.
+        """
+        for index, (text, kind) in enumerate(notices):
+            room -= len(json.dumps(text)) + 30
+            if room < 0:
+                flash(request, f"{len(notices) - index} more notice(s) about this install do "
+                               "not fit on the page. For a bundle this large, `rentalkit "
+                               "export install` on the command line prints every notice.",
+                      "warn")
+                return
+            flash(request, text, kind)
+
+    @app.post("/exports/install", dependencies=write)
+    def exports_install(request: Request, files: list[UploadFile] = File(...),
+                        replace: bool = Form(False)) -> Response:
+        """Profiles and code tables handed over in the browser: a zip, or the files."""
+        if len(files) > exports.MAX_BUNDLE_FILES:
+            raise RentalkitError(f"upload at most {exports.MAX_BUNDLE_FILES} files at a time")
+        uploads = []
+        total = 0
+        for upload in files:
+            data = upload.file.read(exports.MAX_BUNDLE_BYTES + 1)
+            total += len(data)
+            if total > exports.MAX_BUNDLE_BYTES:
+                raise RentalkitError("the upload is too large for a profile bundle")
+            uploads.append((upload.filename or "", data))
+        report = exports.install_files(exports.uploaded_files(uploads),
+                                       state.config.exports_dir, replace=replace)
+        done = [f"{len(names)} profile(s) {label} ({some(names)})"
+                for label, names in (("installed", report.installed),
+                                     ("replaced", report.replaced),
+                                     ("already there", report.unchanged)) if names]
+        done.append(f"{len(report.tables)} code table(s) written")
+        notices = [("; ".join(done) + ".", "ok")]
+        # Tables that the same profiles read are named together: the tables of a whole
+        # bundle under one profile of the owner are one notice, not one for each table.
+        readers: dict[tuple[str, ...], list[str]] = {}
+        for table, names in report.shared.items():
+            readers.setdefault(tuple(names), []).append(table)
+        for names, tables in readers.items():
+            many = len(tables) > 1
+            notices.append((
+                f"Code table{'s' if many else ''} {some(tables)} "
+                f"{'are' if many else 'is'} also read outside the upload, by "
+                f"{some(list(names))}: the new table{'s are' if many else ' is'} now used "
+                "there too. If that is not meant, give one of the two tables another file "
+                "name and change the `file` line that names it.", "warn"))
+        for name, values in report.lost.items():
+            notices.append((
+                f"Profile {name}: your {some(values)} could not be carried over. Open the "
+                "profile file and write it under [values] again.", "warn"))
+        for name, values in report.gone.items():
+            notices.append((
+                f"Profile {name}: what you had for {some(values)} was not carried over, "
+                "because the new profile has no value of that name. If it asks for the same "
+                "thing under another name, set it there.", "warn"))
+        for name, values in report.kept_values.items():
+            notices.append((
+                f"Profile {name} kept what you had for {some(values)}, where the upload has "
+                "another value. If you did not set it yourself, take the uploaded one: open "
+                "the profile file and write it under [values].", "warn"))
+        if report.kept:
+            notices.append((
+                f"Kept as they are, because yours differ from the upload: {some(report.kept)}. "
+                "Tick \"replace\" to take the uploaded ones; the values you filled in are "
+                "carried over.", "warn"))
+        flash_all(request, notices)
+        return back("/exports")
+
+    @app.post("/exports/value", dependencies=write)
+    def exports_value(request: Request, profile: str = Form(...), name: str = Form(...),
+                      value: str = Form("")) -> Response:
+        found = exports.get_profile(state.config.exports_dir, profile)
+        if not value.strip():
+            raise RentalkitError(f"write your own {name} first")
+        exports.set_value(found.directory / f"{found.name}.toml", name, value)
+        flash(request, f"{name} saved in profile {found.name}.")
+        return back("/exports")
 
     @app.post("/exports/preview", dependencies=write)
     def exports_preview(
@@ -688,8 +1033,12 @@ def create_app(state: WebState) -> FastAPI:
         store: Store = Depends(get_store),
     ) -> Response:
         result = run_export(store, profile, month, day, replace, group)
+        first = _parse_day(day) or exports.month_window(month)[0]
+        # Nothing to export for the month that was asked for: the one before is a click away.
+        before = exports.month_before(month) if not day and not result.included else ""
         return render(request, "exports_preview.html", result=result, month=month, day=day,
-                      replace=replace, group=group)
+                      replace=replace, group=group, before=before,
+                      guests_month=first.isoformat()[:7])
 
     @app.post("/exports/download", dependencies=write)
     def exports_download(
@@ -765,6 +1114,17 @@ def create_app(state: WebState) -> FastAPI:
 # ------------------------------------------------------------------------- serve
 
 
+def log_report(report: sync_service.SyncReport) -> None:
+    """What a scheduled run did, for the log of the process: counts and ids only, and for
+    what went wrong the line that says what to do, since this log is all the owner has."""
+    level = logging.INFO if report.ok else logging.ERROR
+    log.log(level, "scheduled sync %s %s", "ok" if report.ok else "FAILED", report.summary())
+    for error in report.errors:
+        log.error("sync error: %s", error)
+    if report.documents_missed:
+        log.warning("%s", report.missed_line())
+
+
 def start_scheduler(state: WebState, every_minutes: int) -> threading.Thread:
     """Run the full sync on an interval in a daemon thread. Logs counts and ids only."""
 
@@ -777,14 +1137,7 @@ def start_scheduler(state: WebState, every_minutes: int) -> threading.Thread:
                 if report is None:
                     log.info("scheduled sync skipped: another sync is running")
                 else:
-                    level = logging.INFO if report.ok else logging.ERROR
-                    log.log(level, "scheduled sync %s %s", "ok" if report.ok else "FAILED",
-                            report.summary())
-                    for error in report.errors:
-                        log.error("sync error: %s", error)
-                    if report.documents_missed:
-                        log.warning("missed attachments (message ids): %s",
-                                    ", ".join(report.documents_missed))
+                    log_report(report)
             except Exception:  # noqa: BLE001 - the scheduler must survive anything
                 log.exception("scheduled sync crashed")
             time.sleep(max(every_minutes * 60 - (time.monotonic() - started), 30))
@@ -794,7 +1147,8 @@ def start_scheduler(state: WebState, every_minutes: int) -> threading.Thread:
     return thread
 
 
-def serve(*, host: str, port: int, sync_every_minutes: int = 0) -> None:
+def serve(*, host: str, port: int, sync_every_minutes: int = 0, sync_days: int = 30,
+          sync_ahead: int | None = None) -> None:
     import uvicorn
 
     logging.basicConfig(level=logging.INFO, force=True,
@@ -803,6 +1157,7 @@ def serve(*, host: str, port: int, sync_every_minutes: int = 0) -> None:
     config = load_config()
     secrets = default_secrets()
     state = WebState(config, secrets, build_backend(config, secrets))
+    state.sync_days, state.sync_ahead = sync_days, sync_ahead
     if not secrets.get(WEB_PASSWORD):
         log.warning("no web password is set: nobody can log in until you run "
                     "`rentalkit web set-password`")

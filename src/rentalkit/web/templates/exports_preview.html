@@ -4,6 +4,18 @@
 <h1>{{ result.profile.name }} <span class="muted">· {{ result.period }}</span></h1>
 <div class="panel">
   <p>{{ result.records }} record(s) for {{ result.included | length }} reservation(s){% if result.included %}: {{ result.included | join(", ") }}{% endif %}.</p>
+  {% if result.arrivals and not result.registered %}
+  <p class="flash warn">No guest is registered for any arrival of {{ result.period }}.
+  {% if result.profile.records == "origin" %}A head count is enough for a statistics file:
+  <a href="/guests?month={{ guests_month }}">Guests</a> &gt; the reservation &gt; Add a guest &gt; the nationality and how many.
+  {% else %}This file needs every guest with their own data: <a href="/guests?month={{ guests_month }}">Guests</a> &gt; the reservation.
+  A head count is enough only for a statistics file.{% endif %}</p>
+  {% endif %}
+  {% if result.more_than_booked %}
+  <p class="flash warn">More guests are registered than booked for {% for key in result.more_than_booked %}<a href="/guests/{{ key }}">{{ key }}</a>{{ ", " if not loop.last }}{% endfor %}.
+  Check that nobody is there twice, for example as a head count and again from a document;
+  a baby, whom a booking does not count, is fine. The file holds everybody who is registered.</p>
+  {% endif %}
   {% if result.assumed %}<p class="flash warn">The origin of {{ result.assumed }} person(s) was assumed from the rest of their party or from the booking.</p>{% endif %}
   {% if result.problems %}
   <p class="flash warn">{{ result.problems | length }} reservation(s) are not ready and would be left out:</p>
@@ -30,10 +42,30 @@
     <button type="submit">Download {{ result.filename }}</button>
     <a href="/exports">Back</a>
   </form>
+  {% if result.profile.instructions %}
+  <p class="muted spaced">After the download, as this profile says:</p>
+  <p class="note">{{ result.profile.instructions }}</p>
+  {% else %}
+  <p class="muted spaced">After the download:</p>
+  <p class="note">Your browser saved the file, usually in Downloads. Upload it on the site of the office that asked for it: rentalkit sends nothing.</p>
+  {% endif %}
   {% if result.profile.records == "guest" %}<p class="muted">This file holds personal data. Delete it from your downloads once it is uploaded.</p>{% endif %}
 </div>
 {% else %}
 <p class="flash warn">Nothing to export for {{ result.period }}.</p>
+{% if before %}
+<div class="panel">
+  <form class="row" method="post" action="/exports/preview">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="profile" value="{{ result.profile.name }}">
+    <input type="hidden" name="month" value="{{ before }}">
+    {% if replace %}<input type="hidden" name="replace" value="true">{% endif %}
+    {% if group %}<input type="hidden" name="group" value="true">{% endif %}
+    <button type="submit">Check the month before, {{ before }}</button>
+    {% if not result.arrivals %}<span class="muted">No confirmed reservation arrives in {{ result.period }}.</span>{% endif %}
+  </form>
+</div>
+{% endif %}
 <p><a href="/exports">Back</a></p>
 {% endif %}
 {% endblock %}

@@ -6,33 +6,71 @@
 profiles in {{ exports_dir }}. Nothing is sent anywhere: you download the file and upload it yourself.</p>
 {% for problem in broken %}<p class="flash error">{{ problem }}</p>{% endfor %}
 {% if profiles %}
+<p class="muted">Check shows which stays are ready and which are not, and why; the file is downloaded from the next page.
+The people and where they come from are taken from the <a href="/guests">guest register</a>.</p>
+{% for p in profiles %}
 <div class="panel">
-  <form class="row" method="post" action="/exports/preview">
+  <h2>{{ p.name }}</h2>
+  {% if p.description %}<p>{{ p.description }}</p>{% endif %}
+  <p class="muted">One record per {{ "group of guests with one origin" if p.records == "origin" else "guest (personal data)" }} · {{ p.format }} · a file usually covers a {{ p.period }}</p>
+  {% for value in todo[p.name] %}
+  <form class="row spaced" method="post" action="/exports/value">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <div><label for="profile">Profile</label>
-      <select id="profile" name="profile">
-        {% for p in profiles %}<option value="{{ p.name }}">{{ p.name }}</option>{% endfor %}
-      </select></div>
-    <div><label for="month">Arrivals of the month</label><input id="month" type="month" name="month" value="{{ month }}"></div>
-    <div><label for="day">or of one day</label><input id="day" type="date" name="day" value=""></div>
-    <div><label><input type="checkbox" name="replace" value="true"> correction (replace what was sent before)</label>
-         <label><input type="checkbox" name="group" value="true"> the party is a group, not a family</label></div>
+    <input type="hidden" name="profile" value="{{ p.name }}">
+    <input type="hidden" name="name" value="{{ value }}">
+    <div><label for="value-{{ p.name }}-{{ value }}">This profile needs your own <strong>{{ value }}</strong> before it can write a file</label>
+      <input id="value-{{ p.name }}-{{ value }}" type="text" name="value" maxlength="200" required></div>
+    <button type="submit">Save</button>
+  </form>
+  {% endfor %}
+  {% for problem in missing[p.name] %}<p class="flash warn spaced">Not ready: {{ problem }}.</p>{% endfor %}
+  {% if not todo[p.name] and not missing[p.name] %}
+  <form class="row spaced" method="post" action="/exports/preview">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="profile" value="{{ p.name }}">
+    {% if p.period == "month" %}
+    <div><label for="month-{{ p.name }}">Arrivals of the month (YYYY-MM)</label>
+      <input id="month-{{ p.name }}" type="month" name="month" value="{{ last_month }}" placeholder="YYYY-MM" pattern="[0-9]{4}-(0[1-9]|1[0-2])" title="A month written as YYYY-MM, for example {{ last_month }}" required></div>
+    {% else %}
+    <div><label for="day-{{ p.name }}">Arrivals of the day</label>
+      <input id="day-{{ p.name }}" type="date" name="day" value="{{ today }}" placeholder="YYYY-MM-DD" required></div>
+    {% endif %}
+    {% if p.replace_fields or p.records == "guest" %}
+    <div>{% if p.replace_fields %}<label><input type="checkbox" name="replace" value="true"> correction (replace what was sent before)</label>{% endif %}
+         {% if p.records == "guest" %}<label><input type="checkbox" name="group" value="true"> the party is a group, not a family</label>{% endif %}</div>
+    {% endif %}
     <button type="submit">Check</button>
   </form>
-  <p class="muted">A day, when given, wins over the month. Today at the property is {{ today }}.</p>
+  {% if p.period == "month" %}
+  <p class="muted">The month is filled in with the last complete month (today at the property is {{ today }}).
+  You can type another month, as YYYY-MM.</p>
+  {% else %}
+  <p class="muted">The day is filled in with today at the property ({{ today }}). You can choose another day.</p>
+  {% endif %}
+  {% endif %}
+  {% if p.instructions %}
+  <p class="muted">What to do with the file, as this profile says:</p>
+  <p class="note">{{ p.instructions }}</p>
+  {% endif %}
+  <p class="muted">{% if p.name in written %}Last written: {{ written[p.name].text }}.{% else %}No file was written from this profile on this machine yet.{% endif %}</p>
 </div>
-<div class="panel scroll">
-<table>
-  <thead><tr><th>Profile</th><th>One record per</th><th>Format</th><th>Usually covers</th><th>Description</th></tr></thead>
-  <tbody>
-  {% for p in profiles %}
-  <tr><td>{{ p.name }}</td><td>{{ "group of guests with one origin" if p.records == "origin" else "guest (personal data)" }}</td>
-      <td>{{ p.format }}</td><td>a {{ p.period }}</td><td class="wrap">{{ p.description }}</td></tr>
-  {% endfor %}
-  </tbody>
-</table>
-</div>
-{% else %}
-<p class="flash warn">No export profile found in {{ exports_dir }}. A profile is a small text file that describes one file format: see the README, "Exports".</p>
+{% endfor %}
+{% elif not broken %}
+<p class="flash warn">No export profile is installed yet. A profile describes one file an office or a portal
+accepts. If you have a profile bundle (a zip file, or a folder of .toml and .csv files), choose it below:
+you only write a profile yourself for a file format nobody has described yet (README, "Export files").</p>
 {% endif %}
+<div class="panel">
+  <h2>{{ "Install or update profiles" if profiles else "Install profiles" }}</h2>
+  <form class="row" method="post" action="/exports/install" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div><label for="bundle">A bundle (.zip), or its profiles (.toml) and code tables (.csv)</label>
+      <input id="bundle" type="file" name="files" accept=".zip,.toml,.csv" multiple required></div>
+    <div><label><input type="checkbox" name="replace" value="true"> replace profiles I already have</label></div>
+    <button type="submit">Install</button>
+  </form>
+  <p class="muted">Every file is checked before anything is written. Code tables are always refreshed;
+  a profile you already have is kept unless you tick "replace". The command line does the same:
+  <code>rentalkit export install &lt;folder or zip&gt;</code>.</p>
+</div>
 {% endblock %}

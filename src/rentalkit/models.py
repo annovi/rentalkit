@@ -19,10 +19,17 @@ class ReservationStatus(StrEnum):
     blocked = "blocked"
 
 
+# Id prefix of a message that was sent and is not in the platform's conversation yet.
+PENDING_PREFIX = "sent-"
+
+
 class Sender(StrEnum):
     guest = "guest"
     host = "host"
     system = "system"
+    # Sent to the guest in the host's name by an automation (a scheduled message, an
+    # automatic reply): part of the conversation, but not the host's own answer.
+    automatic = "automatic"
 
 
 class InvoiceKind(StrEnum):
@@ -31,6 +38,9 @@ class InvoiceKind(StrEnum):
     host_fee = "host_fee"
     tax = "tax"
     payout = "payout"
+    # Money received against the charges (a card payment, a transfer): shown, never
+    # added to them.
+    payment = "payment"
     other = "other"
 
 
@@ -134,7 +144,31 @@ class Message(BaseModel):
     read: bool | None = None  # read state on the platform; None when it is not exposed
     local_read: bool = False  # read state kept in SQLite
     attachments: list[Attachment] = Field(default_factory=list)
+    # Ids this same message was stored under by an earlier version of the adapter. The
+    # store moves what it holds under one of them to `id`, so nothing shows up twice.
+    previous_ids: list[str] = Field(default_factory=list, exclude=True, repr=False)
+    # The previous id was shared with another message, so a picture stored under it may
+    # belong to either: such pictures are fetched again and matched by their content.
+    previous_shared: bool = Field(default=False, exclude=True, repr=False)
     raw: dict[str, Any] = Field(default_factory=dict, repr=False)
+
+    @property
+    def pending(self) -> bool:
+        """Sent from here, and no reading of the conversation has shown it yet."""
+        return self.id.startswith(PENDING_PREFIX)
+
+    @property
+    def unconfirmed(self) -> bool:
+        """Pending, and a reading of the conversation minutes after it was sent did not
+        show it, or the conversation could not be read since (see `unchecked`): it may
+        not have reached the guest."""
+        return self.pending and bool(self.raw.get("unconfirmed"))
+
+    @property
+    def unchecked(self) -> bool:
+        """Not confirmed because its conversation could not be read at all since it was
+        sent: nothing is known about it, not even that the conversation lacks it."""
+        return self.unconfirmed and bool(self.raw.get("unread"))
 
 
 class InvoiceLine(BaseModel):

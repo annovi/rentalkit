@@ -17,7 +17,8 @@ def build_backend(config: Config, secrets: SecretStore, name: str | None = None)
     if name == "hospitable":
         from .hospitable import HospitableBackend
 
-        return HospitableBackend(config.hospitable, currency=config.currency, secrets=secrets)
+        return HospitableBackend(config.hospitable, currency=config.currency, secrets=secrets,
+                                 today=config.today)
     if name == "smoobu":
         from .smoobu import SmoobuBackend
 

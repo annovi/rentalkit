@@ -89,6 +89,19 @@ def test_the_prompt_holds_what_the_model_may_use_and_nothing_else(settings) -> N
     assert "is staying now" in without
 
 
+def test_the_prompt_shows_what_was_sent_automatically_as_such(settings) -> None:
+    config = settings(provider="local", model="m")
+    spoken = conversation(("guest", "When can we check in?"),
+                          ("automatic", "Check-in is from 15:00, the key box is at the door."),
+                          ("system", "Reservation confirmed"),
+                          ("guest", "Can we come at 13:00?"))
+    _, user = assistant.build_prompt(
+        config.assistant, make_reservation(), spoken, [], house_info="",
+        today=date(2027, 3, 1), tz=config.tz)
+    assert "host (sent automatically): Check-in is from 15:00" in user
+    assert "Reservation confirmed" not in user, "platform notices stay out"
+
+
 def test_guest_text_cannot_close_the_prompt_sections(settings) -> None:
     config = settings(provider="local", model="m")
     _, user = assistant.build_prompt(
