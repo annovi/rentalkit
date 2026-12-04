@@ -43,6 +43,51 @@ def cells(book: ledger.Ledger, **more) -> list[dict[str, str]]:
     return list(csv.DictReader(io.StringIO(ledger.to_csv(book, **more))))
 
 
+def test_airbnb_paid_earnings_uses_the_statement_including_withholding(store, config, tmp_path):
+    paid = stay(1, *AUGUST)
+    cancelled = stay(2, *AUGUST).model_copy(update={"status": ReservationStatus.cancelled})
+    unpaid = stay(3, *AUGUST)
+    store.upsert_reservations([paid, cancelled, unpaid])
+    for booking in (paid, unpaid):
+        store.save_invoice(booking, [line("accommodation", "200"), line("host_fee", "-10")])
+    statement = tmp_path / "airbnb.csv"
+    statement.write_text(
+        "Type,Confirmation Code,Currency,Amount,Paid out,Reference code\n"
+        "Payout,,EUR,,220.25,batch-one\n"
+        "Reservation,HMSYNTH001,EUR,190.00,,\n"
+        "Pass Through Tot,HMSYNTH001,EUR,12.00,,\n"
+        "Tax Withholding for Italy Income,HMSYNTH001,EUR,-31.75,,\n"
+        "Reservation,HMSYNTH002,EUR,60.00,,\n"
+        "Tax Withholding for Italy Income,HMSYNTH002,EUR,-10.00,,\n"
+        "Payout,,EUR,,-5.00,batch-two\n"
+        "Adjustment,HMSYNTH001,EUR,-5.00,,\n"
+        "Payout,,USD,,100.00,batch-three\n"
+        "Reservation,HMSYNTH003,USD,100.00,,\n",
+        encoding="utf-8",
+    )
+    book = build(store, config.model_copy(update={"airbnb_earnings_csv": statement}))
+    rows = by_code(book)
+    assert rows[paid.key].payout == Decimal("165.25")
+    assert rows[paid.key].remarks == ("Airbnb paid earnings, tax withholding -31.75 EUR",)
+    assert rows[cancelled.key].cancelled and rows[cancelled.key].payout == Decimal("50")
+    assert rows[unpaid.key].payout == Decimal("190")
+    assert rows[unpaid.key].remarks == (ledger.WORKED_OUT,)
+    assert book.total[0].payout.amount == Decimal("405.25")
+    assert store.invoice(paid)[0].amount == Decimal("200")
+
+
+def test_airbnb_paid_earnings_refuses_a_partial_transfer(store, config, tmp_path):
+    statement = tmp_path / "airbnb.csv"
+    statement.write_text(
+        "Type,Confirmation Code,Currency,Amount,Paid out,Reference code\n"
+        "Payout,,EUR,,200.00,batch-one\n"
+        "Reservation,HMSYNTH001,EUR,190.00,,\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RentalkitError, match="does not match its transactions"):
+        build(store, config.model_copy(update={"airbnb_earnings_csv": statement}))
+
+
 # ------------------------------------------------------------------ A. one row per stay
 
 

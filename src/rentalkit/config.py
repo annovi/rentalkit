@@ -50,6 +50,7 @@ retention_days = 0            # 0 = never purge automatically
 home_country = ""             # the property's country (ISO code, e.g. FR): guests from it
                               # are counted by residence region in statistics exports
 exports_dir = "~/.config/rentalkit/exports"   # export profiles (see README, "Export files")
+# airbnb_earnings_csv = "~/Downloads/airbnb.csv"  # paid earnings export for the ledger
 
 [assistant]
 provider = "off"              # off | local | anthropic  (see README, "Reply assistant")
@@ -339,6 +340,7 @@ class Config(BaseModel):
     db_path: Path = Path("~/.local/share/rentalkit/rentalkit.db")
     templates_dir: Path = Path("~/.config/rentalkit/templates")
     exports_dir: Path = Path("~/.config/rentalkit/exports")
+    airbnb_earnings_csv: Path | None = None
     # Folder for an optional recogniser model for passports and ID cards.
     ocr_data_dir: Path = Path("~/.local/share/rentalkit/tessdata")
     ocr_language: str = "eng"
@@ -352,10 +354,11 @@ class Config(BaseModel):
     hostex: HostexConfig = Field(default_factory=HostexConfig)
     smoobu: SmoobuConfig = Field(default_factory=SmoobuConfig)
 
-    @field_validator("docs_dir", "db_path", "templates_dir", "exports_dir", "ocr_data_dir")
+    @field_validator("docs_dir", "db_path", "templates_dir", "exports_dir", "ocr_data_dir",
+                     "airbnb_earnings_csv")
     @classmethod
-    def _expand(cls, value: Path) -> Path:
-        return Path(value).expanduser()
+    def _expand(cls, value: Path | None) -> Path | None:
+        return value.expanduser() if value is not None else None
 
     @field_validator("home_country")
     @classmethod

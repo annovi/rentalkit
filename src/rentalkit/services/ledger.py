@@ -34,7 +34,7 @@ from ..config import Config
 from ..errors import RentalkitError
 from ..models import InvoiceKind, InvoiceLine, Reservation, ReservationStatus
 from ..store import CleaningLineRow, Store
-from . import cleaning, invoices
+from . import airbnb_earnings, cleaning, invoices
 from .exports import month_window
 from .prices import money
 
@@ -139,6 +139,13 @@ def _month(day: date) -> str:
 
 
 @dataclass(frozen=True)
+class PayoutCalculation:
+    source: str
+    lines: tuple[tuple[str, Decimal], ...]
+    channel_amount: Decimal | None = None
+
+
+@dataclass(frozen=True)
 class LedgerRow:
     """A stay. A money field that is not known is None, never 0."""
 
@@ -169,6 +176,7 @@ class LedgerRow:
     month: str = ""  # the month the row falls in, YYYY-MM: by arrival or by departure
     cancelled: bool = False  # a cancelled booking that still paid out
     money_stored: bool = True  # False for a stay without stored money lines
+    payout_calculation: PayoutCalculation | None = None
 
 
 @dataclass(frozen=True)
@@ -354,6 +362,7 @@ def build(store: Store, config: Config, period: Period, *, by: str = "arrival",
     if by not in BY:
         raise RentalkitError(f"by is one of {', '.join(BY)}, not {by!r}")
     today = today or config.today()
+    earnings = airbnb_earnings.read(config.airbnb_earnings_csv) if config.airbnb_earnings_csv else {}
     listed = store.reservations(start=period.first, end=period.last, by=by)
     siblings = _siblings(store, period, by)
     statements = {found.month: found.currency for found in store.cleaning_statements()}
@@ -374,15 +383,36 @@ def build(store: Store, config: Config, period: Period, *, by: str = "arrival",
         if not cancelled and item.status != ReservationStatus.confirmed:
             continue
         lines = _lines(store, item, siblings)
-        if cancelled and not _sum(
-                line.amount for line in lines if line.kind == InvoiceKind.payout).amount:
-            # Listed only when a payout that is not zero is stored for it.
-            continue
         if item.backend not in asked:
             asked[item.backend] = _asked(store, item.backend)
         remarks: list[str] = [CANCELLED_PAID] if cancelled else []
         found, currency = _money_of(item, lines, remarks,
                                     asked=asked[item.backend].get(item.key))
+        actual = (earnings.get((item.key.upper(), currency))
+                  if item.channel.strip().lower().startswith("airbnb") else None)
+        if cancelled:
+            paid_out = (actual.payout if actual is not None else
+                        _sum(line.amount for line in lines if line.kind == InvoiceKind.payout).amount)
+            if not paid_out:
+                continue
+        calculation = None
+        if actual is not None:
+            calculation = PayoutCalculation("Airbnb paid earnings", actual.transactions,
+                                            found["payout"])
+            found["payout"] = actual.payout
+            remarks = [note for note in remarks
+                       if note not in (WORKED_OUT, NO_PAYOUT, NOT_READ, NOTHING_GIVEN)]
+            source = "Airbnb paid earnings"
+            if actual.withholding is not None:
+                source += f", tax withholding {money(actual.withholding)} {currency}"
+            remarks.append(source)
+        elif found["payout"] is not None:
+            estimated = WORKED_OUT in remarks
+            calculation = PayoutCalculation(
+                "Estimate from booking charges" if estimated else "Channel manager payout",
+                tuple((line.description, line.amount) for line in lines
+                      if (line.kind not in invoices.NOT_CHARGES if estimated
+                          else line.kind == InvoiceKind.payout)))
         # What the guest paid: where the adapter's listing data says so. Today that is
         # Hospitable (`financials.guest.total_price`). Beds24 and Smoobu fill
         # `Reservation.total_price` with the booking's `price`, of which the platform
@@ -404,7 +434,8 @@ def build(store: Store, config: Config, period: Period, *, by: str = "arrival",
             platform_fee=found["platform_fee"], payout=payout, cleaning_cost=cost,
             left=payout - cost if payout is not None and cost is not None else None,
             currency=currency, remarks=tuple(remarks), month=_month(getattr(item, by)),
-            cancelled=cancelled, money_stored=bool(lines)))
+            cancelled=cancelled, money_stored=bool(lines) or actual is not None,
+            payout_calculation=calculation))
     # The confirmed stays of a month first, then its cancelled bookings that paid out.
     rows.sort(key=lambda row: (row.month, row.cancelled, getattr(row, by), row.code))
 

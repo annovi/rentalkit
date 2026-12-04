@@ -284,6 +284,13 @@ th { padding-top: .5rem; padding-bottom: .5rem; background: var(--subtle);
   border-top: 1px solid var(--line); color: var(--muted); font-size: .7rem; font-weight: 600;
   letter-spacing: .06em; text-transform: uppercase; }
 td.num, th.num { text-align: right; }
+.payout-calculation { margin-top: .2rem; font-size: .8rem; }
+.payout-calculation summary { cursor: pointer; color: var(--muted); }
+.payout-calculation dl { display: grid; grid-template-columns: minmax(9rem, 1fr) auto;
+  gap: .3rem .8rem; margin: .55rem 0 0; padding: .5rem; border: 1px solid var(--line);
+  border-radius: .4rem; background: var(--subtle); }
+.payout-calculation dt { text-align: left; white-space: normal; }
+.payout-calculation dd { margin: 0; }
 td.wrap { min-width: 12rem; white-space: normal; overflow-wrap: break-word; }
 tr.dim > td { color: var(--muted); }
 td a:not(.btn) { font-weight: 500; text-decoration: none; }

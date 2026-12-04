@@ -48,7 +48,21 @@
     <td><a href="/guests/{{ row.code | urlencode }}">{{ row.code }}</a></td><td>{{ row.arrival }}</td><td>{{ row.departure }}</td>
     <td class="num">{{ row.nights }}</td><td>{{ row.guest_name }}</td>
     <td class="num">{{ row.registered }} / {{ row.guests }}</td><td class="num">{{ row.documents }}</td>
-    {% for name in shown %}{% set amount = row | attr(name) %}<td class="num">{{ amount | money or "—" }}{% if several and amount is not none %} {{ row.currency }}{% endif %}</td>{% endfor %}
+    {% for name in shown %}{% set amount = row | attr(name) %}<td class="num">{{ amount | money or "—" }}{% if several and amount is not none %} {{ row.currency }}{% endif %}
+    {% if name == 'payout' and row.payout_calculation %}{% set calculation = row.payout_calculation %}
+    <details class="payout-calculation">
+      <summary>Calculation</summary>
+      <dl>
+        <dt class="muted">{{ calculation.source }}</dt><dd>{{ row.currency }}</dd>
+        {% for label, amount in calculation.lines %}<dt>{{ label }}</dt><dd>{{ amount | money }}</dd>{% endfor %}
+        <dt><strong>Payout</strong></dt><dd><strong>{{ row.payout | money }}</strong></dd>
+        {% if calculation.channel_amount is not none %}
+        <dt>Channel manager amount</dt><dd>{{ calculation.channel_amount | money }}</dd>
+        <dt>Difference</dt><dd>{{ (row.payout - calculation.channel_amount) | money }}</dd>
+        {% endif %}
+      </dl>
+    </details>
+    {% endif %}</td>{% endfor %}
     <td class="wrap">{{ row.remarks | join("; ") }}</td></tr>
   {% endfor %}
   {% for total in book.months if total.label == month_name %}
@@ -65,7 +79,7 @@
 {% for note in book.currency_notes %}<p class="flash warn">{{ note }}</p>{% endfor %}
 {% for note in book.notes %}<p class="flash warn">{{ note }}</p>{% endfor %}
 <p class="muted">Confirmed stays, one row each, from what is stored here. A dash is a number that is not known: it is never
-zero, and each total says how many rows it covers. Payout: the payout line of the stay's money lines.{% if book.cleaning %}
+zero, and each total says how many rows it covers. Open Calculation under a payout to see its source and line items.{% if book.cleaning %}
 Cleaning cost: the lines of the cleaner's statements that the <a href="/cleaning">cleaning check</a> ties to the stay.
 Left: payout minus cleaning cost, where both are known.{% endif %} Guests: how many are in the guest register, and how many
 were booked (adults and children). Docs: the documents on file for the stay.</p>

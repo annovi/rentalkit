@@ -1112,6 +1112,14 @@ Everything is read from the local database, so run `rentalkit sync --all` first.
 period without a stay gives one sentence. `--year` with `--month`, `--from` without
 `--to` and `--out` with `--json` are refused in one line.
 
+To reconcile the ledger against Airbnb transfers, download an English **paid earnings**
+CSV from Airbnb and set `airbnb_earnings_csv = "~/Downloads/airbnb.csv"` at the top level
+of the config. The ledger reads the file on each view or export. It checks each transfer
+against its itemized transactions and uses their signed amounts, including tax withholding,
+to calculate the payout of matching bookings in the same currency. The remarks show which
+payouts came from the statement and the amount withheld. Other stays keep the amounts
+available from their channel manager. The ledger still groups stays by arrival or departure.
+
 **What a row holds.**
 
 | Column | Where it comes from |
@@ -1125,7 +1133,7 @@ period without a stay gives one sentence. `--year` with `--month`, `--from` with
 | `documents` | How many documents are on file for the stay. |
 | `guest_paid` | What the guest paid in total, where Hospitable's listing names it. Blank with Beds24, Hostex and Smoobu. |
 | `accommodation`, `cleaning_fee`, `other`, `taxes`, `platform_fee` | The sums of the stay's money lines of the kinds `accommodation`, `cleaning`, `other`, `tax` and `host_fee` (see [Invoices](#invoices)), with their signs. |
-| `payout` | The `payout` line. Where the platform gives none: the sum of the charge lines, and the row says "payout worked out from the lines". |
+| `payout` | The amount from the Airbnb paid earnings CSV for a matching booking, otherwise the `payout` line. Where neither supplies an amount, the row shows the sum of the charge lines with the remark "payout worked out from the lines". |
 | `cleaning_cost` | What the cleaner charged for the stay (see below). |
 | `left` | `payout` minus `cleaning_cost`, when both are known. |
 | `currency` | Of the money lines, else of the reservation. |

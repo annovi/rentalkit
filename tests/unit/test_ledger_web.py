@@ -98,7 +98,8 @@ def test_the_page_shows_the_current_year_with_tiles_tables_and_totals(owner) -> 
     rows = re.findall(r'<tr class="([a-z]*)">(.*?)</tr>', page, re.S)
     assert [kind for kind, _ in rows] == ["", "dim", "dim", "total"]
     first = [" ".join(html.unescape(re.sub(r"<[^>]+>", " ", cell)).split())
-             for cell in re.findall(r"<td[^>]*>(.*?)</td>", rows[0][1], re.S)]
+             for cell in re.findall(r"<td[^>]*>(.*?)</td>",
+                                    re.sub(r"<details.*?</details>", "", rows[0][1], flags=re.S), re.S)]
     assert first == ["HMSYNTH001", "2026-08-01", "2026-08-05", "4", HOSTILE, "0 / 2", "0",
                      "601.40", "60.00", "541.40", ""]
     unread = [" ".join(re.sub(r"<[^>]+>", " ", cell).split())
@@ -113,6 +114,26 @@ def test_the_page_shows_the_current_year_with_tiles_tables_and_totals(owner) -> 
     assert "2 stay(s) have no money lines stored" in text
     assert "No cleaning statement is stored for 2026-09" in text
     assert "HMSYNTH004" not in page and "HMSYNTH005" not in page
+
+
+def test_ledger_shows_calculation_from_airbnb_earnings(owner, tmp_path):
+    statement = tmp_path / "airbnb.csv"
+    statement.write_text(
+        "Type,Confirmation Code,Currency,Amount,Paid out,Reference code\n"
+        "Payout,,EUR,,550.00,batch-one\n"
+        "Reservation,HMSYNTH001,EUR,620.00,,\n"
+        "Pass Through Tot,HMSYNTH001,EUR,10.00,,\n"
+        "Tax Withholding for Italy Income,HMSYNTH001,EUR,-80.00,,\n",
+        encoding="utf-8",
+    )
+    owner.state.config.airbnb_earnings_csv = statement
+
+    page = owner.client.get("/ledger?month=2026-08")
+    assert page.status_code == 200
+    assert '<details class="payout-calculation">' in page.text
+    assert "Airbnb paid earnings EUR Reservation 620.00 Pass Through Tot 10.00 " \
+           "Tax Withholding for Italy Income -80.00 Payout 550.00 " \
+           "Channel manager amount 601.40 Difference -51.40" in shown(page)
 
 
 def test_a_name_is_shown_as_text(owner) -> None:
