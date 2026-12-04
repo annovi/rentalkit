@@ -61,6 +61,7 @@ WRITE_HELP = ("Switch the write permission of this token on in the Hostex Host P
               "(OpenAPI settings); the same token then works, nothing has to be stored again.")
 PAGE_SIZE = 100  # the most one request returns
 MAX_PAGES = 200
+RESERVATION_RANGE_DAYS = 180  # both dates count in the range
 # "must be within 3 years from now", for a reading and for a write.
 CALENDAR_HORIZON_DAYS = 1095
 # A write is only taken: a task applies it in the background.
@@ -368,26 +369,35 @@ class HostexBackend:
     def list_reservations(
         self, start: date, end: date, *, modified_since: datetime | None = None
     ) -> list[Reservation]:
-        # Stays that touch the window: they end on or after its first day and begin on
-        # or before its last. No time of the last change is published, so
-        # `modified_since` selects nothing.
-        params: dict[str, Any] = {
-            "start_check_out_date": start.isoformat(),
-            "end_check_in_date": end.isoformat(),
-            "order_by": "check_in_date",
-        }
+        if start > end:
+            return []
+        params: dict[str, Any] = {"order_by": "check_in_date"}
         if self._cfg.property_id:
             params["property_id"] = self._cfg.property_id
+        # Hostex's default list includes upcoming and recent checkouts. Read past
+        # checkouts separately, in paired ranges, to cover the full requested history.
+        queries = [params]
+        today = self._today()
+        checkout_start = start
+        while checkout_start < today:
+            days = min(RESERVATION_RANGE_DAYS, (today - checkout_start).days)
+            checkout_end = checkout_start + timedelta(days=days - 1)
+            queries.append({**params, "start_check_out_date": checkout_start.isoformat(),
+                            "end_check_out_date": checkout_end.isoformat()})
+            checkout_start = checkout_end + timedelta(days=1)
+
+        # Filter by overlap locally so an ongoing stay or one with a later checkout
+        # still counts. Hostex does not expose a modification timestamp.
         seen: dict[str, Reservation] = {}
-        for row in self._paged("/reservations", params, "reservations"):
-            reservation = self._map_reservation(row)
-            if reservation is None:
-                continue
-            # A booking made while the pages were read moves the rows: one of them can
-            # then come twice.
-            seen[reservation.backend_id] = reservation
-            self._stays[reservation.backend_id] = row
-        return [r for r in seen.values() if r.arrival <= end and r.departure >= start]
+        for query in queries:
+            for row in self._paged("/reservations", query, "reservations"):
+                reservation = self._map_reservation(row)
+                if reservation is None or not (reservation.arrival <= end
+                                               and reservation.departure >= start):
+                    continue
+                seen[reservation.backend_id] = reservation
+                self._stays[reservation.backend_id] = row
+        return sorted(seen.values(), key=lambda reservation: reservation.arrival, reverse=True)
 
     def _map_reservation(self, r: dict[str, Any]) -> Reservation | None:
         code = str(r.get("stay_code") or r.get("reservation_code") or "")

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import httpx
@@ -167,10 +167,37 @@ def test_the_listing_asks_for_the_stays_that_touch_the_window_of_the_property(
     route = h.reservations(router)
     h.backend().list_reservations(START, END)
     first, second = (dict(call.request.url.params) for call in route.calls)
-    assert first == {"start_check_out_date": "2027-01-01", "end_check_in_date": "2027-12-31",
-                     "order_by": "check_in_date", "property_id": "4004", "offset": "0",
+    assert first == {"order_by": "check_in_date", "property_id": "4004", "offset": "0",
                      "limit": "2"}
     assert second["offset"] == "2"
+
+
+def test_reservations_read_paired_checkout_ranges_and_deduplicate_overlapping_stays(
+        h, router) -> None:
+    start, end = date(2026, 5, 1), date(2026, 12, 31)
+    today = date(2026, 12, 2)
+    early = stay(stay_code="historical", check_in_date="2026-04-20", check_out_date="2026-05-01")
+    recent = stay(stay_code="recent", check_in_date="2026-11-15", check_out_date="2026-11-16")
+    upcoming = stay(stay_code="straddling", check_in_date="2026-12-31", check_out_date="2027-01-03")
+    outside = stay(stay_code="outside", check_in_date="2027-01-01", check_out_date="2027-01-03")
+    route = router.get(f"{BASE}/reservations").mock(side_effect=[
+        envelope({"reservations": [upcoming, recent, outside]}),
+        envelope({"reservations": [early]}),
+        envelope({"reservations": [recent]}),
+    ])
+    backend = h.backend(today=lambda: today)
+    backend.page_size = 100
+
+    assert [r.backend_id for r in backend.list_reservations(start, end)] == [
+        "straddling", "recent", "historical",
+    ]
+    default, first, second = [call.request.url.params for call in route.calls]
+    assert "start_check_out_date" not in default and "end_check_in_date" not in default
+    assert first["start_check_out_date"] == start.isoformat()
+    assert first["end_check_out_date"] == (start + timedelta(days=179)).isoformat()
+    assert second["start_check_out_date"] == (start + timedelta(days=180)).isoformat()
+    assert second["end_check_out_date"] == (today - timedelta(days=1)).isoformat()
+    assert all(call.request.url.params["property_id"] == "4004" for call in route.calls)
 
 
 def test_states_guests_and_a_reservation_without_a_channel_code(h, router) -> None:
