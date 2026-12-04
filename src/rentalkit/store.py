@@ -29,6 +29,7 @@ from .models import (
     InvoiceLine,
     Message,
     PricePeriod,
+    PriceVersion,
     Reservation,
     ReservationStatus,
     SavedPeriod,
@@ -208,6 +209,18 @@ CREATE TABLE IF NOT EXISTS price_periods (
     saved_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS price_periods_start ON price_periods (start_date);
+
+CREATE TABLE IF NOT EXISTS price_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    backend TEXT NOT NULL,
+    night TEXT NOT NULL,
+    price TEXT NOT NULL,
+    min_stay INTEGER,
+    seen_at TEXT NOT NULL,     -- when the night was first seen or written with these values
+    source TEXT NOT NULL,      -- calendar | csv | periods.remove
+    audit_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS price_history_night ON price_history (backend, night, id);
 """
 
 
@@ -1892,6 +1905,74 @@ class Store:
                 deleted += self._db.execute(
                     "DELETE FROM price_periods WHERE id = ?", (period_id,)).rowcount
         return deleted
+
+    # --------------------------------------------------------------- price history
+
+    def record_prices(
+        self,
+        backend: str,
+        nights: Iterable[tuple[date, Decimal | None, int | None]],
+        *,
+        source: str,
+        audit_id: int | None = None,
+        at: str | None = None,
+    ) -> int:
+        """Keep what these nights cost, where it is not what the history last says.
+
+        `nights`: a night, its price and its minimum stay. A night without a price is
+        left out. A row is added for a night the history does not know, and for one
+        whose price differs from its newest row, or whose minimum stay does; a minimum
+        stay of None says nothing, so it alone adds no row. Nothing is ever changed or
+        taken away: the earlier rows are the earlier versions. Returns how many rows
+        were added. `at` is the moment the rows are dated (now when left out).
+        """
+        given = {day: (price, min_stay) for day, price, min_stay in nights
+                 if price is not None}
+        if not given:
+            return 0
+        known: dict[str, tuple[Decimal, int | None]] = {}
+        for row in self._db.execute(
+            "SELECT night, price, min_stay FROM price_history "
+            "WHERE backend = ? AND night BETWEEN ? AND ? ORDER BY id",
+            (backend, min(given).isoformat(), max(given).isoformat()),
+        ):
+            known[row["night"]] = (Decimal(row["price"]), row["min_stay"])
+        stamp = at or _now()
+        rows = []
+        for day in sorted(given):
+            price, min_stay = given[day]
+            last = known.get(day.isoformat())
+            if last is not None and last[0] == price and min_stay in (None, last[1]):
+                continue
+            rows.append((backend, day.isoformat(), str(price), min_stay, stamp, source,
+                         audit_id))
+        self._db.executemany(
+            "INSERT INTO price_history (backend, night, price, min_stay, seen_at, source, "
+            "audit_id) VALUES (?,?,?,?,?,?,?)", rows)
+        self._db.commit()
+        return len(rows)
+
+    def price_history(
+        self, backend: str, *, first: date | None = None, last: date | None = None
+    ) -> list[PriceVersion]:
+        """Every version of the prices of a backend, by night and then oldest first. All
+        nights, or only those in `first`..`last` (either end may be left open)."""
+        sql = "SELECT * FROM price_history WHERE backend = ?"
+        params: list[Any] = [backend]
+        if first is not None:
+            sql += " AND night >= ?"
+            params.append(first.isoformat())
+        if last is not None:
+            sql += " AND night <= ?"
+            params.append(last.isoformat())
+        return [
+            PriceVersion(
+                id=row["id"], backend=row["backend"], night=row["night"],
+                price=Decimal(row["price"]), min_stay=row["min_stay"],
+                seen_at=_aware(datetime.fromisoformat(row["seen_at"])),
+                source=row["source"], audit_id=row["audit_id"])
+            for row in self._db.execute(sql + " ORDER BY night, id", params)
+        ]
 
     # ------------------------------------------------------------------ audit, meta
 

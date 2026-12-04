@@ -291,6 +291,20 @@ class SavedPeriod(PricePeriod):
                            name=self.name, moves=self.moves)
 
 
+class PriceVersion(BaseModel):
+    """What a night cost from one moment on, as the price history keeps it: a row is
+    added whenever a night is seen or written with another price or minimum stay."""
+
+    id: int
+    backend: str
+    night: date
+    price: Decimal
+    min_stay: int | None = None
+    seen_at: datetime  # when the night was first seen or written with these values
+    source: str  # "calendar" (read from the platform) or the origin of a write
+    audit_id: int | None = None  # the audit record of the write it belongs to
+
+
 class CalendarDay(BaseModel):
     day: date
     price: Decimal | None = None

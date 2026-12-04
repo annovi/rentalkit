@@ -61,6 +61,7 @@ from ..services import (
     ledger,
     messages,
     periods,
+    price_history,
     prices,
     reports,
     reservations,
@@ -84,6 +85,8 @@ MAX_PIECES_SHOWN = 20
 # How many nights from today on the saved periods are compared with the calendar, unless
 # the form says otherwise, and the longest span the calendar is read for at one press.
 CHECK_DAYS = 365
+# How many of the newest changes the page of the price history lists.
+HISTORY_CHANGES = 200
 MAX_SPAN_DAYS = 1100
 MAX_UPLOAD_FILES = 10
 EMBEDDINGS_RETRY_SECONDS = 120
@@ -740,6 +743,7 @@ def create_app(state: WebState) -> FastAPI:
             if (last - first).days > 400:
                 raise RentalkitError("choose a span of at most 400 days")
             calendar = state.backend.get_calendar(first, last)
+            price_history.note_calendar(store, state.backend.name, calendar)
         return render(request, "prices.html",
                       **prices_context(store, calendar=calendar, start=first, end=last))
 
@@ -1073,6 +1077,77 @@ def create_app(state: WebState) -> FastAPI:
         return Response(
             periods.write_csv(result.periods), media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="prices_{start}_{end}.csv"'})
+
+    # ------------------------------------------------------------ price history
+
+    def history_span(start: str, end: str) -> tuple[date | None, date | None]:
+        first, last = _parse_day(start), _parse_day(end)
+        if first and last and last < first:
+            raise RentalkitError("the last night is before the first")
+        return first, last
+
+    @app.get("/prices/history", dependencies=auth)
+    def prices_history(request: Request, start: str = "", end: str = "",
+                       store: Store = Depends(get_store)) -> Response:
+        """What every night cost and what it cost before, as it is stored. The platform
+        is not asked."""
+        first, last = history_span(start, end)
+        found = price_history.versions(store, state.backend.name, first=first, last=last)
+        saved = store.periods(first=first, last=last)
+        rows = price_history.changes(found)
+        return render(
+            request, "prices_history.html", start=first, end=last,
+            months=price_history.by_month(found),
+            by_period=price_history.by_period(found, saved),
+            changes=rows[:HISTORY_CHANGES], changes_total=len(rows),
+            versions=len(found), days=CHECK_DAYS, empty=price_history.EMPTY,
+            query=urlencode({key: value.isoformat()
+                             for key, value in (("start", first), ("end", last)) if value}))
+
+    @app.post("/prices/history/record", dependencies=write)
+    def prices_history_record(request: Request, days: str = Form(""),
+                              store: Store = Depends(get_store)) -> Response:
+        """Read the calendar and keep what it shows. The platform is only read."""
+        today = state.config.today()
+        done = price_history.record(state.backend, store, today,
+                                    today + timedelta(days=check_days(days) - 1))
+        flash(request, f"{done.nights} night(s) read from {state.backend.name}: "
+                       f"{done.added} new or changed, kept in the price history.")
+        return back("/prices/history")
+
+    @app.get("/prices/history/versions.csv", dependencies=auth)
+    def prices_history_csv(start: str = "", end: str = "",
+                           store: Store = Depends(get_store)) -> Response:
+        """Every version of every night, for a spreadsheet."""
+        first, last = history_span(start, end)
+        found = price_history.versions(store, state.backend.name, first=first, last=last)
+        if not found:
+            raise RentalkitError("the price history has no night in this span")
+        return Response(
+            price_history.write_csv(found, store.periods(first=first, last=last)),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="price_history.csv"'})
+
+    @app.get("/prices/history/file", dependencies=auth)
+    def prices_history_file(as_of: str = "", start: str = "", end: str = "",
+                            store: Store = Depends(get_store)) -> Response:
+        """The prices as they were at the end of a day (or as they are, without one), as
+        a price file. Nothing is written or changed."""
+        first, last = history_span(start, end)
+        day = _parse_day(as_of)
+        if as_of.strip() and day is None:
+            raise RentalkitError("give the day as YYYY-MM-DD")
+        when = price_history.moment(day.isoformat() if day else "9999-12-31",
+                                    state.config.tz)
+        found = price_history.versions(store, state.backend.name, first=first, last=last)
+        made = price_history.periods_as_of(found, store.periods(first=first, last=last), when)
+        if not made:
+            raise RentalkitError("the price history knows no night of this span "
+                                 + (f"as of {day}" if day else "yet"))
+        name = f"prices_as_of_{day}.csv" if day else "prices_now.csv"
+        return Response(
+            periods.write_csv(made), media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     # ---------------------------------------------------------------- documents
 

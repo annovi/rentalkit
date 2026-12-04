@@ -24,6 +24,7 @@ What it does:
 - **Monthly guest report**: bookings, arrivals, nights, guest-nights, occupancy, optionally by guest country.
 - **Prices from CSV**: diff against the live calendar, write on confirmation, verify, audit.
 - **Price periods**: the named periods of a price file are kept, compared with the live calendar, written again for the year after, and taken out of the calendar again.
+- **Price history**: every price that is written or read is kept with what the night cost before: the changes, numbers for each month and each period, earlier prices as a price file again.
 - **Messages**: sync threads, inbox, reply with free text or a template.
 - **Guest documents**: every attachment guests send (typically ID photos) is saved encrypted on local disk.
 - **Guest register**: passports, ID cards and driving licences are read on your own machine and proposed as guests for you to check.
@@ -127,6 +128,7 @@ Do these in order. Every step is explained further down.
 | Once a month, when the cleaner hands in the statement | Read the picture or paste the lines, look them over, save; then read the check: a fee that differs, a stay without a line, a line without a stay | Web: *Cleaning*; `rentalkit cleaning read`, `rentalkit cleaning import` |
 | When prices change | Edit the CSV, dry run, apply | `rentalkit prices push`; Web: *Prices* |
 | Once a year | Make the price file of the next year from the saved periods, look at it, dry run, apply | `rentalkit prices periods reuse`, `rentalkit prices push`; Web: *Prices* |
+| After changing a price on the platform itself | Read the calendar, so that the change gets into the price history | `rentalkit prices history record`; Web: *Prices*, *Price history* |
 | Now and then | `rentalkit auth status`; back up the data folder and the key; purge old documents | |
 
 ## Updating from an earlier version
@@ -554,6 +556,67 @@ and the typed word, and *Forget*), *Take over periods from a file*, *File for an
 span* (the file as a download, or shown on the page first with its notes) and *What the
 calendar holds* (the check, with a form to save each run of other prices as a period and
 one for all of them).
+
+### Price history
+
+Every night has a history: what it costs, and what it cost before. It is a table of the
+same SQLite database (`price_history`), and rows are only ever added to it: a night gets
+a new row whenever it is written or read with another price or minimum stay than its
+newest row says, and the earlier rows stay as the earlier versions.
+
+```sh
+rentalkit prices history [--from 2027-07-01] [--to 2027-08-31]   # numbers and changes; the platform is not asked
+rentalkit prices history --night 2027-08-14                      # every version of one night
+rentalkit prices history record [--days 365]                     # read the calendar, keep what differs
+rentalkit prices history file [--as-of 2026-12-03] [--from ...] [--to ...] --out old_prices.csv
+rentalkit prices history csv [--from ...] [--to ...] --out price_history.csv
+```
+
+**What fills it.** Nothing has to be switched on:
+
+- Every price write (`prices push --apply`, the *Prices* page, taking a period out of
+  the calendar) keeps the calendar as it was read before the write, and what it held
+  after it, with the number of the audit record.
+- Every reading of the calendar keeps what differs from the history: the dry run of a
+  price file, `prices show`, the calendar on the *Prices* page, `prices periods check`
+  and `adopt`, and `prices history record`, which is there for nothing else.
+- The price writes made before this table existed are read once from the audit log, the
+  first time the history is opened or written: so it starts with the first write ever
+  made here, dated as that write was.
+
+A price changed on the platform itself is not known here until the calendar is read
+again. It then gets a row with the source `calendar`, dated with the reading: when it
+was changed there is not known. Run `rentalkit prices history record` after such a
+change, or let a scheduled job do it once a day; it only reads.
+
+**What it shows.** Without a command, three tables:
+
+- *By month* and *by saved period*: the nights known, what a night costs now on average,
+  the lowest and the highest price, what the same nights cost on average when they were
+  first seen, the change between the two in per cent, how many of the nights have
+  changed, and at how many moments. A night is counted under the saved period it lies in
+  today (see [Periods](#periods)); the nights in none are the last row.
+- *Changes*, newest first (`--limit 30`): consecutive nights that went from one price and
+  minimum stay to another at the same moment are one row, with the source (`calendar`,
+  or `csv` and `periods.remove` for a write made here, with its audit record).
+  `--first-seen` also lists when each night was first seen.
+
+**Earlier prices again.** `prices history file` writes the prices as a price file with
+the names of the saved periods: as they are now, or with `--as-of` as they were at the
+end of a day (in the time zone of the configuration) or at a moment
+(`2026-12-03T10:15`). Nothing is written to the platform. The file goes to
+`rentalkit prices push` to set the earlier prices again (dry run first, as always), or
+to `rentalkit prices periods import` and then `prices periods reuse` to use them for
+another year. Nights that were not known at that time are not in the file, and a first
+night in the past is refused by `prices push` like in any other file: cut the file with
+`--from`.
+
+**For statistics.** `prices history csv` writes one row for each version of each night:
+`night,weekday,price,min_stay,period,seen_at,source,audit_record`. `seen_at` is in UTC.
+
+The *Price history* page of the web interface (linked at the top of *Prices*) has the
+same: the three tables, a span of nights to narrow them, *Record the calendar now*, the
+earlier prices of a day as a download, and all rows as CSV.
 
 ### Messages
 
@@ -1471,7 +1534,7 @@ FastAPI with server-rendered pages:
 | Exports | Install a profile bundle, fill in the values that are yours; each profile has its own form with the month or the day filled in; check what would be left out, download. |
 | Knowledge | Search past questions; the most frequent ones. |
 | Report | The monthly report. |
-| Prices | Upload a CSV, see how it was read and the diff, type the confirmation. The saved periods: name them, remove them from the calendar (preview, then the confirmation), forget them; take over the periods of a file; the file for another span as a download; what the calendar holds, and its other prices saved as periods. |
+| Prices | Upload a CSV, see how it was read and the diff, type the confirmation. The saved periods: name them, remove them from the calendar (preview, then the confirmation), forget them; take over the periods of a file; the file for another span as a download; what the calendar holds, and its other prices saved as periods. *Price history*: what each month and each saved period costs now and cost at first, the changes, *Record the calendar now*, the prices of an earlier day as a price file, every version as CSV. |
 | Documents | The stored documents; view one; the attachments that could not be downloaded, with the reason, *Try all of them again* and *Dealt with*; *Fetch the pictures of earlier stays*. |
 | Ledger | One year or one month: the stays with guests registered and booked, documents, payout, cleaning cost and what is left, a total for each month, the totals of the period; *Download CSV*; *Read the money of N stays* for the stays without money lines. |
 | Invoices | Export. |
@@ -1762,14 +1825,14 @@ src/rentalkit/
   config.py         settings, paths, guard rails, backend selection
   secrets.py        OS keychain, or encrypted file for containers
   models.py         Reservation, Message, Attachment, Guest, InvoiceLine, PriceRange, PricePeriod,
-                    CalendarDay, CleaningLine, CleaningStatement
+                    PriceVersion, CalendarDay, CleaningLine, CleaningStatement
   countries.py      ISO country codes
-  store.py          SQLite cache + audit log + saved price periods
+  store.py          SQLite cache + audit log + saved price periods + price history
   backends/         base.py (protocol, capabilities), factory.py, http.py, beds24.py, hospitable.py,
                     hostex.py, smoobu.py
   services/         reservations, reports, prices, messages, documents, invoices, sync,
                     periods (price periods for another year), saved_periods (against the
-                    calendar),
+                    calendar), price_history (what every night cost before),
                     diagnose (attachment check), idscan (document reader),
                     guests (register), exports (profiles), ledger (one row per stay),
                     knowledge (past answers), assistant + assistant_local + assistant_claude,

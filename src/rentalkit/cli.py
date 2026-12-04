@@ -41,6 +41,7 @@ from .services import (
     ledger,
     messages,
     periods,
+    price_history,
     prices,
     reports,
     reservations,
@@ -508,7 +509,9 @@ def prices_show(
     table = Table(title=f"Calendar on {ctx.backend().name}")
     for column in ("date", "price", "min stay", "available"):
         table.add_column(column, justify="right")
-    for day in ctx.backend().get_calendar(start, end):
+    calendar = ctx.backend().get_calendar(start, end)
+    price_history.note_calendar(ctx.store, ctx.backend().name, calendar)
+    for day in calendar:
         available = "" if day.available is None else ("yes" if day.available else "no")
         table.add_row(day.day.isoformat(), _money(day.price),
                       "" if day.min_stay is None else str(day.min_stay), available)
@@ -946,6 +949,187 @@ def periods_forget(
     count = saved_periods.forget(ctx.store, chosen)
     out.print(f"{_count(count)} taken off the list. The calendar of the platform was not "
               "touched: the prices on these nights stay as they are there.")
+
+
+# ------------------------------------------------------------------ price history
+
+history_app = typer.Typer(invoke_without_command=True,
+                          help="The price history: what every night cost, and what it cost "
+                               "before. Without a command: the numbers and the changes.")
+prices_app.add_typer(history_app, name="history")
+HISTORY_CHANGES = 30
+
+
+def _when(ctx: Ctx, moment: Any) -> str:
+    return moment.astimezone(ctx.config.tz).strftime("%Y-%m-%d %H:%M")
+
+
+def _numbers_table(rows: list[price_history.Numbers], title: str, first: str) -> Table:
+    table = Table(title=title)
+    for column in (first, "from", "to"):
+        table.add_column(column)
+    for column in ("nights", "average", "lowest", "highest", "average at first", "change",
+                   "nights changed", "times changed"):
+        table.add_column(column, justify="right")
+    for row in rows:
+        pct = row.change_pct
+        table.add_row(
+            escape(row.label), row.start.isoformat(), row.end.isoformat(), str(row.nights),
+            _money(row.average), _money(row.lowest), _money(row.highest),
+            _money(row.first_average), "" if pct is None else f"{pct:+}%",
+            str(row.changed), str(row.versions))
+    return table
+
+
+def _write_out(out_file: Path, text: str) -> str:
+    """Write a file a command was asked for. Returns the end of the sentence about it."""
+    replaced = out_file.exists()
+    try:
+        out_file.write_text(text, encoding="utf-8", newline="")
+    except OSError as exc:
+        raise RentalkitError(f"cannot write {out_file}: {exc.strerror or exc}") from None
+    return (f"{escape(str(out_file))}"
+            f"{', in place of the file that was there' if replaced else ''}.")
+
+
+@history_app.callback()
+@guarded
+def history_show(
+    context: typer.Context,
+    from_: str = typer.Option(None, "--from", help="Only the nights from this one on."),
+    to: str = typer.Option(None, "--to", help="Only the nights up to this one."),
+    night: str = typer.Option(None, "--night", help="Every version of this one night."),
+    first_seen: bool = typer.Option(
+        False, "--first-seen", help="Among the changes, also when each night was first seen."),
+    limit: int = typer.Option(HISTORY_CHANGES, "--limit", min=1,
+                              help="How many of the newest changes are listed."),
+) -> None:
+    """The history of the prices, as it is stored. Nothing is read from the platform.
+
+    For each month and each saved period: what a night costs now and what it cost when
+    it was first seen. Then the changes, newest first.
+    """
+    if context.invoked_subcommand is not None:
+        return
+    ctx = Ctx()
+    one = _day(night, "--night")
+    start, end = (one, one) if one else (_day(from_, "--from"), _day(to, "--to"))
+    found = price_history.versions(ctx.store, ctx.config.backend, first=start, last=end)
+    if not found:
+        out.print(price_history.EMPTY if start is None and end is None
+                  else "The price history has no night in this span.",
+                  highlight=False, soft_wrap=True)
+        return
+    if one:
+        table = Table(title=f"The versions of {one} ({one:%a}) on {ctx.config.backend}")
+        for column, side in (("since", "left"), ("price", "right"), ("min stay", "right"),
+                             ("source", "left"), ("audit record", "right")):
+            table.add_column(column, justify=side)  # type: ignore[arg-type]
+        for version in found:
+            table.add_row(_when(ctx, version.seen_at), _money(version.price),
+                          "" if version.min_stay is None else str(version.min_stay),
+                          version.source,
+                          "" if version.audit_id is None else str(version.audit_id))
+        out.print(table)
+        return
+    saved = ctx.store.periods(first=start, last=end)
+    out.print(_numbers_table(price_history.by_month(found),
+                             f"Prices by month on {ctx.config.backend}", "month"))
+    out.print(_numbers_table(price_history.by_period(found, saved),
+                             "Prices by saved period", "period"))
+    rows = price_history.changes(found, first_seen=first_seen)
+    if not rows:
+        out.print("No price has changed since the nights were first seen.")
+        return
+    table = Table(title=f"Changes, newest first ({min(limit, len(rows))} of {len(rows)})")
+    for column in ("when", "source", "from", "to"):
+        table.add_column(column)
+    for column in ("nights", "old price", "new price", "change", "old min stay",
+                   "new min stay"):
+        table.add_column(column, justify="right")
+    for row in rows[:limit]:
+        pct = row.change_pct
+        table.add_row(
+            _when(ctx, row.when),
+            row.source + ("" if row.audit_id is None else f" #{row.audit_id}"),
+            row.start.isoformat(), row.end.isoformat(), str(row.nights),
+            "first seen" if row.first_seen else _money(row.old_price), _money(row.price),
+            "" if pct is None else f"{pct:+}%",
+            "" if row.old_min_stay is None else str(row.old_min_stay),
+            "" if row.min_stay is None else str(row.min_stay))
+    out.print(table)
+
+
+@history_app.command("record")
+@guarded
+def history_record(
+    days: int = typer.Option(CHECK_DAYS, "--days", min=1, max=1100,
+                             help="How many nights from today on."),
+) -> None:
+    """Read the calendar and keep what it shows, where the history says otherwise.
+
+    This is how a price that was changed on the platform itself gets into the history.
+    The platform is only read.
+    """
+    ctx = Ctx()
+    today = ctx.config.today()
+    done = price_history.record(ctx.backend(), ctx.store, today,
+                                today + timedelta(days=days - 1))
+    out.print(f"{_count(done.nights, 'night')} read from {ctx.backend().name}: "
+              f"{done.added} new or changed, kept in the price history.")
+
+
+@history_app.command("file")
+@guarded
+def history_file(
+    as_of: str = typer.Option(
+        None, "--as-of", metavar="DAY",
+        help="The prices as they were at the end of this day (2026-12-03), or at a moment "
+             "(2026-12-03T10:15). Left out: as they are now."),
+    from_: str = typer.Option(None, "--from", help="Only the nights from this one on."),
+    to: str = typer.Option(None, "--to", help="Only the nights up to this one."),
+    out_file: Path = typer.Option(..., "--out", help="The price file to write."),
+) -> None:
+    """Write the prices of the history as a price file: as they are, or as they were.
+
+    Nothing is written to the platform: the file is for `rentalkit prices push` (to go
+    back to earlier prices) and for `rentalkit prices periods import` (to use them for
+    another year).
+    """
+    ctx = Ctx()
+    start, end = _day(from_, "--from"), _day(to, "--to")
+    when = (price_history.moment(as_of, ctx.config.tz) if as_of
+            else price_history.moment("9999-12-31"))
+    found = price_history.versions(ctx.store, ctx.config.backend, first=start, last=end)
+    made = price_history.periods_as_of(found, ctx.store.periods(first=start, last=end), when)
+    if not made:
+        raise RentalkitError(
+            "The price history knows no night of this span "
+            f"{'as of ' + as_of if as_of else 'yet'}. No file was written.")
+    written = _write_out(out_file, periods.write_csv(made))
+    out.print(_periods_table(made, "Prices as of " + (as_of or "now")))
+    out.print(f"Wrote {_count(len(made))} to {written}", highlight=False, soft_wrap=True)
+    out.print("Nothing was written to the platform.")
+
+
+@history_app.command("csv")
+@guarded
+def history_csv(
+    from_: str = typer.Option(None, "--from", help="Only the nights from this one on."),
+    to: str = typer.Option(None, "--to", help="Only the nights up to this one."),
+    out_file: Path = typer.Option(..., "--out", help="The CSV file to write."),
+) -> None:
+    """Write every version of every night as a CSV, for a spreadsheet."""
+    ctx = Ctx()
+    start, end = _day(from_, "--from"), _day(to, "--to")
+    found = price_history.versions(ctx.store, ctx.config.backend, first=start, last=end)
+    if not found:
+        raise RentalkitError("The price history has no night in this span. No file was "
+                             "written.")
+    written = _write_out(out_file, price_history.write_csv(
+        found, ctx.store.periods(first=start, last=end)))
+    out.print(f"Wrote {_count(len(found), 'row')} to {written}", highlight=False,
+              soft_wrap=True)
 
 
 # ----------------------------------------------------------------------- messages

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import re
 import time
 import unicodedata
@@ -11,6 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any
 
 from ..backends.base import RentalBackend, require
 from ..backends.util import daterange
@@ -29,6 +31,8 @@ from ..models import (
     weekend_night,
 )
 from ..store import Store
+
+log = logging.getLogger("rentalkit.prices")
 
 # Seconds between the readings that wait for a write the platform applies in the
 # background: short at first, since such a write mostly shows within a few seconds.
@@ -608,6 +612,7 @@ def make_plan(
     low = min(r.start for r in ranges)
     high = max(r.end for r in ranges)
     calendar = backend.get_calendar(low, high)
+    _keep_reading(store, backend.name, calendar)
     _refuse_unwritable(backend, ranges)
     if not calendar:
         warnings.append(
@@ -701,6 +706,27 @@ def _refuse_unwritable(backend: RentalBackend, ranges: list[PriceRange]) -> None
 
 
 # -------------------------------------------------------------------------- apply
+
+
+def _keep_reading(store: Store, backend: str, calendar: list[CalendarDay]) -> None:
+    """Put what a reading of the calendar showed into the price history."""
+    from . import price_history  # it reads this module: imported where it is used
+
+    price_history.note_calendar(store, backend, calendar)
+
+
+def _keep_write(store: Store, backend: str, audit_id: int, detail: dict[str, Any]) -> None:
+    """Put a price write that was recorded into the price history. What goes wrong here
+    is not raised: the write is over and its audit record is stored, and what became of
+    it is what has to be said. The history takes the record up again from the audit log
+    only if it was never filled, so the miss is logged."""
+    from . import price_history
+
+    try:
+        price_history.note_write(store, backend, audit_id, detail)
+    except Exception as exc:  # noqa: BLE001 - must not hide what became of the write
+        log.warning("price history: audit record %s was not taken over (%s)",
+                    audit_id, type(exc).__name__)
 
 
 def _runs(calendar: list[CalendarDay]) -> list[list[str | int | None]]:
@@ -899,27 +925,25 @@ def apply_plan(
         # Also on the way out with an error nobody expected: the write was sent, and
         # this is the only record of it and of the prices before it.
         checked = check.problem is None and write_error is None
-        audit_id = store.audit(
-            backend.name,
-            "prices.apply",
-            {
-                "origin": origin,
-                "csv_sha256": csv_sha256,
-                "ranges": [
-                    [r.start.isoformat(), r.end.isoformat(), str(r.price), r.min_stay]
-                    for r in plan.ranges
-                ],
-                "before": _runs(before),
-                "after": None if check.after is None else _runs(check.after),
-                "write_error": write_error,
-                "read_error": check.problem,
-                "verified": checked and not check.mismatches,
-                # Taken by the platform and not shown yet: neither verified nor failed.
-                "pending": checked and bool(check.mismatches) and settle > 0,
-                "waited_seconds": check.waited,
-                "mismatches": check.mismatches[:50],
-            },
-        )
+        detail: dict[str, Any] = {
+            "origin": origin,
+            "csv_sha256": csv_sha256,
+            "ranges": [
+                [r.start.isoformat(), r.end.isoformat(), str(r.price), r.min_stay]
+                for r in plan.ranges
+            ],
+            "before": _runs(before),
+            "after": None if check.after is None else _runs(check.after),
+            "write_error": write_error,
+            "read_error": check.problem,
+            "verified": checked and not check.mismatches,
+            # Taken by the platform and not shown yet: neither verified nor failed.
+            "pending": checked and bool(check.mismatches) and settle > 0,
+            "waited_seconds": check.waited,
+            "mismatches": check.mismatches[:50],
+        }
+        audit_id = store.audit(backend.name, "prices.apply", detail)
+        _keep_write(store, backend.name, audit_id, detail)
     if defect is not None:
         raise defect  # recorded; a defect stays visible as what it is
     if checked and (not check.mismatches or settle):

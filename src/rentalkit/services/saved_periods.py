@@ -22,7 +22,7 @@ from ..backends.util import daterange
 from ..errors import RentalkitError, WriteError
 from ..models import MOVES, CalendarDay, PriceRange, SavedPeriod, weekend_night
 from ..store import Store
-from . import prices
+from . import price_history, prices
 from .periods import names_of, number, plain, years_of
 from .prices import Applied, Night, PricePlan
 
@@ -123,6 +123,7 @@ def check(
     """
     _span(first, last)
     calendar = backend.get_calendar(first, last)
+    price_history.note_calendar(store, backend.name, calendar)
     saved = store.periods(first=first, last=last)
     notes: list[str] = []
     defaults: CalendarDefaults | None = None
@@ -247,6 +248,7 @@ def adopt(
     name = clean_name(name)
     _span(first, last)
     calendar = backend.get_calendar(first, last)
+    price_history.note_calendar(store, backend.name, calendar)
     nights = [Night(day.day, day.price, day.min_stay, name) for day in calendar
               if day.price is not None and first <= day.day <= last]
     return store.save_periods(prices.periods_from_nights(nights), origin="calendar",

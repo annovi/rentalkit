@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}Price history · rentalkit{% endblock %}
+{% block content %}
+<h1>Price history</h1>
+<p class="muted">What every night costs and what it cost before, as rentalkit has seen it on {{ backend_name }}. A night gets a new row whenever it is written or read with another price or minimum stay; the earlier rows stay. <a href="/prices">Back to Prices</a></p>
+<div class="grid">
+<div class="panel">
+  <h2>Nights</h2>
+  <form class="row" method="get" action="/prices/history">
+    <div><label for="start">From</label><input id="start" type="date" name="start" value="{{ start or '' }}"></div>
+    <div><label for="end">To</label><input id="end" type="date" name="end" value="{{ end or '' }}"></div>
+    <button class="plain" type="submit">Show</button>
+  </form>
+  <p class="muted">Empty fields: every night the history knows.</p>
+</div>
+<div class="panel">
+  <h2>Record the calendar now</h2>
+  <form class="row" method="post" action="/prices/history/record">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div><label for="days">Nights from today on</label><input id="days" type="number" name="days" min="1" max="1100" value="{{ days }}"></div>
+    <button class="plain" type="submit">Read from {{ backend_name }}</button>
+  </form>
+  <p class="muted">Reads the calendar and keeps what differs from the history. This is how a price that was changed on {{ backend_name }} itself gets here. Nothing is written to the platform.</p>
+</div>
+</div>
+{% if not versions %}
+<p class="flash warn">{{ empty if not start and not end else "The price history has no night in this span." }}</p>
+{% else %}
+<div class="panel scroll">
+  <h2>By month</h2>
+  <table>
+    <thead><tr><th>Month</th><th class="num">Nights</th><th class="num">Average now</th><th class="num">Lowest</th><th class="num">Highest</th><th class="num">Average at first</th><th class="num">Change</th><th class="num">Nights changed</th><th class="num">Times changed</th></tr></thead>
+    <tbody>
+    {% for row in months %}
+    <tr><td>{{ row.label }}</td><td class="num">{{ row.nights }}</td><td class="num">{{ row.average | money }}</td><td class="num">{{ row.lowest | money }}</td><td class="num">{{ row.highest | money }}</td>
+        <td class="num">{{ row.first_average | money }}</td><td class="num">{% if row.change_pct is not none %}{{ "%+.1f" | format(row.change_pct | float) }}%{% endif %}</td>
+        <td class="num">{{ row.changed }}</td><td class="num">{{ row.versions }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+<div class="panel scroll">
+  <h2>By saved period</h2>
+  <table>
+    <thead><tr><th>Period</th><th>From</th><th>To</th><th class="num">Nights</th><th class="num">Average now</th><th class="num">Lowest</th><th class="num">Highest</th><th class="num">Average at first</th><th class="num">Change</th><th class="num">Nights changed</th><th class="num">Times changed</th></tr></thead>
+    <tbody>
+    {% for row in by_period %}
+    <tr><td class="wrap">{{ row.label }}</td><td>{{ row.start }}</td><td>{{ row.end }}</td><td class="num">{{ row.nights }}</td><td class="num">{{ row.average | money }}</td><td class="num">{{ row.lowest | money }}</td><td class="num">{{ row.highest | money }}</td>
+        <td class="num">{{ row.first_average | money }}</td><td class="num">{% if row.change_pct is not none %}{{ "%+.1f" | format(row.change_pct | float) }}%{% endif %}</td>
+        <td class="num">{{ row.changed }}</td><td class="num">{{ row.versions }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted"><em>Average at first</em>: what the same nights cost when they were first seen. A night is counted under the saved period it lies in today (see Saved periods on the page Prices).</p>
+</div>
+<div class="panel scroll">
+  <h2>Changes</h2>
+  {% if changes %}
+  <table>
+    <thead><tr><th>When</th><th>Source</th><th>From</th><th>To</th><th class="num">Nights</th><th class="num">Old price</th><th class="num">New price</th><th class="num">Change</th><th class="num">Old min stay</th><th class="num">New min stay</th></tr></thead>
+    <tbody>
+    {% for row in changes %}
+    <tr><td>{{ row.when | stamp }}</td><td>{{ row.source }}{% if row.audit_id is not none %} <span class="muted">#{{ row.audit_id }}</span>{% endif %}</td><td>{{ row.start }}</td><td>{{ row.end }}</td><td class="num">{{ row.nights }}</td>
+        <td class="num">{{ row.old_price | money }}</td><td class="num">{{ row.price | money }}</td><td class="num">{% if row.change_pct is not none %}{{ "%+.1f" | format(row.change_pct | float) }}%{% endif %}</td>
+        <td class="num">{{ row.old_min_stay if row.old_min_stay is not none else "" }}</td><td class="num">{{ row.min_stay if row.min_stay is not none else "" }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted">Newest first{% if changes_total > changes | length %}: the newest {{ changes | length }} of {{ changes_total }}; the download below has all of them{% endif %}. Source <em>calendar</em>: the price was read from {{ backend_name }} like this, so it was set there or before the history began; the time is that of the reading. Any other source is a write made here, with the number of its audit record.</p>
+  {% else %}
+  <p class="muted">No price has changed since the nights were first seen.</p>
+  {% endif %}
+</div>
+<div class="grid">
+<div class="panel">
+  <h2>Earlier prices as a price file</h2>
+  <form class="row" method="get" action="/prices/history/file">
+    {% if start %}<input type="hidden" name="start" value="{{ start }}">{% endif %}
+    {% if end %}<input type="hidden" name="end" value="{{ end }}">{% endif %}
+    <div><label for="as_of">As they were at the end of</label><input id="as_of" type="date" name="as_of"></div>
+    <button class="plain" type="submit">Download</button>
+  </form>
+  <p class="muted">Without a day: the prices as they are now. The file has the names of the saved periods and can be given to <em>Update from a CSV file</em> (to go back to these prices) or to <em>Take over periods from a file</em> (to use them for another year). Nothing is written here.</p>
+</div>
+<div class="panel">
+  <h2>Everything as a table</h2>
+  <p><a href="/prices/history/versions.csv{{ '?' + query if query else '' }}">Download all {{ versions }} rows as CSV</a></p>
+  <p class="muted">One row for each version of each night: the night, its weekday, the price, the minimum stay, its saved period, since when, and where the row came from. For a spreadsheet.</p>
+</div>
+</div>
+{% endif %}
+{% endblock %}
