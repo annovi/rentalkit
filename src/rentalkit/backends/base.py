@@ -207,6 +207,17 @@ class ListsMoneyDetails(Protocol):
         ...
 
 
+@runtime_checkable
+class OpensNights(Protocol):
+    """Optional, next to `RentalBackend`: a backend that can make a night bookable again
+    that was closed by hand on its calendar. Today: Hospitable."""
+
+    def open_nights(self, days: list[date]) -> None:
+        """Make these nights bookable. Only the availability is written: the price and
+        the minimum stay of a night stay as they are. Errors as in `set_prices`."""
+        ...
+
+
 def money_details(backend: RentalBackend | None, reservation: Reservation) -> MoneyDetails | None:
     """The breakdown the listing gave for a reservation. None for a backend that has no
     such way, for a reservation another backend listed, and when the listing gave no

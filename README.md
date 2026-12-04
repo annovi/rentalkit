@@ -25,6 +25,7 @@ What it does:
 - **Prices from CSV**: diff against the live calendar, write on confirmation, verify, audit.
 - **Price periods**: the named periods of a price file are kept, compared with the live calendar, written again for the year after, and taken out of the calendar again.
 - **Price history**: every price that is written or read is kept with what the night cost before: the changes, numbers for each month and each period, earlier prices as a price file again.
+- **Closed nights**: the nights that cannot be booked, blocked or reserved, and opening blocked ones again, after a dry run and a typed confirmation.
 - **Messages**: sync threads, inbox, reply with free text or a template.
 - **Guest documents**: every attachment guests send (typically ID photos) is saved encrypted on local disk.
 - **Guest register**: passports, ID cards and driving licences are read on your own machine and proposed as guests for you to check.
@@ -128,6 +129,7 @@ Do these in order. Every step is explained further down.
 | Once a month, when the cleaner hands in the statement | Read the picture or paste the lines, look them over, save; then read the check: a fee that differs, a stay without a line, a line without a stay | Web: *Cleaning*; `rentalkit cleaning read`, `rentalkit cleaning import` |
 | When prices change | Edit the CSV, dry run, apply | `rentalkit prices push`; Web: *Prices* |
 | Once a year | Make the price file of the next year from the saved periods, look at it, dry run, apply | `rentalkit prices periods reuse`, `rentalkit prices push`; Web: *Prices* |
+| A blocked night should be bookable again | List the closed nights, then open the blocked ones of a span | `rentalkit calendar closed`, `rentalkit calendar open --from ... --to ...`; Web: *Prices*, *Closed nights* |
 | After changing a price on the platform itself | Read the calendar, so that the change gets into the price history | `rentalkit prices history record`; Web: *Prices*, *Price history* |
 | Now and then | `rentalkit auth status`; back up the data folder and the key; purge old documents | |
 
@@ -140,7 +142,9 @@ uv sync
 
 There is no migration step. The database is upgraded in place the first time a command
 or the web interface opens it, and the stored documents stay as they are. With the
-container: `git pull`, then `docker compose up -d --build` in `deploy/nas`.
+container, see [Updating the container](#updating-the-container). After an update that
+brought the price history, see
+[Checking that the history is kept](#checking-that-the-history-is-kept).
 
 An earlier version stored the conversations of older stays as text only and kept no
 record of the pictures in them, so no command knew afterwards that those pictures
@@ -617,6 +621,75 @@ night in the past is refused by `prices push` like in any other file: cut the fi
 The *Price history* page of the web interface (linked at the top of *Prices*) has the
 same: the three tables, a span of nights to narrow them, *Record the calendar now*, the
 earlier prices of a day as a download, and all rows as CSV.
+
+#### Checking that the history is kept
+
+Once after updating to a version with the price history, on every machine that runs
+rentalkit (in a container, each command starts with `docker compose exec rentalkit`):
+
+1. `rentalkit prices history record` reads the calendar of the next 365 nights and says
+   how many nights it read and how many were new or changed. The first run keeps every
+   night with a price: this is the starting point. On the web: *Prices*, *Price
+   history*, *Record the calendar now*.
+2. `rentalkit prices history` now shows the months with their nights and prices.
+3. Run `rentalkit prices history record` again: it says 0 new or changed. The rows of
+   the first run were kept, and a night only gets a new row when it changes.
+
+The history is in the database file, so it lives where that file lives (`data/` of the
+container) and is in every backup of it. Each database has its own history: a price
+pushed from a laptop is in the history of the laptop as a write, and in the history of
+another machine only as a changed night at its next reading of the calendar. For one
+complete history, push prices from one machine, the one that is always on. Do not copy
+the database file from one machine to another to merge them: the guest records in it
+are encrypted with the key of the machine that wrote them.
+
+### Closed nights
+
+A night of the calendar cannot be booked for one of two reasons the platform may name:
+it is *reserved* (a stay), or it is *blocked* (closed by hand, by an imported calendar
+or by a setting of the platform). Where the platform only says that a night cannot be
+booked, it is listed as *not said*.
+
+```sh
+rentalkit calendar closed [--from 2027-07-01] [--to 2027-08-31] [--days 365] [--blocked]
+rentalkit calendar open --from 2027-07-03 [--to 2027-07-05]            # dry run
+rentalkit calendar open --from 2027-07-03 --to 2027-07-05 --apply      # asks for the word open
+```
+
+`calendar closed` reads the calendar (from today for 365 nights, unless told otherwise)
+and lists the closed nights as runs with the reason. `--blocked` leaves the reserved
+ones out. The platform is only read.
+
+`calendar open` makes the blocked nights of a span bookable again. It is a write, with
+the rules of a price write:
+
+- Without `--apply` it is a dry run: it reads the calendar and lists what would be
+  opened. With `--apply` it asks for the word `open` first.
+- Only a night the platform calls blocked is opened. A reserved night is left alone,
+  and so are a night that is closed without a reason given and a blocked night that
+  lies in a stay stored here (the owner's own stay, say). Each is named in a note.
+- Only the availability is sent. The price and the minimum stay of the night stay as
+  the calendar holds them, and an opened night can be booked at once at that price:
+  look at it first (`rentalkit prices show --from ... --to ...`), and push a price
+  before opening if it is not the one you want.
+- After the write the calendar is read again (for up to a minute where the platform
+  applies a change in the background), and an audit record `calendar.open` is stored
+  however the write ended. Nights that still show as closed are named: a night that a
+  setting of the platform closes (advance notice, days between stays, how far ahead
+  the calendar is open) or an imported calendar blocks is closed again by them, and
+  that is changed on the platform itself.
+- Nights in the past and nights further ahead than the platform takes calendar changes
+  are refused in the dry run already.
+
+Opening is supported on Hospitable (`rentalkit backend info`, row `open_nights`); the
+other backends list the closed nights and refuse the opening. To close a night again,
+block it on the platform: there is no command for that here. The write follows the
+published API description and has not been run against a real account: open one night
+first and look at the calendar on the platform.
+
+The *Closed nights* page of the web interface (linked at the top of *Prices*) has the
+same: the list, a button *Open…* on each blocked run and a form for any span, then the
+preview and the word `open`.
 
 ### Messages
 
@@ -1534,7 +1607,7 @@ FastAPI with server-rendered pages:
 | Exports | Install a profile bundle, fill in the values that are yours; each profile has its own form with the month or the day filled in; check what would be left out, download. |
 | Knowledge | Search past questions; the most frequent ones. |
 | Report | The monthly report. |
-| Prices | Upload a CSV, see how it was read and the diff, type the confirmation. The saved periods: name them, remove them from the calendar (preview, then the confirmation), forget them; take over the periods of a file; the file for another span as a download; what the calendar holds, and its other prices saved as periods. *Price history*: what each month and each saved period costs now and cost at first, the changes, *Record the calendar now*, the prices of an earlier day as a price file, every version as CSV. |
+| Prices | Upload a CSV, see how it was read and the diff, type the confirmation. The saved periods: name them, remove them from the calendar (preview, then the confirmation), forget them; take over the periods of a file; the file for another span as a download; what the calendar holds, and its other prices saved as periods. *Price history*: what each month and each saved period costs now and cost at first, the changes, *Record the calendar now*, the prices of an earlier day as a price file, every version as CSV. *Closed nights*: the nights that cannot be booked with the reason, and opening blocked ones (preview, then the confirmation). |
 | Documents | The stored documents; view one; the attachments that could not be downloaded, with the reason, *Try all of them again* and *Dealt with*; *Fetch the pictures of earlier stays*. |
 | Ledger | One year or one month: the stays with guests registered and booked, documents, payout, cleaning cost and what is left, a total for each month, the totals of the period; *Download CSV*; *Read the money of N stays* for the stays without money lines. |
 | Invoices | Export. |
@@ -1680,6 +1753,42 @@ alone is useless, but anyone with administrator access to the host can read both
 
 The container runs as a non-root user with a read-only filesystem and no capabilities.
 
+#### Updating the container
+
+An update replaces the program only. `data/` and `master.key` are not touched: the
+config, the database, the documents and the credentials stay as they are, and the
+database is upgraded in place when the new container first opens it. Which commands
+depends on where the image comes from.
+
+Built on the host from a copy of the repository (the `docker-compose.yml` of this
+folder as it is):
+
+```sh
+git pull
+cd deploy/nas
+docker compose up -d --build
+```
+
+Pulled as a published image (`.github/workflows/docker-image.yml` builds one for
+`linux/amd64` on every push to `main` and pushes it to the GitHub Container Registry;
+the service then has an `image: ghcr.io/<owner>/rentalkit:latest` line in place of
+`build:` and `image: rentalkit:local`):
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+Wait for the *Publish RentalKit image* run of the commit to finish under *Actions* on
+GitHub before pulling, or the image is still the one before. If the package is private,
+`docker login ghcr.io` comes first. In a container manager with a web interface (QNAP
+Container Station, Portainer) the same is done by recreating the container with the
+image pulled again, with the same `data` folder and the same key mounted.
+
+To see that the new version runs: `docker compose logs --tail 20` shows a start without
+errors, and a page that came with the update opens, for example
+`http://<host>:8765/prices/history`.
+
 ### macOS (launchd) or cron
 
 `scheduling/com.rentalkit.sync.plist` and `scheduling/crontab.example` run
@@ -1724,6 +1833,8 @@ info` prints the live version with notes.
 | Write prices | Yes | Yes (in the currency's smallest unit; applied in the background and checked for up to a minute; up to 1,095 days ahead) | Yes (whole amounts; to that one listing; applied in the background and checked for up to a minute; up to 1,095 days ahead) | Yes |
 | Write min stay | Yes | Yes (with the price) | Yes (as the minimum stay for an arrival on that day, in a second request) | Yes |
 | Base price and default min stay | No | Yes in the API description (the nightly and the weekend rate, published as beta; the default minimum stay by weekday, and which channels have one of their own); **not live-verified** | No | No |
+| Closed nights, with the reason | Yes (closed or not; no reason) | Yes (reserved or blocked) | Yes (closed or not; no reason) | Yes (closed or not; no reason) |
+| Open blocked nights | No | Yes in the API description (only the availability is sent); **not live-verified** | No | No |
 | Read messages | Yes | Yes (a conversation at most twice a minute; a third reading within the minute is not sent) | Yes (a conversation belongs to a guest, not to a stay) | Yes |
 | Send text message | Yes (OTA bookings only) | Yes (two a minute per reservation; delivered in the background) | Yes (nothing says whether the channel delivered it) | Yes |
 | Mark message read | Yes | No (kept locally) | No (kept locally) | No (kept locally) |
@@ -1833,6 +1944,7 @@ src/rentalkit/
   services/         reservations, reports, prices, messages, documents, invoices, sync,
                     periods (price periods for another year), saved_periods (against the
                     calendar), price_history (what every night cost before),
+                    availability (closed nights, opening blocked ones),
                     diagnose (attachment check), idscan (document reader),
                     guests (register), exports (profiles), ledger (one row per stay),
                     knowledge (past answers), assistant + assistant_local + assistant_claude,

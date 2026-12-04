@@ -52,6 +52,7 @@ from ..models import MOVES, DocumentType, Guest, ReservationStatus, SavedPeriod
 from ..secrets import SecretStore, default_secrets
 from ..services import (
     assistant,
+    availability,
     cleaning,
     documents,
     exports,
@@ -1077,6 +1078,62 @@ def create_app(state: WebState) -> FastAPI:
         return Response(
             periods.write_csv(result.periods), media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="prices_{start}_{end}.csv"'})
+
+    # ------------------------------------------------------------ closed nights
+
+    def closed_span(start: str, end: str) -> tuple[date, date]:
+        """The nights of a form: a first night, and a last one that may be left out."""
+        first = _parse_day(start)
+        if first is None:
+            raise RentalkitError("give the first night as YYYY-MM-DD")
+        last = _parse_day(end) or first
+        if end.strip() and _parse_day(end) is None:
+            raise RentalkitError("give the last night as YYYY-MM-DD")
+        return first, last
+
+    @app.get("/prices/closed", dependencies=auth)
+    def prices_closed(request: Request, days: str = "",
+                      store: Store = Depends(get_store)) -> Response:
+        """The nights that cannot be booked, as the calendar shows them now. The
+        platform is only read."""
+        today = state.config.today()
+        span = check_days(days) if days.strip() else CHECK_DAYS
+        found = availability.read(state.backend, store, today,
+                                  today + timedelta(days=span - 1))
+        return render(request, "prices_closed.html", runs=found, days=span, today=today,
+                      can_open=availability.supported(state.backend), plan=None,
+                      blocked=sum(run.nights for run in found
+                                  if run.reason == availability.BLOCKED))
+
+    @app.post("/prices/closed/preview", dependencies=write)
+    def prices_closed_preview(request: Request, start: str = Form(""), end: str = Form(""),
+                              store: Store = Depends(get_store)) -> Response:
+        """What opening a span would do. Nothing is changed."""
+        first, last = closed_span(start, end)
+        plan = availability.make_plan(state.backend, store, first, last,
+                                      today=state.config.today())
+        return render(request, "prices_closed.html", runs=[], days=CHECK_DAYS,
+                      today=state.config.today(), can_open=True, plan=plan, blocked=0)
+
+    @app.post("/prices/closed/open", dependencies=write)
+    def prices_closed_open(request: Request, start: str = Form(""), end: str = Form(""),
+                           confirm: str = Form(""),
+                           store: Store = Depends(get_store)) -> Response:
+        if confirm.strip() != "open":
+            flash(request, "Nothing was changed: type the word open to confirm.", "warn")
+            return back("/prices/closed")
+        first, last = closed_span(start, end)
+        # The calendar is read again just before the write.
+        plan = availability.make_plan(state.backend, store, first, last,
+                                      today=state.config.today())
+        if not plan.nights:
+            flash(request, "Nothing was changed: no night of this span is blocked any "
+                           "more.", "warn")
+            return back("/prices/closed")
+        done = availability.apply_plan(state.backend, store, plan)
+        flash(request, availability.outcome(state.backend.name, plan, done),
+              "ok" if done.verified else "warn")
+        return back("/prices/closed")
 
     # ------------------------------------------------------------ price history
 

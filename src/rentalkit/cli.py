@@ -31,6 +31,7 @@ from .models import DocumentType, Guest, Reservation, ReservationStatus, SavedPe
 from .secrets import ANTHROPIC_KEY, SecretStore, default_secrets
 from .services import (
     assistant,
+    availability,
     cleaning,
     diagnose,
     documents,
@@ -60,6 +61,8 @@ config_app = typer.Typer(no_args_is_help=True, help="Configuration file.")
 reservations_app = typer.Typer(no_args_is_help=True, help="Reservations.")
 report_app = typer.Typer(no_args_is_help=True, help="Reports.")
 prices_app = typer.Typer(no_args_is_help=True, help="Calendar prices.")
+calendar_app = typer.Typer(no_args_is_help=True,
+                           help="The nights that cannot be booked, and opening blocked ones.")
 messages_app = typer.Typer(no_args_is_help=True, help="Guest messages.")
 docs_app = typer.Typer(no_args_is_help=True, help="Guest documents (encrypted).")
 guests_app = typer.Typer(no_args_is_help=True, help="Guest register (encrypted).")
@@ -75,6 +78,7 @@ web_app = typer.Typer(no_args_is_help=True, help="Web interface.")
 for name, sub in (
     ("auth", auth_app), ("backend", backend_app), ("config", config_app),
     ("reservations", reservations_app), ("report", report_app), ("prices", prices_app),
+    ("calendar", calendar_app),
     ("messages", messages_app), ("docs", docs_app), ("guests", guests_app),
     ("export", export_app), ("kb", kb_app), ("assistant", assistant_app),
     ("invoices", invoices_app), ("cleaning", cleaning_app), ("web", web_app),
@@ -230,6 +234,9 @@ def backend_info() -> None:
         supported = getattr(caps, name)
         mark = "[green]yes[/green]" if supported else "[red]no[/red]"
         table.add_row(name, mark, escape(caps.notes.get(name, "")))
+    table.add_row("open_nights",
+                  "[green]yes[/green]" if availability.supported(backend) else "[red]no[/red]",
+                  escape(caps.notes.get("open_nights", "")))
     out.print(table)
     for key in ("general", "auth", "price_rules"):
         if key in caps.notes:
@@ -1130,6 +1137,101 @@ def history_csv(
         found, ctx.store.periods(first=start, last=end)))
     out.print(f"Wrote {_count(len(found), 'row')} to {written}", highlight=False,
               soft_wrap=True)
+
+
+# ----------------------------------------------------------------------- calendar
+
+
+def _span(from_: str | None, to: str | None, days: int, today: date) -> tuple[date, date]:
+    first = _day(from_, "--from") or today
+    last = _day(to, "--to") or first + timedelta(days=days - 1)
+    return first, last
+
+
+@calendar_app.command("closed")
+@guarded
+def calendar_closed(
+    from_: str = typer.Option(None, "--from", help="The first night. Left out: today."),
+    to: str = typer.Option(None, "--to", help="The last night. Left out: --days nights."),
+    days: int = typer.Option(CHECK_DAYS, "--days", min=1, max=1100,
+                             help="How many nights from the first one on, without --to."),
+    blocked: bool = typer.Option(False, "--blocked", help="Only the blocked nights, not the "
+                                                          "reserved ones."),
+) -> None:
+    """The nights that cannot be booked, as the calendar of the platform shows them now:
+    blocked or reserved. The platform is only read."""
+    ctx = Ctx()
+    backend = ctx.backend()
+    first, last = _span(from_, to, days, ctx.config.today())
+    found = availability.read(backend, ctx.store, first, last)
+    if blocked:
+        found = [run for run in found if run.reason == availability.BLOCKED]
+    if not found:
+        out.print(f"No {'blocked' if blocked else 'closed'} night on {backend.name} from "
+                  f"{first} to {last}.")
+        return
+    table = Table(title=f"Closed nights on {backend.name}, {first} to {last}")
+    for column in ("from", "to"):
+        table.add_column(column)
+    table.add_column("nights", justify="right")
+    table.add_column("why")
+    for run in found:
+        table.add_row(run.start.isoformat(), run.end.isoformat(), str(run.nights), run.reason)
+    out.print(table)
+    count = sum(run.nights for run in found if run.reason == availability.BLOCKED)
+    if count and availability.supported(backend):
+        out.print(f"{_count(count, 'blocked night')}. To open some of them: "
+                  "`rentalkit calendar open --from ... --to ...` (a dry run first).")
+
+
+@calendar_app.command("open")
+@guarded
+def calendar_open(
+    from_: str = typer.Option(..., "--from", help="The first night to open, YYYY-MM-DD."),
+    to: str = typer.Option(None, "--to", help="The last night. Left out: the first alone."),
+    apply: bool = typer.Option(False, "--apply", help="Really write. Default is a dry run."),
+) -> None:
+    """Make the blocked nights of a span bookable again; write only with --apply.
+
+    Only nights the platform calls blocked are opened. A reserved night and a night in a
+    stay stored here are left as they are. The price and the minimum stay of a night do
+    not change: look at them before you open it.
+    """
+    ctx = Ctx()
+    backend = ctx.backend()
+    first = _day(from_, "--from")
+    assert first
+    last = _day(to, "--to") or first
+    plan = availability.make_plan(backend, ctx.store, first, last, today=ctx.config.today())
+    for note in plan.notes:
+        out.print(f"[yellow]note:[/yellow] {note}")
+    if not plan.nights:
+        out.print(f"No blocked night to open from {first} to {last}"
+                  + (f": {_count(plan.open_already, 'night')} can be booked already."
+                     if plan.open_already else "."))
+        return
+    table = Table(title=f"Blocked nights to open on {backend.name}")
+    for column in ("from", "to"):
+        table.add_column(column)
+    table.add_column("nights", justify="right")
+    for run in plan.to_open:
+        table.add_row(run.start.isoformat(), run.end.isoformat(), str(run.nights))
+    out.print(table)
+    out.print(f"They get the price and the minimum stay the calendar holds for them: "
+              f"`rentalkit prices show --from {first} --to {last}` shows both.")
+    if not apply:
+        out.print("[bold]Dry run:[/bold] nothing was changed. Re-run with --apply to open.")
+        return
+    answer = typer.prompt(
+        f"Type 'open' to make {_count(len(plan.nights), 'night')} bookable on {backend.name}")
+    if answer.strip() != "open":
+        out.print("Cancelled: nothing was changed.")
+        raise typer.Exit(1)
+    _say_settle(backend)
+    done = availability.apply_plan(backend, ctx.store, plan)
+    out.print(availability.outcome(backend.name, plan, done))
+    if not done.verified:
+        raise typer.Exit(1)
 
 
 # ----------------------------------------------------------------------- messages

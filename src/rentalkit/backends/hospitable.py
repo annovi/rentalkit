@@ -283,6 +283,10 @@ class HospitableBackend:
                 "pricing settings of the property (published as beta), the default minimum "
                 "stay from its availability settings. A part that cannot be read is said "
                 "to be unknown; a channel can have a minimum stay of its own.",
+                "open_nights": "A night blocked by hand in Hospitable can be opened again. "
+                "A night that Hospitable closes by a setting (advance notice, days between "
+                "stays, how far ahead the calendar is open) or that an imported calendar "
+                "blocks is closed again by them.",
                 "price_rules": "Rule-sets made in Hospitable's calendar change the price of "
                 "their dates by a percentage and can be listed and deleted only there: they "
                 "are not part of the public API.",
@@ -565,6 +569,23 @@ class HospitableBackend:
                 if r.min_stay is not None:
                     entry["min_stay"] = r.min_stay
                 dates.append(entry)
+        self._put_calendar(dates)
+
+    def open_nights(self, days: list[date]) -> None:
+        """Make nights bookable again that were blocked by hand. Only `available` is
+        sent, so the price and the minimum stay of a night stay as they are. Answered
+        with 202 and applied in the background, like a price."""
+        nights = sorted(set(days))
+        horizon = self._today() + timedelta(days=CALENDAR_HORIZON_DAYS)
+        if nights and nights[-1] > horizon:
+            raise NotSentError(
+                f"Hospitable takes calendar changes up to {CALENDAR_HORIZON_DAYS} days ahead "
+                f"(until {horizon}); these go on until {nights[-1]}. Nothing was written."
+            )
+        self._put_calendar([{"date": day.isoformat(), "available": True} for day in nights])
+
+    def _put_calendar(self, dates: list[dict[str, Any]]) -> None:
+        """Send a calendar change, in parts where it is long."""
         path = f"/properties/{self._property()}/calendar"
         taken = 0
         for part in chunks(dates, CALENDAR_CHUNK):
