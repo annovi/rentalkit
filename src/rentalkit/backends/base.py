@@ -208,13 +208,20 @@ class ListsMoneyDetails(Protocol):
 
 
 @runtime_checkable
-class OpensNights(Protocol):
-    """Optional, next to `RentalBackend`: a backend that can make a night bookable again
-    that was closed by hand on its calendar. Today: Hospitable."""
+class SetsAvailability(Protocol):
+    """Optional, next to `RentalBackend`: a backend on which a night can be closed by
+    hand (blocked) and opened again. Today: Hospitable and Hostex."""
 
-    def open_nights(self, days: list[date]) -> None:
-        """Make these nights bookable. Only the availability is written: the price and
-        the minimum stay of a night stay as they are. Errors as in `set_prices`."""
+    def get_availability(self, start: date, end: date) -> list[CalendarDay]:
+        """The nights of [start, end] on the calendar that `set_availability` writes
+        to: of an entry only `day`, `available` and `reason` are used. Where that is
+        the calendar of the prices, this is `get_calendar`."""
+        ...
+
+    def set_availability(self, days: list[date], available: bool) -> None:
+        """Make these nights bookable (`available`) or close them. Only the
+        availability is written: the price and the minimum stay of a night stay as
+        they are. Errors as in `set_prices`."""
         ...
 
 

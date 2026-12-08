@@ -44,6 +44,10 @@ VOLUME /data
 EXPOSE 8765
 # -I: commands run in /data, and a plain `python -c` would look there first for the
 # modules it imports. The data folder is for data.
+# The commit the image was built from: the Overview shows it, and after an update it
+# tells the new version from the old. Last, so that it costs no layer of the build.
+ARG RENTALKIT_REVISION=""
+ENV RENTALKIT_REVISION=${RENTALKIT_REVISION}
 HEALTHCHECK --interval=60s --timeout=5s --start-period=30s --retries=3 \
   CMD ["python", "-I", "-c", "import urllib.request as u, sys; sys.exit(0 if u.urlopen('http://127.0.0.1:8765/healthz', timeout=3).status == 200 else 1)"]
 CMD ["rentalkit", "web", "serve", "--host", "0.0.0.0", "--port", "8765", "--sync-every", "20"]

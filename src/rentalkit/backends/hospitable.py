@@ -283,9 +283,10 @@ class HospitableBackend:
                 "pricing settings of the property (published as beta), the default minimum "
                 "stay from its availability settings. A part that cannot be read is said "
                 "to be unknown; a channel can have a minimum stay of its own.",
-                "open_nights": "A night blocked by hand in Hospitable can be opened again. "
-                "A night that Hospitable closes by a setting (advance notice, days between "
-                "stays, how far ahead the calendar is open) or that an imported calendar "
+                "set_availability": "A night can be blocked, and one blocked by hand "
+                "opened again. A night that Hospitable closes by a setting (advance notice, "
+                "days between stays, how far ahead the calendar is open) or that an imported "
+                "calendar "
                 "blocks is closed again by them.",
                 "price_rules": "Rule-sets made in Hospitable's calendar change the price of "
                 "their dates by a percentage and can be listed and deleted only there: they "
@@ -571,10 +572,14 @@ class HospitableBackend:
                 dates.append(entry)
         self._put_calendar(dates)
 
-    def open_nights(self, days: list[date]) -> None:
-        """Make nights bookable again that were blocked by hand. Only `available` is
-        sent, so the price and the minimum stay of a night stay as they are. Answered
-        with 202 and applied in the background, like a price."""
+    def get_availability(self, start: date, end: date) -> list[CalendarDay]:
+        """The calendar of the prices is the one a block is written to."""
+        return self.get_calendar(start, end)
+
+    def set_availability(self, days: list[date], available: bool) -> None:
+        """Block nights, or make blocked ones bookable again. Only `available` is sent,
+        so the price and the minimum stay of a night stay as they are. Answered with
+        202 and applied in the background, like a price."""
         nights = sorted(set(days))
         horizon = self._today() + timedelta(days=CALENDAR_HORIZON_DAYS)
         if nights and nights[-1] > horizon:
@@ -582,7 +587,8 @@ class HospitableBackend:
                 f"Hospitable takes calendar changes up to {CALENDAR_HORIZON_DAYS} days ahead "
                 f"(until {horizon}); these go on until {nights[-1]}. Nothing was written."
             )
-        self._put_calendar([{"date": day.isoformat(), "available": True} for day in nights])
+        self._put_calendar([{"date": day.isoformat(), "available": available}
+                            for day in nights])
 
     def _put_calendar(self, dates: list[dict[str, Any]]) -> None:
         """Send a calendar change, in parts where it is long."""

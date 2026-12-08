@@ -6,6 +6,8 @@ services:
       context: ../..
       args:
         PYTHON_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"
+        # Shown on the Overview: export RENTALKIT_REVISION=$(git rev-parse HEAD)
+        RENTALKIT_REVISION: "${RENTALKIT_REVISION:-}"
     image: rentalkit:local
     container_name: rentalkit
     restart: unless-stopped

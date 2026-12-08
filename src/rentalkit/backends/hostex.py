@@ -228,6 +228,12 @@ class HostexBackend:
                 "property on other channels are not touched. Whole amounts only. Hostex "
                 "takes the change and applies it in the background; it says in its Host "
                 "Portal, not here, when a channel refuses it.",
+                "set_availability": "Written to the calendar of the property, not to one "
+                "listing: Hostex passes a block or an opening on to every connected "
+                "channel, in the background, and says in its Host Portal, not here, when "
+                "a channel did not take it. It does not say why a night is closed: a "
+                "night in a reservation counts as reserved, any other closed night as "
+                "closed.",
                 "set_min_stay": "Written as the minimum stay for an arrival on that day "
                 "(min_stay_on_arrival), in a second request after the prices.",
                 "read_messages": "A conversation belongs to a guest, not to a stay: where "
@@ -491,7 +497,45 @@ class HostexBackend:
                 )
         return [days[day] for day in sorted(days)]
 
+    def get_availability(self, start: date, end: date) -> list[CalendarDay]:
+        """The calendar of the property (its "master calendar"), which says for each
+        night whether it can be booked on any channel. It does not say why not."""
+        data = self._data("GET", "/availabilities", params={
+            "property_ids": str(self._property()), "start_date": start.isoformat(),
+            "end_date": end.isoformat()})
+        days: dict[date, CalendarDay] = {}
+        for entry in data.get("properties") or []:
+            if not isinstance(entry, dict) or str(entry.get("id")) != str(self._property()):
+                continue
+            for item in entry.get("availabilities") or []:
+                if not isinstance(item, dict) or not item.get("date"):
+                    continue
+                day = parse_date(item["date"])
+                available = item.get("available")
+                if start <= day <= end:
+                    days[day] = CalendarDay(
+                        day=day, available=available if isinstance(available, bool) else None)
+        return [days[day] for day in sorted(days)]
+
     # ---------------------------------------------------------------------- writes
+
+    def set_availability(self, days: list[date], available: bool) -> None:
+        """Close nights of the property, or open them again, on its master calendar:
+        Hostex passes the change on to the listings on every connected channel, in the
+        background."""
+        nights = sorted(set(days))
+        if not nights:
+            return
+        horizon = self._today() + timedelta(days=CALENDAR_HORIZON_DAYS)
+        if nights[-1] > horizon:
+            raise NotSentError(
+                f"Hostex takes calendar changes up to {CALENDAR_HORIZON_DAYS} days ahead "
+                f"(until {horizon}); these go on until {nights[-1]}. Nothing was written."
+            )
+        self._data("POST", "/availabilities", json={
+            "property_ids": [self._property()],
+            "dates": [day.isoformat() for day in nights],
+            "available": available})
 
     def price_step(self) -> Decimal | None:
         return WHOLE

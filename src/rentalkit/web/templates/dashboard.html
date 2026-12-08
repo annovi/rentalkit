@@ -18,6 +18,14 @@
   </form>
 </div>
 {% if last_error %}<p class="flash warn">The last sync had an error: {{ last_error }}</p>{% endif %}
+<div class="panel">
+  <form class="row" method="post" action="/update">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if version.can_update %}<button class="plain" type="submit">Update now</button>{% endif %}
+    <span class="muted">Version: {{ version.revision }}{% if not version.can_update %} · {{ version.problem }}{% endif %}</span>
+  </form>
+  {% if version.line %}<p class="{{ 'flash warn' if version.kind == 'warn' else 'muted' }}">{{ version.line }}</p>{% endif %}
+</div>
 {% if missed %}
 <p class="flash warn">{{ missed | length }} attachment(s) could not be downloaded.
 The <a href="/documents">Documents</a> page says which and why, and can try them again.</p>

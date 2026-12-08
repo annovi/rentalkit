@@ -7,7 +7,6 @@ when part of the push may have been taken. All data is synthetic.
 
 from __future__ import annotations
 
-import json
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -258,47 +257,3 @@ def test_hospitable_says_why_a_night_cannot_be_booked(router, store) -> None:
         "price is written and the nights stay blocked.",
     ]
 
-
-def test_hospitable_opens_blocked_nights_without_touching_their_price(router, store) -> None:
-    """Only the availability is sent for the nights the calendar calls blocked."""
-    from rentalkit.services import availability
-
-    h = HospitableHarness()
-    h.seed_credentials()
-    opened: set[str] = set()
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        start = date.fromisoformat(request.url.params["start_date"])
-        end = date.fromisoformat(request.url.params["end_date"])
-        days = []
-        for day in daterange(start, end):
-            blocked = day.day in (5, 6) and day.isoformat() not in opened
-            reserved = day.day == 8
-            days.append({
-                "date": day.isoformat(), "price": {"amount": 12000, "currency": "EUR"},
-                "min_stay": 2,
-                "status": {"available": not (blocked or reserved),
-                           "reason": "BLOCKED" if blocked else
-                                     "RESERVED" if reserved else "AVAILABLE"}})
-        return httpx.Response(200, json={"data": {"days": days}})
-
-    def taken(request: httpx.Request) -> httpx.Response:
-        opened.update(entry["date"] for entry in json.loads(request.content)["dates"])
-        return httpx.Response(202, json={"status": "accepted"})
-
-    router.get(f"{HOSP}/properties/{h.prop}/calendar").mock(side_effect=answer)
-    write = router.put(f"{HOSP}/properties/{h.prop}/calendar").mock(side_effect=taken)
-    backend = h.backend()
-    assert [str(run) + " " + run.reason for run in availability.read(
-        backend, store, FIRST, LAST)] == ["2027-04-05..2027-04-06 blocked",
-                                          "2027-04-08 reserved"]
-    plan = availability.make_plan(backend, store, FIRST, LAST, today=TODAY)
-    assert not write.called
-    done = availability.apply_plan(backend, store, plan, sleep=lambda _: None)
-    assert done.verified
-    assert json.loads(write.calls.last.request.content) == {"dates": [
-        {"date": "2027-04-05", "available": True}, {"date": "2027-04-06", "available": True}]}
-    far = TODAY + timedelta(days=1200)
-    with pytest.raises(NotSentError, match="days ahead"):
-        backend.open_nights([far])
-    assert write.call_count == 1

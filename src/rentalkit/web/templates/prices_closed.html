@@ -2,36 +2,41 @@
 {% block title %}Closed nights · rentalkit{% endblock %}
 {% block content %}
 {% if plan %}
-<h1>Open blocked nights: nothing has been changed yet</h1>
+<h1>{{ "Open" if plan.available else "Block" }} nights: nothing has been changed yet</h1>
 {% for note in plan.notes %}<p class="flash warn">{{ note }}</p>{% endfor %}
 <div class="panel">
   {% if plan.nights %}
-  <p><strong>{{ plan.nights | length }} blocked night(s) would be opened</strong> on {{ backend_name }}, from {{ plan.first }} to {{ plan.last }}:</p>
+  <p><strong>{{ plan.nights | length }} night(s) would be {{ "opened" if plan.available else "blocked" }}</strong> on {{ backend_name }}, from {{ plan.first }} to {{ plan.last }}:</p>
   <table>
     <thead><tr><th>From</th><th>To</th><th class="num">Nights</th></tr></thead>
     <tbody>
-    {% for run in plan.to_open %}<tr><td>{{ run.start }}</td><td>{{ run.end }}</td><td class="num">{{ run.nights }}</td></tr>{% endfor %}
+    {% for run in plan.to_change %}<tr><td>{{ run.start }}</td><td>{{ run.end }}</td><td class="num">{{ run.nights }}</td></tr>{% endfor %}
     </tbody>
   </table>
+  {% if plan.available %}
   <p class="muted">An opened night can be booked at once, at the price and with the minimum stay the calendar holds for it: <a href="/prices?start={{ plan.first }}&amp;end={{ plan.last }}">look at them first</a>. Neither is changed here.</p>
-  <form class="row" method="post" action="/prices/closed/open">
+  {% else %}
+  <p class="muted">A blocked night cannot be booked on any channel until it is opened again. Its price and its minimum stay are not changed.</p>
+  {% endif %}
+  <form class="row" method="post" action="/prices/closed/apply">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input type="hidden" name="start" value="{{ plan.first }}">
     <input type="hidden" name="end" value="{{ plan.last }}">
-    <div><label for="confirm">Type <code>open</code> to make these nights bookable</label>
+    <input type="hidden" name="action" value="{{ plan.verb }}">
+    <div><label for="confirm">Type <code>{{ plan.verb }}</code> to {{ "make these nights bookable" if plan.available else "close these nights" }}</label>
     <input id="confirm" type="text" name="confirm" autocomplete="off" required></div>
-    <button class="danger" type="submit">Open on {{ backend_name }}</button>
+    <button class="danger" type="submit">{{ "Open" if plan.available else "Block" }} on {{ backend_name }}</button>
     <a href="/prices/closed">Cancel</a>
   </form>
   <p class="muted">After the write the calendar is read again and checked, and an audit record is stored.</p>
   {% else %}
-  <p>No blocked night to open from {{ plan.first }} to {{ plan.last }}.{% if plan.open_already %} {{ plan.open_already }} night(s) can be booked already.{% endif %}</p>
+  <p>No night to {{ plan.verb }} from {{ plan.first }} to {{ plan.last }}.{% if plan.already %} {{ plan.already }} night(s) {{ "can be booked" if plan.available else "cannot be booked" }} already.{% endif %}</p>
   <p><a href="/prices/closed">Back</a></p>
   {% endif %}
 </div>
 {% else %}
 <h1>Closed nights</h1>
-<p class="muted">The nights that cannot be booked, as the calendar of {{ backend_name }} shows them now: reserved, or blocked. <a href="/prices">Back to Prices</a></p>
+<p class="muted">The nights that cannot be booked, as the calendar of {{ backend_name }} shows them now. <a href="/prices">Back to Prices</a></p>
 <div class="grid">
 <div class="panel">
   <h2>Nights</h2>
@@ -41,17 +46,18 @@
   </form>
 </div>
 <div class="panel">
-  <h2>Open blocked nights</h2>
-  {% if can_open %}
+  <h2>Block or open nights</h2>
+  {% if can_change %}
   <form class="row" method="post" action="/prices/closed/preview">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div><label for="start">From</label><input id="start" type="date" name="start" min="{{ today }}" required></div>
     <div><label for="end">To</label><input id="end" type="date" name="end" min="{{ today }}"></div>
-    <button class="plain" type="submit">Show what would open</button>
+    <div><label for="action">What</label><select id="action" name="action"><option value="block">Block</option><option value="open">Open</option></select></div>
+    <button class="plain" type="submit">Show what would change</button>
   </form>
-  <p class="muted">Only nights {{ backend_name }} calls blocked are opened. A reserved night and a night in a stay stored here stay closed. Nothing is written before you confirm.</p>
+  <p class="muted">Blocking closes the nights that can be booked now. Opening leaves a reserved night and a night in a stay closed. Nothing is written before you confirm.</p>
   {% else %}
-  <p class="flash warn">Opening blocked nights is not supported by {{ backend_name }}.</p>
+  <p class="flash warn">Blocking and opening nights is not supported by {{ backend_name }}.</p>
   {% endif %}
 </div>
 </div>
@@ -60,17 +66,18 @@
 {% else %}
 <div class="panel scroll">
   <h2>Closed in the next {{ days }} nights</h2>
-  <p class="muted">{{ blocked }} blocked night(s). A night in this list as <em>not said</em> cannot be booked, and the platform does not say why.</p>
+  <p class="muted">{{ openable }} night(s) are blocked or closed and in no stay. <em>closed</em>: the night cannot be booked, the platform does not say why, and no stay is known for it.</p>
   <table>
     <thead><tr><th>From</th><th>To</th><th class="num">Nights</th><th>Why</th><th></th></tr></thead>
     <tbody>
     {% for run in runs %}
     <tr><td>{{ run.start }}</td><td>{{ run.end }}</td><td class="num">{{ run.nights }}</td><td>{{ run.reason }}</td>
-      <td>{% if can_open and run.reason == "blocked" %}
+      <td>{% if can_change and run.reason != reserved %}
         <form method="post" action="/prices/closed/preview">
           <input type="hidden" name="csrf" value="{{ csrf }}">
           <input type="hidden" name="start" value="{{ run.start }}">
           <input type="hidden" name="end" value="{{ run.end }}">
+          <input type="hidden" name="action" value="open">
           <button class="plain" type="submit">Open…</button>
         </form>{% endif %}</td></tr>
     {% endfor %}

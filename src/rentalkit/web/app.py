@@ -71,6 +71,7 @@ from ..services import (
 from ..services import guests as guest_service
 from ..services import money as money_service
 from ..services import sync as sync_service
+from ..services import update as update_service
 from ..services.documents import Vault
 from ..store import IN_USE, MAX_REFUSALS, Store, database_in_use, not_kept
 from .auth import WEB_PASSWORD, LoginThrottle, session_secret, verify_password
@@ -511,7 +512,18 @@ def create_app(state: WebState) -> FastAPI:
             last_sync=store.get_meta(sync_service.LAST_SYNC_KEY, state.backend.name),
             last_error=last_error,
             warnings=state.config.docs_dir_warnings(),
+            version=update_service.status(store, tz=state.config.tz),
         )
+
+    @app.post("/update", dependencies=write)
+    def update_now(request: Request, store: Store = Depends(get_store)) -> Response:
+        """Ask the updater next to this container for the newest image. Nothing here
+        touches Docker: the request goes to the updater, with its token."""
+        update_service.start(store, state.open_store)
+        flash(request, "The updater was asked for the newest image. If there is one, this "
+                       "page is away for a minute while the new version starts: load it "
+                       "again then.")
+        return back("/")
 
     @app.post("/sync", dependencies=write)
     def sync_now(request: Request) -> Response:
@@ -1091,44 +1103,55 @@ def create_app(state: WebState) -> FastAPI:
             raise RentalkitError("give the last night as YYYY-MM-DD")
         return first, last
 
+    def wanted_change(action: str) -> bool:
+        """Whether a form opens nights (True) or blocks them."""
+        if action not in ("open", "block"):
+            raise RentalkitError("choose open or block")
+        return action == "open"
+
     @app.get("/prices/closed", dependencies=auth)
     def prices_closed(request: Request, days: str = "",
                       store: Store = Depends(get_store)) -> Response:
-        """The nights that cannot be booked, as the calendar shows them now. The
-        platform is only read."""
+        """The nights that cannot be booked, as the calendar shows them now. Nothing is
+        written."""
         today = state.config.today()
         span = check_days(days) if days.strip() else CHECK_DAYS
         found = availability.read(state.backend, store, today,
                                   today + timedelta(days=span - 1))
         return render(request, "prices_closed.html", runs=found, days=span, today=today,
-                      can_open=availability.supported(state.backend), plan=None,
-                      blocked=sum(run.nights for run in found
-                                  if run.reason == availability.BLOCKED))
+                      can_change=availability.supported(state.backend), plan=None,
+                      reserved=availability.RESERVED,
+                      openable=sum(run.nights for run in found
+                                   if run.reason != availability.RESERVED))
 
     @app.post("/prices/closed/preview", dependencies=write)
     def prices_closed_preview(request: Request, start: str = Form(""), end: str = Form(""),
+                              action: str = Form("open"),
                               store: Store = Depends(get_store)) -> Response:
-        """What opening a span would do. Nothing is changed."""
+        """What opening or blocking a span would do. Nothing is changed."""
         first, last = closed_span(start, end)
         plan = availability.make_plan(state.backend, store, first, last,
-                                      today=state.config.today())
+                                      today=state.config.today(),
+                                      available=wanted_change(action))
         return render(request, "prices_closed.html", runs=[], days=CHECK_DAYS,
-                      today=state.config.today(), can_open=True, plan=plan, blocked=0)
+                      today=state.config.today(), can_change=True, plan=plan, openable=0,
+                      reserved=availability.RESERVED)
 
-    @app.post("/prices/closed/open", dependencies=write)
-    def prices_closed_open(request: Request, start: str = Form(""), end: str = Form(""),
-                           confirm: str = Form(""),
-                           store: Store = Depends(get_store)) -> Response:
-        if confirm.strip() != "open":
-            flash(request, "Nothing was changed: type the word open to confirm.", "warn")
+    @app.post("/prices/closed/apply", dependencies=write)
+    def prices_closed_apply(request: Request, start: str = Form(""), end: str = Form(""),
+                            action: str = Form(""), confirm: str = Form(""),
+                            store: Store = Depends(get_store)) -> Response:
+        available = wanted_change(action)
+        if confirm.strip() != action:
+            flash(request, f"Nothing was changed: type the word {action} to confirm.", "warn")
             return back("/prices/closed")
         first, last = closed_span(start, end)
         # The calendar is read again just before the write.
         plan = availability.make_plan(state.backend, store, first, last,
-                                      today=state.config.today())
+                                      today=state.config.today(), available=available)
         if not plan.nights:
-            flash(request, "Nothing was changed: no night of this span is blocked any "
-                           "more.", "warn")
+            flash(request, f"Nothing was changed: no night of this span is left to "
+                           f"{action}.", "warn")
             return back("/prices/closed")
         done = availability.apply_plan(state.backend, store, plan)
         flash(request, availability.outcome(state.backend.name, plan, done),

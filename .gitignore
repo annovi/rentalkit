@@ -26,6 +26,8 @@ build/
 /docs/examples/exports/*.json
 /docs/examples/exports/*.txt
 *.enc
+master.key
+update.token
 .env
 config.toml
 

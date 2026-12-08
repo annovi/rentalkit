@@ -25,7 +25,8 @@ What it does:
 - **Prices from CSV**: diff against the live calendar, write on confirmation, verify, audit.
 - **Price periods**: the named periods of a price file are kept, compared with the live calendar, written again for the year after, and taken out of the calendar again.
 - **Price history**: every price that is written or read is kept with what the night cost before: the changes, numbers for each month and each period, earlier prices as a price file again.
-- **Closed nights**: the nights that cannot be booked, blocked or reserved, and opening blocked ones again, after a dry run and a typed confirmation.
+- **Closed nights**: the nights that cannot be booked, blocked or reserved; blocking nights and opening them again, after a dry run and a typed confirmation.
+- **Update button**: with the published image and a small updater next to it, *Update now* on the Overview pulls the newest version and starts it.
 - **Messages**: sync threads, inbox, reply with free text or a template.
 - **Guest documents**: every attachment guests send (typically ID photos) is saved encrypted on local disk.
 - **Guest register**: passports, ID cards and driving licences are read on your own machine and proposed as guests for you to check.
@@ -129,7 +130,8 @@ Do these in order. Every step is explained further down.
 | Once a month, when the cleaner hands in the statement | Read the picture or paste the lines, look them over, save; then read the check: a fee that differs, a stay without a line, a line without a stay | Web: *Cleaning*; `rentalkit cleaning read`, `rentalkit cleaning import` |
 | When prices change | Edit the CSV, dry run, apply | `rentalkit prices push`; Web: *Prices* |
 | Once a year | Make the price file of the next year from the saved periods, look at it, dry run, apply | `rentalkit prices periods reuse`, `rentalkit prices push`; Web: *Prices* |
-| A blocked night should be bookable again | List the closed nights, then open the blocked ones of a span | `rentalkit calendar closed`, `rentalkit calendar open --from ... --to ...`; Web: *Prices*, *Closed nights* |
+| A night should not be bookable, or a blocked one should be again | List the closed nights; block or open the nights of a span | `rentalkit calendar closed`, `rentalkit calendar block --from ... --to ...`, `rentalkit calendar open --from ... --to ...`; Web: *Prices*, *Closed nights* |
+| A new version is out (container) | Pull the newest image and start it | Web: *Overview*, *Update now* (see [Update button](#update-button)) |
 | After changing a price on the platform itself | Read the calendar, so that the change gets into the price history | `rentalkit prices history record`; Web: *Prices*, *Price history* |
 | Now and then | `rentalkit auth status`; back up the data folder and the key; purge old documents | |
 
@@ -142,7 +144,8 @@ uv sync
 
 There is no migration step. The database is upgraded in place the first time a command
 or the web interface opens it, and the stored documents stay as they are. With the
-container, see [Updating the container](#updating-the-container). After an update that
+container, see [Updating the container](#updating-the-container) and the
+[Update button](#update-button). After an update that
 brought the price history, see
 [Checking that the history is kept](#checking-that-the-history-is-kept).
 
@@ -643,53 +646,67 @@ complete history, push prices from one machine, the one that is always on. Do no
 the database file from one machine to another to merge them: the guest records in it
 are encrypted with the key of the machine that wrote them.
 
-### Closed nights
+### Closed nights: blocking and opening
 
-A night of the calendar cannot be booked for one of two reasons the platform may name:
-it is *reserved* (a stay), or it is *blocked* (closed by hand, by an imported calendar
-or by a setting of the platform). Where the platform only says that a night cannot be
-booked, it is listed as *not said*.
+A night of the calendar cannot be booked because it is *reserved* (a stay) or because
+it is *blocked* (closed by hand, by an imported calendar or by a setting of the
+platform). Hospitable says which. Hostex, Beds24 and Smoobu only say that a night
+cannot be booked: there a night that lies in a stay counts as *reserved*, and any other
+one is listed as *closed*.
 
 ```sh
 rentalkit calendar closed [--from 2027-07-01] [--to 2027-08-31] [--days 365] [--blocked]
+rentalkit calendar block --from 2027-07-03 [--to 2027-07-05]           # dry run
+rentalkit calendar block --from 2027-07-03 --to 2027-07-05 --apply     # asks for the word block
 rentalkit calendar open --from 2027-07-03 [--to 2027-07-05]            # dry run
 rentalkit calendar open --from 2027-07-03 --to 2027-07-05 --apply      # asks for the word open
 ```
 
 `calendar closed` reads the calendar (from today for 365 nights, unless told otherwise)
 and lists the closed nights as runs with the reason. `--blocked` leaves the reserved
-ones out. The platform is only read.
+ones out. Nothing is written. Where the platform gives no reason, its reservations are
+asked too, to tell the reserved nights.
 
-`calendar open` makes the blocked nights of a span bookable again. It is a write, with
-the rules of a price write:
+`calendar block` closes the nights of a span that can be booked now, and `calendar
+open` makes closed nights bookable again. Both are writes, with the rules of a price
+write:
 
-- Without `--apply` it is a dry run: it reads the calendar and lists what would be
-  opened. With `--apply` it asks for the word `open` first.
-- Only a night the platform calls blocked is opened. A reserved night is left alone,
-  and so are a night that is closed without a reason given and a blocked night that
-  lies in a stay stored here (the owner's own stay, say). Each is named in a note.
-- Only the availability is sent. The price and the minimum stay of the night stay as
+- Without `--apply` it is a dry run: it reads the calendar and lists what would
+  change. With `--apply` it asks for the word `block` or `open` first.
+- **Opening never touches a stay.** A night the platform calls reserved is left alone,
+  and so is every night that lies in a stay: the reservations are asked from the
+  platform for the plan, at that moment, so that a booking made a minute ago counts
+  although it is not stored here yet. If they cannot be asked, there is no plan and
+  nothing is opened. The nights left closed are named in a note.
+- Blocking leaves a night that is closed already as it is.
+- Only the availability is sent. The price and the minimum stay of a night stay as
   the calendar holds them, and an opened night can be booked at once at that price:
   look at it first (`rentalkit prices show --from ... --to ...`), and push a price
   before opening if it is not the one you want.
 - After the write the calendar is read again (for up to a minute where the platform
-  applies a change in the background), and an audit record `calendar.open` is stored
-  however the write ended. Nights that still show as closed are named: a night that a
-  setting of the platform closes (advance notice, days between stays, how far ahead
-  the calendar is open) or an imported calendar blocks is closed again by them, and
-  that is changed on the platform itself.
+  applies a change in the background), and an audit record `calendar.open` or
+  `calendar.block` is stored however the write ended. Nights that still show the old
+  state are named. A night that a setting of the platform closes (advance notice, days
+  between stays, how far ahead the calendar is open) or an imported calendar blocks is
+  closed again by them, and that is changed on the platform itself.
 - Nights in the past and nights further ahead than the platform takes calendar changes
   are refused in the dry run already.
 
-Opening is supported on Hospitable (`rentalkit backend info`, row `open_nights`); the
-other backends list the closed nights and refuse the opening. To close a night again,
-block it on the platform: there is no command for that here. The write follows the
-published API description and has not been run against a real account: open one night
-first and look at the calendar on the platform.
+Where it works (`rentalkit backend info`, row `set_availability`):
+
+| Backend | Blocking and opening |
+|---------|----------------------|
+| Hospitable | On the calendar of the property; only the availability of the night is sent. |
+| Hostex | On the calendar of the property (its "master calendar"), not on one listing: Hostex passes the change on to every connected channel, in the background, and says in its Host Portal, not here, when a channel did not take it. The token needs its write permission. |
+| Beds24, Smoobu | Not supported: the closed nights are listed, a block or an opening is refused. |
+
+Both follow the published API descriptions and have not been run against a real
+account: block or open one night first and look at the calendar on the platform and on
+the channel.
 
 The *Closed nights* page of the web interface (linked at the top of *Prices*) has the
-same: the list, a button *Open…* on each blocked run and a form for any span, then the
-preview and the word `open`.
+same: the list, a button *Open…* on each run that is not reserved, and a form to block
+or open any span, then the preview and the word `block` or `open`.
 
 ### Messages
 
@@ -1600,14 +1617,14 @@ FastAPI with server-rendered pages:
 
 | Page | What you do there |
 |------|-------------------|
-| Overview | Stays in house, next arrivals with their register status, unread threads, missed and waiting attachments, the nights taken in the next six weeks, last sync and why it failed when it did, *Sync now*. |
+| Overview | Stays in house, next arrivals with their register status, unread threads, missed and waiting attachments, the nights taken in the next six weeks, last sync and why it failed when it did, *Sync now*. The version that runs and, with the updater next to the container, *Update now*. |
 | Reservations | The list, filtered. Each stay has three buttons, *Messages*, *Documents* and *Guests*, with how many messages and documents are stored and how many guests are registered; the *Messages* button is marked when a guest message is unread. |
 | Messages | Inbox and threads; what became of each attachment and a button to download the ones not stored; similar past questions; *Suggest a reply*; preview, then send; a reply that is still being delivered, or that the conversation never showed. |
 | Guests | Per month: booked, registered, to review. Per reservation: check, edit, add, upload a document, read again. |
 | Exports | Install a profile bundle, fill in the values that are yours; each profile has its own form with the month or the day filled in; check what would be left out, download. |
 | Knowledge | Search past questions; the most frequent ones. |
 | Report | The monthly report. |
-| Prices | Upload a CSV, see how it was read and the diff, type the confirmation. The saved periods: name them, remove them from the calendar (preview, then the confirmation), forget them; take over the periods of a file; the file for another span as a download; what the calendar holds, and its other prices saved as periods. *Price history*: what each month and each saved period costs now and cost at first, the changes, *Record the calendar now*, the prices of an earlier day as a price file, every version as CSV. *Closed nights*: the nights that cannot be booked with the reason, and opening blocked ones (preview, then the confirmation). |
+| Prices | Upload a CSV, see how it was read and the diff, type the confirmation. The saved periods: name them, remove them from the calendar (preview, then the confirmation), forget them; take over the periods of a file; the file for another span as a download; what the calendar holds, and its other prices saved as periods. *Price history*: what each month and each saved period costs now and cost at first, the changes, *Record the calendar now*, the prices of an earlier day as a price file, every version as CSV. *Closed nights*: the nights that cannot be booked with the reason; blocking nights and opening them again (preview, then the confirmation). |
 | Documents | The stored documents; view one; the attachments that could not be downloaded, with the reason, *Try all of them again* and *Dealt with*; *Fetch the pictures of earlier stays*. |
 | Ledger | One year or one month: the stays with guests registered and booked, documents, payout, cleaning cost and what is left, a total for each month, the totals of the period; *Download CSV*; *Read the money of N stays* for the stays without money lines. |
 | Invoices | Export. |
@@ -1755,39 +1772,97 @@ The container runs as a non-root user with a read-only filesystem and no capabil
 
 #### Updating the container
 
-An update replaces the program only. `data/` and `master.key` are not touched: the
-config, the database, the documents and the credentials stay as they are, and the
+An update replaces the program only. The data folder and `master.key` are not touched:
+the config, the database, the documents and the credentials stay as they are, and the
 database is upgraded in place when the new container first opens it. Which commands
 depends on where the image comes from.
 
-Built on the host from a copy of the repository (the `docker-compose.yml` of this
-folder as it is):
+Built on the host from a copy of the repository (`docker-compose.yml` of this folder):
 
 ```sh
 git pull
 cd deploy/nas
+export RENTALKIT_REVISION=$(git rev-parse HEAD)      # shown on the Overview as the version
 docker compose up -d --build
 ```
 
 Pulled as a published image (`.github/workflows/docker-image.yml` builds one for
-`linux/amd64` on every push to `main` and pushes it to the GitHub Container Registry;
-the service then has an `image: ghcr.io/<owner>/rentalkit:latest` line in place of
-`build:` and `image: rentalkit:local`):
-
-```sh
-docker compose pull
-docker compose up -d
-```
+`linux/amd64` on every push to `main` and pushes it to the GitHub Container Registry):
+by hand it is `docker compose pull` and `docker compose up -d`, or the same in a
+container manager (QNAP Container Station, Portainer) by recreating the container with
+the image pulled again. With the updater of the next section it is one button.
 
 Wait for the *Publish RentalKit image* run of the commit to finish under *Actions* on
-GitHub before pulling, or the image is still the one before. If the package is private,
-`docker login ghcr.io` comes first. In a container manager with a web interface (QNAP
-Container Station, Portainer) the same is done by recreating the container with the
-image pulled again, with the same `data` folder and the same key mounted.
+GitHub before updating, or the image is still the one before. If the package is
+private, `docker login ghcr.io` comes first.
 
-To see that the new version runs: `docker compose logs --tail 20` shows a start without
-errors, and a page that came with the update opens, for example
-`http://<host>:8765/prices/history`.
+To see that the new version runs: the *Overview* shows the version (the first seven
+characters of the commit), and a page that came with the update opens.
+
+#### Update button
+
+A container cannot replace itself, so the button needs a second, small container next
+to rentalkit: an updater ([Watchtower](https://github.com/nicholas-fedor/watchtower),
+the maintained fork) that pulls the image and starts rentalkit again from it.
+`deploy/nas/docker-compose.image.yml` runs both. It is set up once, by hand; after that
+an update is *Overview*, *Update now*.
+
+**Once, by hand** (over SSH on the host):
+
+1. Find what the running container uses, so that the new one gets the same:
+
+   ```sh
+   docker inspect rentalkit --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}'
+   ```
+
+   The line that ends in `/data` is the data folder; the one that ends in
+   `rentalkit_master_key` is the key file.
+2. In the folder that holds them (or anywhere, with the paths given in step 4), put
+   `docker-compose.image.yml` from `deploy/nas/` of this repository.
+3. Make the token the button and the updater share. It is a file, like the key:
+
+   ```sh
+   openssl rand -hex 32 > update.token && chmod 600 update.token
+   ```
+
+4. Stop the old container and start the two new ones. The old container is removed,
+   not its data: that is in the folder.
+
+   ```sh
+   docker rm -f rentalkit
+   export PUID=$(id -u) PGID=$(id -g)       # the owner of the data folder and the two files
+   # only where they are not ./data, ./master.key and ./update.token of this folder:
+   # export RENTALKIT_DATA=/path/to/data RENTALKIT_MASTER_KEY_PATH=/path/to/master.key
+   docker compose -f docker-compose.image.yml pull
+   docker compose -f docker-compose.image.yml up -d
+   ```
+
+5. Open `http://<host>:8765`: the *Overview* shows *Version* and the button *Update
+   now*. Press it once: it should say "this is the newest image".
+
+**From then on:** push to `main`, wait for the image to be published, press *Update
+now*. The updater pulls the image; if it is newer, rentalkit is stopped and started
+from it, so the page is away for about a minute. Load it again: it says "Updated on
+...: from `abc1234` to `def5678`". If there was nothing newer it says so. Nothing is
+updated unless the button is pressed.
+
+What to know about it:
+
+- The updater has the Docker socket, which is full control over Docker on the host.
+  rentalkit does not get it: it only sends "update now" with the token to the updater,
+  inside the network of the two containers. The updater publishes no port, and it
+  looks at no other container than rentalkit (the label on the service).
+- To have the updater look by itself as well, once a day, take the `#` away from
+  `WATCHTOWER_HTTP_API_PERIODIC_POLLS` in the compose file and run `up -d` again. Then
+  every push to `main` reaches the host without anybody looking at it first.
+- The updater is not updated by the button. Now and then:
+  `docker compose -f docker-compose.image.yml pull updater` and `up -d`.
+- If the button says that the update did not work, the reason is in the line under it
+  (the token was refused, the updater could not be reached) and in
+  `docker logs rentalkit-updater`. Updating by hand always works:
+  `docker compose -f docker-compose.image.yml pull` and `up -d`.
+- With the image built on the host there is nothing to pull, so there is no button:
+  the Overview shows the version and says that updating from there is not set up.
 
 ### macOS (launchd) or cron
 
@@ -1833,8 +1908,8 @@ info` prints the live version with notes.
 | Write prices | Yes | Yes (in the currency's smallest unit; applied in the background and checked for up to a minute; up to 1,095 days ahead) | Yes (whole amounts; to that one listing; applied in the background and checked for up to a minute; up to 1,095 days ahead) | Yes |
 | Write min stay | Yes | Yes (with the price) | Yes (as the minimum stay for an arrival on that day, in a second request) | Yes |
 | Base price and default min stay | No | Yes in the API description (the nightly and the weekend rate, published as beta; the default minimum stay by weekday, and which channels have one of their own); **not live-verified** | No | No |
-| Closed nights, with the reason | Yes (closed or not; no reason) | Yes (reserved or blocked) | Yes (closed or not; no reason) | Yes (closed or not; no reason) |
-| Open blocked nights | No | Yes in the API description (only the availability is sent); **not live-verified** | No | No |
+| Closed nights, with the reason | Yes (closed or not; reserved where a stay holds the night) | Yes (reserved or blocked) | Yes (of the property; closed or not; reserved where a stay holds the night) | Yes (closed or not; reserved where a stay holds the night) |
+| Block and open nights | No | Yes in the API description (only the availability is sent); **not live-verified** | Yes in the API reference (on the calendar of the property, passed on to every channel in the background); **not live-verified** | No |
 | Read messages | Yes | Yes (a conversation at most twice a minute; a third reading within the minute is not sent) | Yes (a conversation belongs to a guest, not to a stay) | Yes |
 | Send text message | Yes (OTA bookings only) | Yes (two a minute per reservation; delivered in the background) | Yes (nothing says whether the channel delivered it) | Yes |
 | Mark message read | Yes | No (kept locally) | No (kept locally) | No (kept locally) |
@@ -1944,7 +2019,8 @@ src/rentalkit/
   services/         reservations, reports, prices, messages, documents, invoices, sync,
                     periods (price periods for another year), saved_periods (against the
                     calendar), price_history (what every night cost before),
-                    availability (closed nights, opening blocked ones),
+                    availability (closed nights, blocking and opening),
+                    update (the button that asks the updater for the newest image),
                     diagnose (attachment check), idscan (document reader),
                     guests (register), exports (profiles), ledger (one row per stay),
                     knowledge (past answers), assistant + assistant_local + assistant_claude,

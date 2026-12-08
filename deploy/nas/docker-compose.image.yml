@@ -1,0 +1,62 @@
+# rentalkit on a NAS from the published image, with an updater next to it: the button
+# "Update now" on the Overview pulls the newest image and starts it. See the README,
+# "Update button".
+#
+# In this folder: data/ (config.toml and everything rentalkit stores), master.key and
+# update.token. Then:  docker compose -f docker-compose.image.yml up -d
+services:
+  rentalkit:
+    image: "${RENTALKIT_IMAGE:-ghcr.io/annovi/rentalkit:latest}"
+    container_name: rentalkit
+    restart: unless-stopped
+    # The user that owns the data folder and can read master.key and update.token.
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      # LAN / Tailscale only. Never forward this port on the router.
+      - "${RENTALKIT_BIND:-0.0.0.0}:8765:8765"
+    environment:
+      # Where "Update now" asks. The updater is reached inside this compose network
+      # only: it publishes no port.
+      RENTALKIT_UPDATE_URL: "http://updater:8080/v1/update"
+      RENTALKIT_UPDATE_TOKEN_FILE: /run/secrets/rentalkit_update_token
+    volumes:
+      - "${RENTALKIT_DATA:-./data}:/data"
+    secrets:
+      - rentalkit_master_key
+      - rentalkit_update_token
+    labels:
+      # The only container the updater looks at.
+      com.centurylinklabs.watchtower.enable: "true"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  # Pulls the image of rentalkit and starts the container again from it, when asked.
+  # It needs the Docker socket for that, which is full control over Docker on this
+  # host: rentalkit itself does not get it.
+  updater:
+    image: nickfedor/watchtower:latest
+    container_name: rentalkit-updater
+    restart: unless-stopped
+    environment:
+      # Only on request: with the HTTP API on, it does not look for updates by itself.
+      WATCHTOWER_HTTP_API_ENDPOINTS: update
+      WATCHTOWER_HTTP_API_TOKEN: /run/secrets/rentalkit_update_token
+      WATCHTOWER_LABEL_ENABLE: "true"
+      WATCHTOWER_CLEANUP: "true"  # remove the image that was replaced
+      # To have it look by itself as well, once a day, take the "#" away:
+      # WATCHTOWER_HTTP_API_PERIODIC_POLLS: "true"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    secrets:
+      - rentalkit_update_token
+
+secrets:
+  rentalkit_master_key:
+    file: "${RENTALKIT_MASTER_KEY_PATH:-./master.key}"
+  rentalkit_update_token:
+    file: "${RENTALKIT_UPDATE_TOKEN_PATH:-./update.token}"

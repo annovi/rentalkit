@@ -37,13 +37,15 @@ FIRST, LAST = day("2027-07-01"), day("2027-07-20")
 
 
 class Opening(FakeBackend):
-    """A platform whose blocked nights can be opened."""
+    """A platform on which nights can be blocked and opened, and which says why a night
+    is closed."""
 
     def __init__(self, **caps) -> None:
         super().__init__(**caps)
-        self.opened: list[list[date]] = []
+        self.changes: list[tuple[list[date], bool]] = []
         self.refuse: BackendError | None = None
         self.stays_closed: set[date] = set()  # closed again by a setting of the platform
+        self.listings = 0  # how often the stays were asked
 
     def close(self, first: str, last: str, reason: str | None) -> None:
         for night in self.calendar.values():
@@ -51,14 +53,22 @@ class Opening(FakeBackend):
                 self.calendar[night.day] = night.model_copy(
                     update={"available": False, "reason": reason})
 
-    def open_nights(self, days: list[date]) -> None:
-        self.opened.append(list(days))
+    def list_reservations(self, start, end, *, modified_since=None):
+        self.listings += 1
+        return super().list_reservations(start, end, modified_since=modified_since)
+
+    def get_availability(self, start: date, end: date) -> list[CalendarDay]:
+        return self.get_calendar(start, end)
+
+    def set_availability(self, days: list[date], available: bool) -> None:
+        self.changes.append((list(days), available))
         if self.refuse is not None:
             raise self.refuse
         for night in days:
-            if night not in self.stays_closed:
-                self.calendar[night] = self.calendar[night].model_copy(
-                    update={"available": True, "reason": None})
+            if available and night in self.stays_closed:
+                continue
+            self.calendar[night] = self.calendar[night].model_copy(
+                update={"available": available, "reason": None if available else "blocked"})
 
 
 def platform(kind: type[FakeBackend] = Opening, name: str = "fake") -> FakeBackend:
@@ -74,7 +84,7 @@ def platform(kind: type[FakeBackend] = Opening, name: str = "fake") -> FakeBacke
 
 
 def spans(found) -> list[str]:
-    return [f"{run} {run.reason}" for run in found]
+    return [f"{run} {run.reason}".strip() for run in found]
 
 
 # -------------------------------------------------------------------------- service
@@ -85,7 +95,7 @@ def test_the_closed_nights_are_listed_by_reason() -> None:
     found = availability.read(platform(), store, FIRST, LAST)
     assert spans(found) == [
         "2027-07-03..2027-07-05 blocked", "2027-07-08..2027-07-10 reserved",
-        "2027-07-12 not said", "2027-07-15..2027-07-16 blocked"]
+        "2027-07-12 closed", "2027-07-15..2027-07-16 blocked"]
     assert [run.nights for run in found] == [3, 3, 1, 2]
     # A reading of the calendar: its prices are kept in the history.
     assert len(store.price_history("fake")) == 20
@@ -93,37 +103,62 @@ def test_the_closed_nights_are_listed_by_reason() -> None:
         availability.read(platform(), store, LAST, FIRST)
 
 
-def test_only_blocked_nights_are_planned() -> None:
+def test_a_platform_that_gives_no_reason_is_read_with_its_stays() -> None:
+    """A closed night in a stay is reserved; the stays are asked from the platform."""
+    store = Store(":memory:")
+    backend = Opening()
+    backend.set_calendar(FIRST, LAST, "100")
+    backend.close("2027-07-03", "2027-07-08", None)
+    backend.reservations = [
+        make_reservation("1", arrival=day("2027-07-05"), departure=day("2027-07-07")),
+        make_reservation("2", "HMSYNTH002", arrival=day("2027-07-08"),
+                         departure=day("2027-07-09"), status=ReservationStatus.cancelled)]
+    assert spans(availability.read(backend, store, FIRST, LAST)) == [
+        "2027-07-03..2027-07-04 closed", "2027-07-05..2027-07-06 reserved",
+        "2027-07-07..2027-07-08 closed"]
+    plan = availability.make_plan(backend, store, FIRST, LAST, today=TODAY)
+    # The stay is not stored here: it was listed by the platform for the plan.
+    assert store.reservations() == [] and backend.listings == 2
+    assert spans(plan.to_change) == ["2027-07-03..2027-07-04", "2027-07-07..2027-07-08"]
+    assert plan.reserved == (day("2027-07-05"), day("2027-07-06"))
+    done = availability.apply_plan(backend, store, plan, sleep=lambda _: None)
+    assert done.verified and backend.calendar[day("2027-07-05")].available is False
+
+
+def test_only_nights_in_no_stay_are_planned_for_opening() -> None:
     store = Store(":memory:")
     backend = platform()
     plan = availability.make_plan(backend, store, FIRST, LAST, today=TODAY)
-    assert spans(plan.to_open) == ["2027-07-03..2027-07-05 blocked",
-                                   "2027-07-15..2027-07-16 blocked"]
-    assert len(plan.reserved) == 3 and plan.unsaid == (day("2027-07-12"),)
-    assert plan.open_already == 11 and plan.unknown == 0
-    notes = " ".join(plan.notes)
-    assert "3 night(s) are reserved, and stay closed (2027-07-08..2027-07-10)" in notes
-    assert "1 night(s) are closed without a reason given" in notes
-    assert backend.opened == [] and store.audit_log() == []
+    assert plan.available and plan.verb == "open"
+    assert spans(plan.to_change) == ["2027-07-03..2027-07-05", "2027-07-12",
+                                     "2027-07-15..2027-07-16"]
+    assert len(plan.reserved) == 3 and plan.already == 11 and plan.unknown == 0
+    assert plan.notes == ["3 night(s) are reserved, and stay closed (2027-07-08..2027-07-10)."]
+    assert backend.changes == [] and store.audit_log() == []
 
 
-def test_a_blocked_night_in_a_stored_stay_is_left_alone() -> None:
+def test_a_blocked_night_in_a_stay_is_left_alone() -> None:
     store = Store(":memory:")
     store.upsert_reservations([
         make_reservation("1", arrival=day("2027-07-04"), departure=day("2027-07-06"),
                          status=ReservationStatus.blocked),
         make_reservation("2", "HMSYNTH002", arrival=day("2027-07-15"),
                          departure=day("2027-07-17"), status=ReservationStatus.cancelled)])
-    plan = availability.make_plan(platform(), store, FIRST, LAST, today=TODAY)
-    # The stay holds the nights of the 4th and the 5th; the cancelled one holds none.
-    assert spans(plan.to_open) == ["2027-07-03 blocked", "2027-07-15..2027-07-16 blocked"]
+    backend = platform()
+    # A booking the platform knows and this store does not yet.
+    backend.reservations = [make_reservation("3", "HMSYNTH003", arrival=day("2027-07-12"),
+                                             departure=day("2027-07-13"))]
+    plan = availability.make_plan(backend, store, FIRST, LAST, today=TODAY)
+    # The stored stay holds the 4th and the 5th; the cancelled one holds no night.
+    assert spans(plan.to_change) == ["2027-07-03", "2027-07-15..2027-07-16"]
     assert plan.in_a_stay == (day("2027-07-04"), day("2027-07-05"))
-    assert "in a stay stored here" in " ".join(plan.notes)
+    assert day("2027-07-12") in plan.reserved
+    assert "blocked on the calendar but lie in a stay" in " ".join(plan.notes)
 
 
-def test_what_cannot_be_opened_is_refused_in_the_plan() -> None:
+def test_what_cannot_be_changed_is_refused_in_the_plan() -> None:
     store = Store(":memory:")
-    with pytest.raises(NotSupportedError, match="opening blocked nights"):
+    with pytest.raises(NotSupportedError, match="blocking and opening nights"):
         availability.make_plan(platform(FakeBackend), store, FIRST, LAST, today=TODAY)
     with pytest.raises(RentalkitError, match="in the past"):
         availability.make_plan(platform(), store, day("2026-12-01"), LAST, today=TODAY)
@@ -132,10 +167,15 @@ def test_what_cannot_be_opened_is_refused_in_the_plan() -> None:
     limited = Opening(price_horizon_days=100)
     with pytest.raises(RentalkitError, match="up to 100 days ahead"):
         availability.make_plan(limited, store, FIRST, LAST, today=TODAY)
-    nothing = availability.make_plan(platform(), store, day("2027-07-08"), day("2027-07-12"),
+    nothing = availability.make_plan(platform(), store, day("2027-07-08"), day("2027-07-10"),
                                      today=TODAY)
-    with pytest.raises(RentalkitError, match="no blocked night"):
+    with pytest.raises(RentalkitError, match="no night to open"):
         availability.apply_plan(platform(), store, nothing)
+    # The stays cannot be asked: no plan, so nothing can be opened by mistake.
+    broken = platform()
+    broken.list_reservations = lambda *a, **k: (_ for _ in ()).throw(BackendError("HTTP 502"))
+    with pytest.raises(BackendError, match="HTTP 502"):
+        availability.make_plan(broken, store, FIRST, LAST, today=TODAY)
 
 
 def test_opening_writes_checks_and_records() -> None:
@@ -143,20 +183,43 @@ def test_opening_writes_checks_and_records() -> None:
     backend = platform()
     plan = availability.make_plan(backend, store, FIRST, day("2027-07-06"), today=TODAY)
     done = availability.apply_plan(backend, store, plan, sleep=lambda _: None)
-    assert backend.opened == [[day("2027-07-03"), day("2027-07-04"), day("2027-07-05")]]
-    assert done.verified and done.still_closed == [] and done.problem is None
+    assert backend.changes == [
+        ([day("2027-07-03"), day("2027-07-04"), day("2027-07-05")], True)]
+    assert done.verified and done.unchanged == [] and done.problem is None
     record = store.audit_log()[0]
     assert record["action"] == "calendar.open" and record["id"] == done.audit_id
     assert record["detail"] == {
-        "nights": [["2027-07-03", "2027-07-05", "blocked"]], "count": 3,
-        "write_error": None, "read_error": None, "verified": True, "still_closed": []}
+        "nights": [["2027-07-03", "2027-07-05"]], "count": 3, "available": True,
+        "write_error": None, "read_error": None, "verified": True, "unchanged": []}
     assert "3 night(s) opened on fake and checked" in availability.outcome("fake", plan, done)
     # The price and the minimum stay of the nights are as they were, the rest is untouched.
     assert backend.calendar[day("2027-07-04")] == CalendarDay(
         day=day("2027-07-04"), price=Decimal("100"), min_stay=2, available=True)
     assert spans(availability.read(backend, store, FIRST, LAST)) == [
-        "2027-07-08..2027-07-10 reserved", "2027-07-12 not said",
+        "2027-07-08..2027-07-10 reserved", "2027-07-12 closed",
         "2027-07-15..2027-07-16 blocked"]
+
+
+def test_blocking_closes_only_the_nights_that_are_open() -> None:
+    store = Store(":memory:")
+    backend = platform()
+    plan = availability.make_plan(backend, store, FIRST, day("2027-07-09"), today=TODAY,
+                                  available=False)
+    assert not plan.available and plan.verb == "block" and plan.notes == []
+    assert spans(plan.to_change) == ["2027-07-01..2027-07-02", "2027-07-06..2027-07-07"]
+    assert plan.already == 5 and backend.listings == 0
+    done = availability.apply_plan(backend, store, plan, sleep=lambda _: None)
+    assert done.verified and backend.changes[0][1] is False
+    record = store.audit_log()[0]
+    assert record["action"] == "calendar.block" and record["detail"]["available"] is False
+    assert "4 night(s) blocked on fake and checked" in availability.outcome("fake", plan, done)
+    assert spans(availability.read(backend, store, FIRST, day("2027-07-09"))) == [
+        "2027-07-01..2027-07-07 blocked", "2027-07-08..2027-07-09 reserved"]
+    assert backend.calendar[day("2027-07-01")].price == Decimal("100")
+    # And they open again.
+    back = availability.make_plan(backend, store, FIRST, day("2027-07-02"), today=TODAY)
+    assert availability.apply_plan(backend, store, back, sleep=lambda _: None).verified
+    assert backend.calendar[day("2027-07-01")].available is True
 
 
 def test_a_night_the_platform_closes_again_is_named() -> None:
@@ -168,13 +231,12 @@ def test_a_night_the_platform_closes_again_is_named() -> None:
     plan = availability.make_plan(backend, store, FIRST, LAST, today=TODAY)
     pauses: list[float] = []
     done = availability.apply_plan(backend, store, plan, sleep=pauses.append)
-    assert not done.verified and spans(done.still_closed) == ["2027-07-05 blocked"]
+    assert not done.verified and spans(done.unchanged) == ["2027-07-05"]
     assert sum(pauses) == 10 == done.waited
     said = availability.outcome("fake", plan, done)
     assert "1 still show as closed after 10 s (2027-07-05)" in said and "a setting" in said
     detail = store.audit_log()[0]["detail"]
-    assert detail["verified"] is False
-    assert detail["still_closed"] == [["2027-07-05", "2027-07-05", "blocked"]]
+    assert detail["verified"] is False and detail["unchanged"] == [["2027-07-05", "2027-07-05"]]
 
 
 def test_a_refused_write_is_recorded_and_raised() -> None:
@@ -186,7 +248,7 @@ def test_a_refused_write_is_recorded_and_raised() -> None:
         availability.apply_plan(backend, store, plan, sleep=lambda _: None)
     detail = store.audit_log()[0]["detail"]
     assert detail["write_error"] == "fake answered HTTP 422" and detail["verified"] is False
-    assert len(detail["still_closed"]) == 2
+    assert len(detail["unchanged"]) == 3
 
 
 # --------------------------------------------------------------------- command line
@@ -223,14 +285,14 @@ def test_the_command_lists_the_closed_nights(env) -> None:
     said = flat(result.output)
     assert "Closed nights on beds24, 2026-12-03 to 2027-12-02" in said
     assert "2027-07-03 2027-07-05 3 blocked" in said
-    assert "2027-07-08 2027-07-10 3 reserved" in said and "2027-07-12 2027-07-12 1 not said" in said
-    assert "5 blocked nights. To open some of them" in said
+    assert "2027-07-08 2027-07-10 3 reserved" in said and "2027-07-12 2027-07-12 1 closed" in said
+    assert "6 nights that can be opened. To open some of them" in said
     only = flat(run("calendar", "closed", "--blocked", "--from", "2027-07-01",
                     "--to", "2027-07-10").output)
     assert "blocked" in only and "reserved" not in only and "2027-07-15" not in only
     assert "No closed night on beds24 from 2027-07-18 to 2027-07-18" in flat(
         run("calendar", "closed", "--from", "2027-07-18", "--days", "1").output)
-    assert env.opened == []
+    assert env.changes == []
 
 
 def test_the_command_opens_only_after_the_word(env) -> None:
@@ -238,28 +300,48 @@ def test_the_command_opens_only_after_the_word(env) -> None:
     assert dry.exit_code == 0, dry.output
     said = flat(dry.output)
     assert "2027-07-03 2027-07-05 3" in said and "3 night(s) are reserved, and stay closed" in said
-    assert "Dry run: nothing was changed" in said and env.opened == []
+    assert "Dry run: nothing was changed" in said and env.changes == []
     cancelled = run("calendar", "open", "--from", "2027-07-01", "--to", "2027-07-10",
                     "--apply", input="yes\n")
-    assert cancelled.exit_code == 1 and "Cancelled" in cancelled.output and env.opened == []
+    assert cancelled.exit_code == 1 and "Cancelled" in cancelled.output and env.changes == []
     done = run("calendar", "open", "--from", "2027-07-01", "--to", "2027-07-10",
                "--apply", input="open\n")
     assert done.exit_code == 0, done.output
     assert "3 night(s) opened on beds24 and checked" in flat(done.output)
-    assert len(env.opened) == 1 and len(env.opened[0]) == 3
+    assert len(env.changes) == 1 and len(env.changes[0][0]) == 3
     again = run("calendar", "open", "--from", "2027-07-03")
     assert again.exit_code == 0
-    assert "No blocked night to open from 2027-07-03 to 2027-07-03: 1 night can be booked" in flat(
+    assert "No night to open from 2027-07-03 to 2027-07-03: 1 night can be booked" in flat(
         again.output)
+
+
+def test_the_command_blocks_only_after_the_word(env) -> None:
+    dry = run("calendar", "block", "--from", "2027-07-01", "--to", "2027-07-04")
+    assert dry.exit_code == 0, dry.output
+    said = flat(dry.output)
+    assert "Nights to block on beds24" in said and "2027-07-01 2027-07-02 2" in said
+    assert "Dry run: nothing was changed. Re-run with --apply to block" in said
+    assert env.changes == []
+    wrong = run("calendar", "block", "--from", "2027-07-01", "--to", "2027-07-04",
+                "--apply", input="open\n")
+    assert wrong.exit_code == 1 and env.changes == []
+    done = run("calendar", "block", "--from", "2027-07-01", "--to", "2027-07-04",
+               "--apply", input="block\n")
+    assert done.exit_code == 0, done.output
+    assert "2 night(s) blocked on beds24 and checked" in flat(done.output)
+    assert env.changes == [([day("2027-07-01"), day("2027-07-02")], False)]
+    again = flat(run("calendar", "block", "--from", "2027-07-01").output)
+    assert "No night to block from 2027-07-01 to 2027-07-01: 1 night cannot be booked" in again
 
 
 def test_the_command_says_what_the_platform_cannot_do(env, monkeypatch) -> None:
     plain = platform(FakeBackend, name="beds24")
     monkeypatch.setattr(cli, "build_backend", lambda config, secrets, name=None: plain)
-    result = run("calendar", "open", "--from", "2027-07-03")
-    assert result.exit_code == 1
-    assert "opening blocked nights: not supported by beds24" in flat(result.output)
-    assert "open_nights no" in flat(run("backend", "info").output)
+    for command in ("open", "block"):
+        result = run("calendar", command, "--from", "2027-07-03")
+        assert result.exit_code == 1
+        assert "blocking and opening nights: not supported by beds24" in flat(result.output)
+    assert "set_availability no" in flat(run("backend", "info").output)
 
 
 # ------------------------------------------------------------------------------ page
@@ -308,46 +390,69 @@ def page(tmp_path, monkeypatch) -> Page:
 def test_the_page_lists_the_closed_nights(page) -> None:
     assert 'href="/prices/closed"' in page.client.get("/prices").text
     said = page.shown("/prices/closed")
-    assert "5 blocked night(s)" in said
+    assert "6 night(s) are blocked or closed and in no stay" in said
     assert "2027-07-03 2027-07-05 3 blocked Open…" in said
     assert "2027-07-08 2027-07-10 3 reserved 2027-07-12" in said  # no button for these
+    assert "2027-07-12 2027-07-12 1 closed Open…" in said
     assert "No closed night in the next 30 nights" in page.shown("/prices/closed?days=30")
     assert page.client.get("/prices/closed?days=0").status_code == 400
-    assert page.state.backend.opened == []
+    assert page.state.backend.changes == []
 
 
 def test_the_page_opens_after_a_preview_and_the_word(page) -> None:
     backend = page.state.backend
-    span = {"start": "2027-07-01", "end": "2027-07-10"}
+    span = {"start": "2027-07-01", "end": "2027-07-10", "action": "open"}
     assert page.client.post("/prices/closed/preview", data=span).status_code == 403
     preview = page.client.post("/prices/closed/preview", data={"csrf": page.csrf, **span})
     said = page.said(preview)
-    assert "nothing has been changed yet" in said
-    assert "3 blocked night(s) would be opened on fake" in said
-    assert "3 night(s) are reserved, and stay closed" in said and backend.opened == []
-    unsure = page.client.post("/prices/closed/open",
+    assert "Open nights: nothing has been changed yet" in said
+    assert "3 night(s) would be opened on fake" in said
+    assert "3 night(s) are reserved, and stay closed" in said and backend.changes == []
+    unsure = page.client.post("/prices/closed/apply",
                               data={"csrf": page.csrf, "confirm": "yes", **span})
-    assert unsure.status_code == 303 and backend.opened == []
+    assert unsure.status_code == 303 and backend.changes == []
     assert "type the word open" in page.shown("/prices/closed")
-    assert page.client.post("/prices/closed/open",
+    assert page.client.post("/prices/closed/apply",
                             data={"confirm": "open", **span}).status_code == 403
-    done = page.client.post("/prices/closed/open",
+    done = page.client.post("/prices/closed/apply",
                             data={"csrf": page.csrf, "confirm": "open", **span})
     assert done.status_code == 303 and done.headers["location"] == "/prices/closed"
     said = page.shown("/prices/closed")
     assert "3 night(s) opened on fake and checked" in said and "2027-07-03" not in said
-    assert len(backend.opened) == 1
+    assert len(backend.changes) == 1
     assert page.store.audit_log()[0]["action"] == "calendar.open"
     # A second time there is nothing left to open.
-    page.client.post("/prices/closed/open", data={"csrf": page.csrf, "confirm": "open", **span})
-    assert "no night of this span is blocked any more" in page.shown("/prices/closed")
-    assert len(backend.opened) == 1
+    page.client.post("/prices/closed/apply", data={"csrf": page.csrf, "confirm": "open", **span})
+    assert "no night of this span is left to open" in page.shown("/prices/closed")
+    assert len(backend.changes) == 1
 
 
-def test_the_page_without_a_way_to_open(page) -> None:
+def test_the_page_blocks_after_a_preview_and_the_word(page) -> None:
+    backend = page.state.backend
+    span = {"start": "2027-07-01", "end": "2027-07-04", "action": "block"}
+    said = page.said(page.client.post("/prices/closed/preview",
+                                      data={"csrf": page.csrf, **span}))
+    assert "Block nights: nothing has been changed yet" in said
+    assert "2 night(s) would be blocked on fake" in said and backend.changes == []
+    # The word of the other action does not do it.
+    page.client.post("/prices/closed/apply", data={"csrf": page.csrf, "confirm": "open", **span})
+    assert backend.changes == [] and "type the word block" in page.shown("/prices/closed")
+    done = page.client.post("/prices/closed/apply",
+                            data={"csrf": page.csrf, "confirm": "block", **span})
+    assert done.status_code == 303
+    said = page.shown("/prices/closed")
+    assert "2 night(s) blocked on fake and checked" in said
+    assert "2027-07-01 2027-07-05 5 blocked" in said
+    assert page.store.audit_log()[0]["action"] == "calendar.block"
+    odd = page.client.post("/prices/closed/preview",
+                           data={"csrf": page.csrf, "start": "2027-07-01", "action": "wipe"})
+    assert odd.status_code == 400
+
+
+def test_the_page_without_a_way_to_change(page) -> None:
     page.state.backend = platform(FakeBackend)
     said = page.shown("/prices/closed")
-    assert "Opening blocked nights is not supported by fake" in said
+    assert "Blocking and opening nights is not supported by fake" in said
     refused = page.client.post("/prices/closed/preview",
                                data={"csrf": page.csrf, "start": "2027-07-03"})
     assert refused.status_code == 501

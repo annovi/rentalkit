@@ -25,6 +25,7 @@ jobs:
       - name: Build the QNAP image
         run: |
           docker build --platform linux/amd64 \
+            --build-arg "RENTALKIT_REVISION=$GITHUB_SHA" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --tag ghcr.io/annovi/rentalkit:latest .
 
