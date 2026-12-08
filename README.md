@@ -648,6 +648,23 @@ are encrypted with the key of the machine that wrote them.
 
 ### Closed nights: blocking and opening
 
+In short:
+
+- **List** the closed nights: `rentalkit calendar closed`.
+- **Block** nights: `rentalkit calendar block --from 2027-07-03 --to 2027-07-05` is a
+  dry run; add `--apply` and type `block` to write.
+- **Open** nights: `rentalkit calendar open --from ... --to ...` works the same way,
+  with the word `open`.
+- **Web:** *Prices*, *Closed nights* has the list and a form to block or open any span.
+- On Hostex the block is written to the calendar of the property, and Hostex passes it
+  on to Airbnb and every other connected channel. The Hostex token needs its write
+  permission switched on.
+- Opening never touches a reserved night: the reservations are read from the platform
+  first.
+- Try one night first and look at it on the platform and on the channel.
+
+The rest of this section says the same in full.
+
 A night of the calendar cannot be booked because it is *reserved* (a stay) or because
 it is *blocked* (closed by hand, by an imported calendar or by a setting of the
 platform). Hospitable says which. Hostex, Beds24 and Smoobu only say that a night
@@ -1807,7 +1824,22 @@ the maintained fork) that pulls the image and starts rentalkit again from it.
 `deploy/nas/docker-compose.image.yml` runs both. It is set up once, by hand; after that
 an update is *Overview*, *Update now*.
 
-**Once, by hand** (over SSH on the host):
+In short, over SSH on the host, in the folder that holds the `data` folder and
+`master.key`:
+
+```sh
+# first copy docker-compose.image.yml from deploy/nas/ of this repository into this folder
+openssl rand -hex 32 > update.token && chmod 600 update.token   # the token the button and the updater share
+docker rm -f rentalkit                                          # the old container; the data stays in the folder
+export PUID=$(id -u) PGID=$(id -g)
+docker compose -f docker-compose.image.yml pull
+docker compose -f docker-compose.image.yml up -d
+```
+
+Then the *Overview* shows the running version and the button *Update now*. Press it
+once: it should say "this is the newest image".
+
+**The same, step by step:**
 
 1. Find what the running container uses, so that the new one gets the same:
 
