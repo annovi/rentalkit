@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Calendar · rentalkit{% endblock %}
+{% block content %}
+{% set last = view.months[-1].first %}
+<h1>Calendar <span class="muted">· {{ first.strftime("%B %Y") }}{% if count > 1 %} to {{ last.strftime("%B %Y") }}{% endif %}</span></h1>
+{% if view.problem %}<p class="flash warn">The calendar of {{ backend_name }} could not be read: {{ view.problem }} The reserved nights come from the stays stored here; whether the other nights are open or blocked is not known.</p>{% endif %}
+<div class="panel">
+  <form class="row" method="get" action="/calendar">
+    <a href="/calendar?month={{ earlier.strftime('%Y-%m') }}&amp;count={{ count }}">‹ Earlier</a>
+    <a href="/calendar?count={{ count }}"{% if first == this_month %} aria-current="true"{% endif %}>This month</a>
+    <a href="/calendar?month={{ later.strftime('%Y-%m') }}&amp;count={{ count }}">Later ›</a>
+    <div><label for="month">From the month</label><input id="month" type="month" name="month" value="{{ first.strftime('%Y-%m') }}"></div>
+    <div><label for="count">Months</label><select id="count" name="count">{% for n in (1, 2, 3, 6, 12) %}<option value="{{ n }}"{% if n == count %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></div>
+    <button class="plain" type="submit">Show</button>
+  </form>
+  <p class="legend"><span><span class="key is-reserved"></span>reserved</span> <span><span class="key is-blocked"></span>blocked</span> <span><span class="key is-open"></span>open (with its price)</span> <span><span class="key is-unknown"></span>not read</span> <span><span class="key today"></span>today</span></p>
+  <p class="muted">A day stands for the night that follows it. Reserved nights come from the stays stored here and from {{ backend_name }}; open and blocked ones are read from {{ backend_name }} now. To open or block nights: <a href="/calendar/closed">Closed nights</a>.</p>
+</div>
+{% for m in view.months %}
+<section class="panel cal-month">
+  <h2>{{ m.first.strftime("%B %Y") }}</h2>
+  <p class="month-sum"><strong>{{ m.counts.reserved }}</strong> reserved · <strong>{{ m.counts.blocked }}</strong> blocked · <strong>{{ m.counts.open }}</strong> open{% if m.counts.unknown %} · {{ m.counts.unknown }} not read{% endif %}{% if m.counts.past %} · {{ m.counts.past }} past{% endif %} · {{ m.occupancy_pct }} % of {{ m.days }} nights taken · {{ m.arrivals }} arrival(s), {{ m.guests }} guest(s)</p>
+  <table class="cal">
+    <thead><tr>{% for n in m.weeks[0] %}<th scope="col">{{ n.day.strftime("%a")[:2] }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for week in m.weeks %}
+    <tr>
+      {% for n in week %}
+      {% if n.in_month %}
+      <td class="is-{{ n.state }}{{ ' arrival' if n.arrival }}{{ ' departure' if n.departure }}{{ ' today' if n.today }}" title="{{ n.day.strftime('%a') }} {{ n.day.day }} {{ n.day.strftime('%b') }}: {{ n.about }}">
+        <time datetime="{{ n.day }}">{{ n.day.day }}</time>
+        {% if n.label %}<a class="who-stays" href="/guests/{{ n.stay.key }}">{{ n.label }}</a>{% endif %}
+        {% if n.price is not none %}<span class="price">{{ n.price | round | int }}</span>{% endif %}
+        <span class="sr">: {{ n.about }}</span>
+      </td>
+      {% else %}
+      <td class="out" aria-hidden="true"></td>
+      {% endif %}
+      {% endfor %}
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if m.stays %}
+  <h3>Stays in {{ m.first.strftime("%B") }}</h3>
+  {% with rows = m.stays %}{% include "_reservations_table.html" %}{% endwith %}
+  {% else %}
+  <p class="muted">No stay in {{ m.first.strftime("%B %Y") }}.</p>
+  {% endif %}
+</section>
+{% endfor %}
+{% endblock %}

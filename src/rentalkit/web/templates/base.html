@@ -10,14 +10,19 @@
 {# The places of the interface, in groups. A new page is added here once: the sidebar
    (laptop) and the bar at the bottom with its "More" sheet (phone, tablet) are both made
    from this list. `daily` names the places that sit in the bottom bar itself. The
-   stylesheet gives a place its icon by its address (see "icons" there). #}
+   stylesheet gives a place its icon by its address (see "icons" there). A page is marked
+   in the place whose address is the longest one it begins with: /calendar/closed is
+   *Closed nights*, not *Calendar*. #}
 {% set places = [
   ("Stays", [("/", "Overview"), ("/reservations", "Reservations"), ("/messages", "Messages"), ("/guests", "Guests"), ("/documents", "Documents")]),
+  ("Calendar", [("/calendar", "Calendar"), ("/calendar/closed", "Closed nights")]),
   ("Money", [("/prices", "Prices"), ("/invoices", "Invoices"), ("/ledger", "Ledger"), ("/cleaning", "Cleaning"), ("/report", "Report")]),
   ("Tools", [("/exports", "Exports"), ("/knowledge", "Knowledge"), ("/backend", "Backend")]),
 ] %}
 {% set daily = ["/", "/reservations", "/messages", "/guests"] %}
-{% macro place(href, label) %}<a href="{{ href }}"{% if path == href %} class="on" aria-current="page"{% elif href != "/" and path.startswith(href) %} class="on" aria-current="true"{% endif %}>{{ label }}</a>{% endmacro %}
+{% set mark = namespace(href="") %}
+{% for title, links in places %}{% for href, label in links %}{% if (path == href or (href != "/" and path.startswith(href))) and href | length > mark.href | length %}{% set mark.href = href %}{% endif %}{% endfor %}{% endfor %}
+{% macro place(href, label, marked) %}<a href="{{ href }}"{% if href == marked and path == href %} class="on" aria-current="page"{% elif href == marked %} class="on" aria-current="true"{% endif %}>{{ label }}</a>{% endmacro %}
 <body class="{{ 'framed' if user else 'bare' }}">
 {% if user %}
 {% set here = namespace(daily=false) %}
@@ -29,7 +34,7 @@
     {% for title, links in places %}
     <div class="nav-group">
       <div class="nav-title">{{ title }}</div>
-      {% for href, label in links %}{{ place(href, label) }}
+      {% for href, label in links %}{{ place(href, label, mark.href) }}
       {% endfor %}
     </div>
     {% endfor %}
@@ -43,7 +48,7 @@
   </div>
 </header>
 <nav class="dock" aria-label="Pages">
-  {% for title, links in places %}{% for href, label in links if href in daily %}{{ place(href, label) }}
+  {% for title, links in places %}{% for href, label in links if href in daily %}{{ place(href, label, mark.href) }}
   {% endfor %}{% endfor %}
   <details class="more">
     <summary{% if not here.daily %} class="on"{% endif %}>More</summary>
@@ -51,7 +56,7 @@
       {% for title, links in places %}
       <div class="nav-group">
         <div class="nav-title">{{ title }}</div>
-        {% for href, label in links if href not in daily %}{{ place(href, label) }}
+        {% for href, label in links if href not in daily %}{{ place(href, label, mark.href) }}
         {% endfor %}
       </div>
       {% endfor %}

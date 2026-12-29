@@ -388,78 +388,88 @@ def page(tmp_path, monkeypatch) -> Page:
 
 
 def test_the_page_lists_the_closed_nights(page) -> None:
-    assert 'href="/prices/closed"' in page.client.get("/prices").text
-    said = page.shown("/prices/closed")
+    assert 'href="/calendar/closed"' in page.client.get("/prices").text
+    said = page.shown("/calendar/closed")
     assert "6 night(s) are blocked or closed and in no stay" in said
     assert "2027-07-03 2027-07-05 3 blocked Open…" in said
     assert "2027-07-08 2027-07-10 3 reserved 2027-07-12" in said  # no button for these
     assert "2027-07-12 2027-07-12 1 closed Open…" in said
-    assert "No closed night in the next 30 nights" in page.shown("/prices/closed?days=30")
-    assert page.client.get("/prices/closed?days=0").status_code == 400
+    assert "No closed night in the next 30 nights" in page.shown("/calendar/closed?days=30")
+    assert page.client.get("/calendar/closed?days=0").status_code == 400
     assert page.state.backend.changes == []
 
 
 def test_the_page_opens_after_a_preview_and_the_word(page) -> None:
     backend = page.state.backend
     span = {"start": "2027-07-01", "end": "2027-07-10", "action": "open"}
-    assert page.client.post("/prices/closed/preview", data=span).status_code == 403
-    preview = page.client.post("/prices/closed/preview", data={"csrf": page.csrf, **span})
+    assert page.client.post("/calendar/closed/preview", data=span).status_code == 403
+    preview = page.client.post("/calendar/closed/preview", data={"csrf": page.csrf, **span})
     said = page.said(preview)
     assert "Open nights: nothing has been changed yet" in said
     assert "3 night(s) would be opened on fake" in said
     assert "3 night(s) are reserved, and stay closed" in said and backend.changes == []
-    unsure = page.client.post("/prices/closed/apply",
+    unsure = page.client.post("/calendar/closed/apply",
                               data={"csrf": page.csrf, "confirm": "yes", **span})
     assert unsure.status_code == 303 and backend.changes == []
-    assert "type the word open" in page.shown("/prices/closed")
-    assert page.client.post("/prices/closed/apply",
+    assert "type the word open" in page.shown("/calendar/closed")
+    assert page.client.post("/calendar/closed/apply",
                             data={"confirm": "open", **span}).status_code == 403
-    done = page.client.post("/prices/closed/apply",
+    done = page.client.post("/calendar/closed/apply",
                             data={"csrf": page.csrf, "confirm": "open", **span})
-    assert done.status_code == 303 and done.headers["location"] == "/prices/closed"
-    said = page.shown("/prices/closed")
+    assert done.status_code == 303 and done.headers["location"] == "/calendar/closed"
+    said = page.shown("/calendar/closed")
     assert "3 night(s) opened on fake and checked" in said and "2027-07-03" not in said
     assert len(backend.changes) == 1
     assert page.store.audit_log()[0]["action"] == "calendar.open"
     # A second time there is nothing left to open.
-    page.client.post("/prices/closed/apply", data={"csrf": page.csrf, "confirm": "open", **span})
-    assert "no night of this span is left to open" in page.shown("/prices/closed")
+    page.client.post("/calendar/closed/apply", data={"csrf": page.csrf, "confirm": "open", **span})
+    assert "no night of this span is left to open" in page.shown("/calendar/closed")
     assert len(backend.changes) == 1
 
 
 def test_the_page_blocks_after_a_preview_and_the_word(page) -> None:
     backend = page.state.backend
     span = {"start": "2027-07-01", "end": "2027-07-04", "action": "block"}
-    said = page.said(page.client.post("/prices/closed/preview",
+    said = page.said(page.client.post("/calendar/closed/preview",
                                       data={"csrf": page.csrf, **span}))
     assert "Block nights: nothing has been changed yet" in said
     assert "2 night(s) would be blocked on fake" in said and backend.changes == []
     # The word of the other action does not do it.
-    page.client.post("/prices/closed/apply", data={"csrf": page.csrf, "confirm": "open", **span})
-    assert backend.changes == [] and "type the word block" in page.shown("/prices/closed")
-    done = page.client.post("/prices/closed/apply",
+    page.client.post("/calendar/closed/apply", data={"csrf": page.csrf, "confirm": "open", **span})
+    assert backend.changes == [] and "type the word block" in page.shown("/calendar/closed")
+    done = page.client.post("/calendar/closed/apply",
                             data={"csrf": page.csrf, "confirm": "block", **span})
     assert done.status_code == 303
-    said = page.shown("/prices/closed")
+    said = page.shown("/calendar/closed")
     assert "2 night(s) blocked on fake and checked" in said
     assert "2027-07-01 2027-07-05 5 blocked" in said
     assert page.store.audit_log()[0]["action"] == "calendar.block"
-    odd = page.client.post("/prices/closed/preview",
+    odd = page.client.post("/calendar/closed/preview",
                            data={"csrf": page.csrf, "start": "2027-07-01", "action": "wipe"})
     assert odd.status_code == 400
 
 
 def test_the_page_without_a_way_to_change(page) -> None:
     page.state.backend = platform(FakeBackend)
-    said = page.shown("/prices/closed")
+    said = page.shown("/calendar/closed")
     assert "Blocking and opening nights is not supported by fake" in said
-    refused = page.client.post("/prices/closed/preview",
+    refused = page.client.post("/calendar/closed/preview",
                                data={"csrf": page.csrf, "start": "2027-07-03"})
     assert refused.status_code == 501
-    assert page.client.post("/prices/closed/preview",
+    assert page.client.post("/calendar/closed/preview",
                             data={"csrf": page.csrf, "start": ""}).status_code == 400
 
 
 def test_the_closed_nights_ask_for_a_login(page) -> None:
     fresh = TestClient(page.client.app, follow_redirects=False)
-    assert fresh.get("/prices/closed").status_code in (303, 401)
+    assert fresh.get("/calendar/closed").status_code in (303, 401)
+
+
+def test_the_earlier_address_of_the_page_leads_to_the_new_one(page) -> None:
+    """The page moved from Prices to Calendar; a bookmark of the old address still works."""
+    moved = page.client.get("/prices/closed?days=30")
+    assert moved.status_code == 303 and moved.headers["location"] == "/calendar/closed?days=30"
+    assert page.client.get("/prices/closed").headers["location"] == "/calendar/closed"
+    menu = page.client.get("/calendar/closed").text
+    assert '<a href="/calendar/closed" class="on" aria-current="page">Closed nights</a>' in menu
+    assert '<a href="/calendar">Calendar</a>' in menu and '<a href="/prices">Prices</a>' in menu

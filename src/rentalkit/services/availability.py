@@ -36,6 +36,7 @@ FEATURE = "blocking and opening nights"
 BLOCKED = "blocked"  # the platform says so
 RESERVED = "reserved"  # the platform says so, or the night lies in a stay
 CLOSED = "closed"  # cannot be booked; the platform does not say why, and no stay is known
+OPEN = "open"  # can be booked (`night_states` only)
 
 
 @dataclass(frozen=True)
@@ -110,16 +111,27 @@ def _reason(day: CalendarDay, taken: set[date]) -> str:
     return RESERVED if day.day in taken else CLOSED
 
 
+def night_states(backend: RentalBackend, store: Store, first: date,
+                 last: date) -> dict[date, tuple[str, CalendarDay]]:
+    """Every night of [first, last] that the calendar returns, with its state: OPEN for
+    one that can be booked, else why it cannot (BLOCKED, RESERVED or CLOSED, as `read`
+    says). A night the calendar does not return is not in the answer. Nothing is
+    written."""
+    if last < first:
+        raise RentalkitError("the last night is before the first")
+    calendar = _calendar(backend, store, first, last)
+    unsaid = any(day.reason not in (BLOCKED, RESERVED) for day in calendar if is_closed(day))
+    taken = _taken(backend, store, first, last, live=unsaid)
+    return {day.day: (_reason(day, taken) if is_closed(day) else OPEN, day)
+            for day in calendar}
+
+
 def read(backend: RentalBackend, store: Store, first: date, last: date) -> list[Run]:
     """Read the calendar and say which of its nights cannot be booked, and why. Nothing
     is written. Where the platform does not say why a night is closed, its stays are
     asked too, to tell a reserved night from another closed one."""
-    if last < first:
-        raise RentalkitError("the last night is before the first")
-    calendar = [day for day in _calendar(backend, store, first, last) if is_closed(day)]
-    unsaid = any(day.reason not in (BLOCKED, RESERVED) for day in calendar)
-    taken = _taken(backend, store, first, last, live=unsaid)
-    return runs((day.day, _reason(day, taken)) for day in calendar)
+    states = night_states(backend, store, first, last)
+    return runs((night, state) for night, (state, _) in states.items() if state != OPEN)
 
 
 @dataclass(frozen=True)

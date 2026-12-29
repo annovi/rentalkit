@@ -27,7 +27,7 @@
   --control: 2.5rem;    /* height of buttons and fields */
   --side: 13.5rem;      /* width of the sidebar */
   --dock: 3.9rem;       /* height of the bar at the bottom */
-  --n: 20;              /* pictures in icons.svg */
+  --n: 22;              /* pictures in icons.svg */
 
   --bg: #f6f4ef;
   --bar: #efece5;
@@ -762,6 +762,41 @@ header.stay + p.muted { margin-top: -.6rem; }
 .key.departure { width: .7rem; border-radius: 0 999px 999px 0; background: var(--taken); }
 .key.today { width: .8rem; height: .8rem; border-radius: 50%; box-shadow: inset 0 0 0 2px var(--accent); }
 
+/* The page Calendar: a month a panel, a week a row, Monday first. A day stands for the
+   night that follows it. Reserved is the colour of the weeks ahead, open is green,
+   blocked is amber with stripes (so it also reads without colour), a night that was not
+   read is plain. The name of a stay stands where it begins and where a week begins. */
+.cal-month h3 { margin: 1.1rem 0 .5rem; font-size: .9rem; }
+.month-sum { margin: -.2rem 0 .7rem; color: var(--ink-2); font-size: .86rem; }
+table.cal { table-layout: fixed; border-spacing: 3px; font-variant-numeric: tabular-nums; }
+.panel > table.cal { width: 100%; margin: .4rem 0 0; }
+/* (Not the table rules above: no column takes the room that is left, none sticks.) */
+.panel > table.cal > * > tr > :is(th, td):not([colspan]) { position: relative; left: auto; z-index: auto;
+  width: auto; }
+table.cal th { padding: .1rem; border: 0; background: none; color: var(--muted); font-size: .68rem;
+  font-weight: 600; letter-spacing: .05em; text-align: center; text-transform: uppercase; }
+table.cal td { height: 3.7rem; padding: .25rem .35rem; vertical-align: top; border: 1px solid var(--line);
+  border-radius: 7px; background: var(--subtle); color: var(--muted); font-size: .78rem;
+  white-space: nowrap; overflow: hidden; }
+table.cal td time { display: block; font-weight: 600; }
+table.cal td.is-reserved { border-color: var(--accent-line); background: var(--taken); color: var(--ink); }
+table.cal td.is-open { border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok); }
+table.cal td.is-blocked { border-color: var(--warn-line); color: var(--warn);
+  background: repeating-linear-gradient(135deg, var(--warn-bg) 0 6px, transparent 6px 11px), var(--surface); }
+table.cal td.is-unknown, table.cal td.is-past { background: var(--subtle); }
+table.cal td.is-past { opacity: .7; }
+table.cal td.out { border-color: transparent; background: none; }
+table.cal td.arrival { box-shadow: inset 3px 0 0 var(--accent-solid); }
+table.cal td.today time { display: inline-flex; align-items: center; justify-content: center; min-width: 1.5rem;
+  height: 1.5rem; border-radius: 999px; box-shadow: inset 0 0 0 2px var(--accent); color: var(--accent); }
+table.cal .who-stays { display: block; overflow: hidden; color: var(--ink); font-size: .74rem; font-weight: 600;
+  text-overflow: ellipsis; }
+table.cal .price { position: absolute; right: .35rem; bottom: .2rem; font-size: .7rem; }
+.key.is-reserved { background: var(--taken); }
+.key.is-open { background: var(--ok-bg); box-shadow: inset 0 0 0 1px var(--ok-line); }
+.key.is-blocked { background: repeating-linear-gradient(135deg, var(--warn-solid) 0 2px, var(--warn-bg) 2px 4px); }
+.key.is-unknown { background: var(--subtle); box-shadow: inset 0 0 0 1px var(--line-strong); }
+
 /* ------------------------------------------------------------ 13 conversation */
 
 /* The guest on the left on sand, the host on the right on olive. */
@@ -846,11 +881,11 @@ body.bare main { align-self: center; max-width: 34rem; padding-top: 2rem; paddin
 .login button { width: 100%; }
 
 /* ------------------------------------------------------------------- 16 icons
-   All icons are one picture, icons.svg: twenty squares side by side. An element shows
+   All icons are one picture, icons.svg: twenty-two squares side by side. An element shows
    one of them as a mask filled with its text colour; `--i` says which: 0 house,
    1 calendar, 2 speech bubble, 3 people, 4 sheet, 5 tag, 6 receipt, 7 chart, 8 export,
    9 book, 10 plug, 11 sparkle, 12 ledger, 13 more, 14 key, 15 dot, 16 ok, 17 warning,
-   18 error, 19 paper clip. Where a browser cannot do that, nothing of this block
+   18 error, 19 paper clip, 20 month, 21 calendar with a cross. Where a browser cannot do that, nothing of this block
    applies and the pages are the same without pictures. */
 @supports ((-webkit-mask-image: url("icons.svg")) or (mask-image: url("icons.svg"))) {
   header.top nav a::before, .sheet a::before, .dock > a::before, .more > summary::after,
@@ -876,6 +911,8 @@ body.bare main { align-self: center; max-width: 34rem; padding-top: 2rem; paddin
   nav a[href="/backend"]::before { --i: 10; }
   nav a[href="/cleaning"]::before { --i: 11; }
   nav a[href="/ledger"]::before { --i: 12; }
+  nav a[href="/calendar"]::before { --i: 20; }
+  nav a[href="/calendar/closed"]::before { --i: 21; }
   .dock > a::before, .more > summary::after { width: 1.4rem; height: 1.4rem; }
   .more > summary::after { --i: 13; order: -1; }
 

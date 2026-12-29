@@ -61,6 +61,7 @@ from ..services import (
     knowledge,
     ledger,
     messages,
+    months,
     periods,
     price_history,
     prices,
@@ -1109,7 +1110,31 @@ def create_app(state: WebState) -> FastAPI:
             raise RentalkitError("choose open or block")
         return action == "open"
 
+    @app.get("/calendar", dependencies=auth)
+    def calendar_page(request: Request, month: str = "", count: str = "",
+                      store: Store = Depends(get_store)) -> Response:
+        """The calendar month by month: the reserved, blocked and open nights, and the
+        stays of each month. The platform is read; nothing is written."""
+        today = state.config.today()
+        first = months.month_start(month, today)
+        try:
+            shown = int(count) if count.strip() else months.DEFAULT_MONTHS
+        except ValueError:
+            raise RentalkitError("count: a number of months") from None
+        view = months.month_view(state.backend, store, first, today, shown)
+        stays = [stay for month_shown in view.months for stay in month_shown.stays]
+        return render(request, "calendar.html", view=view, today=today, count=shown,
+                      first=first, earlier=months.add_months(first, -1),
+                      later=months.add_months(first, 1), this_month=today.replace(day=1),
+                      counts=reservations.stay_counts(store, stays, state.backend.name))
+
     @app.get("/prices/closed", dependencies=auth)
+    def prices_closed_moved(request: Request) -> Response:
+        """The page's earlier address, for a bookmark."""
+        query = request.url.query
+        return back("/calendar/closed" + (f"?{query}" if query else ""))
+
+    @app.get("/calendar/closed", dependencies=auth)
     def prices_closed(request: Request, days: str = "",
                       store: Store = Depends(get_store)) -> Response:
         """The nights that cannot be booked, as the calendar shows them now. Nothing is
@@ -1124,7 +1149,7 @@ def create_app(state: WebState) -> FastAPI:
                       openable=sum(run.nights for run in found
                                    if run.reason != availability.RESERVED))
 
-    @app.post("/prices/closed/preview", dependencies=write)
+    @app.post("/calendar/closed/preview", dependencies=write)
     def prices_closed_preview(request: Request, start: str = Form(""), end: str = Form(""),
                               action: str = Form("open"),
                               store: Store = Depends(get_store)) -> Response:
@@ -1137,14 +1162,14 @@ def create_app(state: WebState) -> FastAPI:
                       today=state.config.today(), can_change=True, plan=plan, openable=0,
                       reserved=availability.RESERVED)
 
-    @app.post("/prices/closed/apply", dependencies=write)
+    @app.post("/calendar/closed/apply", dependencies=write)
     def prices_closed_apply(request: Request, start: str = Form(""), end: str = Form(""),
                             action: str = Form(""), confirm: str = Form(""),
                             store: Store = Depends(get_store)) -> Response:
         available = wanted_change(action)
         if confirm.strip() != action:
             flash(request, f"Nothing was changed: type the word {action} to confirm.", "warn")
-            return back("/prices/closed")
+            return back("/calendar/closed")
         first, last = closed_span(start, end)
         # The calendar is read again just before the write.
         plan = availability.make_plan(state.backend, store, first, last,
@@ -1152,11 +1177,11 @@ def create_app(state: WebState) -> FastAPI:
         if not plan.nights:
             flash(request, f"Nothing was changed: no night of this span is left to "
                            f"{action}.", "warn")
-            return back("/prices/closed")
+            return back("/calendar/closed")
         done = availability.apply_plan(state.backend, store, plan)
         flash(request, availability.outcome(state.backend.name, plan, done),
               "ok" if done.verified else "warn")
-        return back("/prices/closed")
+        return back("/calendar/closed")
 
     # ------------------------------------------------------------ price history
 
