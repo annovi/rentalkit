@@ -36,6 +36,7 @@ from .services import (
     diagnose,
     documents,
     exports,
+    feed,
     idscan,
     invoices,
     knowledge,
@@ -3233,6 +3234,34 @@ def web_set_password() -> None:
     password = typer.prompt("New web password", hide_input=True, confirmation_prompt=True)
     web.set_password(ctx.secrets, password)
     out.print("Web password stored.")
+
+
+@web_app.command("feed")
+@guarded
+def web_feed(
+    new: bool = typer.Option(False, "--new", help="A new key: the old address stops working."),
+    off: bool = typer.Option(False, "--off", help="Turn the calendar off: no address opens it."),
+) -> None:
+    """The address of the stays calendar, for another program such as a thermostat
+    (see the README, "Stays calendar"). The first time it makes the key."""
+    if new and off:
+        raise typer.BadParameter("--new or --off, not both")
+    ctx = Ctx()
+    if off:
+        feed.turn_off(ctx.secrets)
+        out.print("The stays calendar is off: no address opens it.")
+        return
+    value = None if new else feed.key(ctx.secrets)
+    if value is None:
+        value = feed.new_key(ctx.secrets)
+    hours = ctx.config.feed
+    out.print("Put this after the address of the web interface (http://<host>:8765):")
+    out.print(escape(feed.address(value)))
+    out.print(f"Each stay runs from {hours.check_in:%H:%M} on its arrival day to "
+              f"{hours.check_out:%H:%M} on its departure day ({ctx.config.property_timezone}).")
+    if ctx.config.property_timezone == "UTC":
+        out.print("[yellow]property_timezone is UTC: if the house is elsewhere, set it in the "
+                  "config, or the hours are wrong.[/yellow]")
 
 
 @web_app.command("serve")

@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -57,6 +57,7 @@ from ..services import (
     cleaning,
     documents,
     exports,
+    feed,
     idscan,
     invoices,
     knowledge,
@@ -452,6 +453,20 @@ def create_app(state: WebState) -> FastAPI:
     @app.get("/healthz", include_in_schema=False)
     def healthz() -> PlainTextResponse:
         return PlainTextResponse("ok")
+
+    @app.get(feed.PATH, include_in_schema=False)
+    def stays_feed(key: str = "") -> Response:
+        """The stays as a calendar for another program (see services.feed), read with
+        the key of its address and without a login. A wrong key and a calendar that is
+        off get the same answer, and the database is opened only for the right key."""
+        if not feed.opens(state.secrets, key):
+            return PlainTextResponse("not found", status_code=404)
+        store = state.open_store()
+        try:
+            text = feed.calendar(store, state.config, datetime.now(UTC))
+        finally:
+            store.close()
+        return Response(text, media_type="text/calendar; charset=utf-8")
 
     @app.get("/login")
     def login_form(request: Request) -> Response:

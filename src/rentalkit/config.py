@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
@@ -80,6 +80,11 @@ reader = "ocr"                # who reads a picture of a statement: ocr = this m
 # [cleaning.by_guests]
 # 2 = 50
 # 4 = 60
+
+[feed]                        # the stays as a calendar for another program, such as a
+                              # thermostat (see README, "Stays calendar")
+check_in = "16:00"            # when guests may arrive, at the property
+check_out = "10:00"           # when they leave
 
 [beds24]
 property_id = 0
@@ -244,6 +249,26 @@ class AssistantConfig(BaseModel):
         return value
 
 
+class FeedConfig(BaseModel):
+    """The calendar of the stays for another program (see services.feed): the hours a
+    stay begins and ends on its first and last day, at the property."""
+
+    check_in: time = time(16, 0)
+    check_out: time = time(10, 0)
+
+    @field_validator("check_in", "check_out", mode="before")
+    @classmethod
+    def _hour(cls, value: Any) -> Any:
+        if isinstance(value, time):
+            return value
+        if not isinstance(value, str) or not re.fullmatch(r"\d{1,2}:\d{2}", value.strip()):
+            raise ValueError("must be an hour, for example \"16:00\"")
+        hours, minutes = (int(part) for part in value.strip().split(":"))
+        if hours > 23 or minutes > 59:
+            raise ValueError("must be an hour, for example \"16:00\"")
+        return time(hours, minutes)
+
+
 class CleaningConfig(BaseModel):
     """What was agreed with the cleaner, and how the monthly statement is read.
 
@@ -349,6 +374,7 @@ class Config(BaseModel):
     assistant: AssistantConfig = Field(default_factory=AssistantConfig)
     prices: PriceGuards = Field(default_factory=PriceGuards)
     cleaning: CleaningConfig = Field(default_factory=CleaningConfig)
+    feed: FeedConfig = Field(default_factory=FeedConfig)
     beds24: Beds24Config = Field(default_factory=Beds24Config)
     hospitable: HospitableConfig = Field(default_factory=HospitableConfig)
     hostex: HostexConfig = Field(default_factory=HostexConfig)

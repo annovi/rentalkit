@@ -271,6 +271,11 @@ reader = "ocr"                # who reads a picture of a statement: ocr = this m
 # 2 = 50
 # 4 = 60
 
+[feed]                        # the stays as a calendar for another program, such as a
+                              # thermostat (see "Stays calendar")
+check_in = "16:00"            # when guests may arrive, at the property
+check_out = "10:00"           # when they leave
+
 [beds24]
 property_id = 0
 room_id = 0
@@ -1620,6 +1625,44 @@ was agreed for one stay: a second cleaning and a cleaning during a stay are show
 without an expected fee, for you to judge. And a stay that is not in the local cache:
 run `rentalkit sync --all` first.
 
+### Stays calendar
+
+The confirmed stays as a calendar (an `.ics` address) that another program reads: a
+thermostat that warms the house before guests arrive and lets it cool while it stands
+empty, for instance.
+
+```sh
+uv run rentalkit web feed          # the address; the first time it makes its key
+uv run rentalkit web feed --new    # a new key: the old address stops working
+uv run rentalkit web feed --off    # no address opens it any more
+```
+
+The command prints a path such as `/feed/stays.ics?key=...`; put it after the address of
+the web interface, `http://<host>:8765/feed/stays.ics?key=...`. It is read without the
+login of the web interface, so that a program can fetch it, and only with its key.
+
+- It holds the confirmed stays from a week back to a year ahead. A request, a cancelled
+  stay and a blocked night are not in it.
+- Each stay runs from `check_in` on its arrival day to `check_out` on its departure day,
+  at the property (`[feed]` and `property_timezone` in the config). Two stays on the same
+  day do not overlap: one ends at check-out, the next begins at check-in.
+- Of a stay it says only "Booked · 4 guests" (infants not counted): no name, no booking
+  code, no price.
+- It is read from the stays stored here, so it is as fresh as the last sync
+  (`--sync-every` of `web serve`).
+
+Whoever has the address can read when the house is let and to how many. Keep it like a
+password, and give it only to a program on your own network or Tailscale.
+
+**Home Assistant.** Add the *Remote Calendar* integration with that address: it becomes
+a calendar entity whose events are the stays. An automation can then use its calendar
+trigger with an offset (start the heating 24 hours before an event begins, lower it when
+an event ends), or ask for the events of the next hours with the action
+`calendar.get_events`. The integration reads the address on its own only now and then:
+an automation that runs `homeassistant.update_entity` on the calendar every 15 minutes
+keeps it close to the last sync. Bookings that are not in the channel manager (an
+exchange, your own stay) are not in the calendar: give the automation a switch for them.
+
 ### Everything at once
 
 ```sh
@@ -2043,6 +2086,7 @@ Guest identity documents are sensitive personal data.
 - The reply assistant is off by default. With `provider = "local"` conversation text goes to your own model server; with `provider = "anthropic"` it goes to Anthropic. `rentalkit assistant status` says which before you use it. It never sends a message.
 - A picture of a cleaner's statement is not kept: no file of it stays, and nothing of it goes into the database or a log. `rentalkit cleaning read` holds it in memory only, and so does the web page: what is sent through the forms of the *Cleaning* page is never put into a temporary file. The stored lines hold days, amounts and notes, and no guest data.
 - Who reads that picture is `reader` under `[cleaning]`. With `reader = "ocr"`, the default, it is read on your own machine and nothing leaves it. With `reader = "assistant"` one request goes to the model of `[assistant]`: to your own model server with `provider = "local"`, to Anthropic with `provider = "anthropic"`; with `provider = "off"` the picture is refused and nothing is sent. The request is not repeated after a failure, and to Anthropic it is made only with the key stored by `rentalkit assistant setup`. That request holds the picture (of a PDF the first page), turned upright, scaled down to at most 2000 pixels on its longer side and written again as a JPEG without the place, time and device a photo carries, and the instructions for reading it, with how dates are written and the month you named or today's date. It holds no stay, no guest, no agreed fee and no file name. What is written on the sheet goes as it is. The command and the page say where the picture goes before it is sent, and the log gets the provider and the size of what was sent. It is the only picture that can go to a model.
+- The stays calendar (`rentalkit web feed`) is the only page read without the login, and only with the key of its address; it is off until a key is made. It says when the house is let and to how many, never who stays or what they paid; a wrong key and a calendar that is off get the same answer.
 - The web pages read nothing of a form before the login is known. A request that changes something is answered from its headers alone when nobody is logged in (the way to the login) or when it is larger than its page takes (a sentence): nothing of it is read into memory or into a file.
 - Export files are written only when you ask, readable by you only, and uploaded by you. A per-guest file holds personal data: delete it after the upload.
 - The ledger holds the booking's guest name next to the money of the stay, and of the documents and the guest register only how many there are. Its file is written only when you ask and is readable by you only; `rentalkit ledger --no-names` writes it without the names.
