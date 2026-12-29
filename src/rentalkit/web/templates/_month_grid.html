@@ -1,0 +1,29 @@
+{# One month as a grid: a week a row, Monday first; a day stands for the night that
+   follows it. `links` gives the address a day leads to (the nights that can be chosen
+   on the page Open & block dates); `chosen` holds the days chosen there. In the picker
+   (`picker`) a reserved night is grey and cannot be chosen, and no name is shown. #}
+{% macro month_grid(m, links={}, chosen=(), picker=false) %}
+<table class="cal{{ ' picker' if picker }}">
+  <thead><tr>{% for n in m.weeks[0] %}<th scope="col">{{ n.day.strftime("%a")[:2] }}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for week in m.weeks %}
+  <tr>
+    {% for n in week %}
+    {% if n.in_month %}
+    {% set href = links.get(n.day) %}
+    <td class="is-{{ n.state }}{{ ' arrival' if n.arrival and not picker }}{{ ' today' if n.today }}{{ ' short' if n.short }}{{ ' chosen' if n.day in chosen }}{{ ' can' if href }}" title="{{ n.day.strftime('%a') }} {{ n.day.day }} {{ n.day.strftime('%b') }}: {{ n.about }}">
+      {% if href %}<a class="pick" href="{{ href }}"><time datetime="{{ n.day }}">{{ n.day.day }}</time></a>{% else %}<time datetime="{{ n.day }}">{{ n.day.day }}</time>{% endif %}
+      {% if n.label and not picker %}<a class="who-stays" href="/guests/{{ n.stay.key }}">{{ n.label }}</a>{% endif %}
+      {% if n.short %}<span class="min-stay">min {{ n.min_stay }}</span>{% endif %}
+      {% if n.price is not none %}<span class="price">{{ n.price | round | int }}</span>{% endif %}
+      <span class="sr">: {{ n.about }}{{ ", chosen" if n.day in chosen }}</span>
+    </td>
+    {% else %}
+    <td class="out" aria-hidden="true"></td>
+    {% endif %}
+    {% endfor %}
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endmacro %}

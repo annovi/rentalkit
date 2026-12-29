@@ -12,10 +12,10 @@
    from this list. `daily` names the places that sit in the bottom bar itself. The
    stylesheet gives a place its icon by its address (see "icons" there). A page is marked
    in the place whose address is the longest one it begins with: /calendar/closed is
-   *Closed nights*, not *Calendar*. #}
+   *Open & block dates*, not *Calendar*. #}
 {% set places = [
   ("Stays", [("/", "Overview"), ("/reservations", "Reservations"), ("/messages", "Messages"), ("/guests", "Guests"), ("/documents", "Documents")]),
-  ("Calendar", [("/calendar", "Calendar"), ("/calendar/closed", "Closed nights")]),
+  ("Calendar", [("/calendar", "Calendar"), ("/calendar/closed", "Open & block dates")]),
   ("Money", [("/prices", "Prices"), ("/invoices", "Invoices"), ("/ledger", "Ledger"), ("/cleaning", "Cleaning"), ("/report", "Report")]),
   ("Tools", [("/exports", "Exports"), ("/knowledge", "Knowledge"), ("/backend", "Backend")]),
 ] %}

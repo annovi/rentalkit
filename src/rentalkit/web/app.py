@@ -38,6 +38,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ..backends.base import RentalBackend
 from ..backends.factory import build_backend
+from ..backends.util import daterange
 from ..config import Config, load_config
 from ..countries import COUNTRIES, country_name
 from ..errors import (
@@ -1110,6 +1111,28 @@ def create_app(state: WebState) -> FastAPI:
             raise RentalkitError("choose open or block")
         return action == "open"
 
+    def pick_links(view: months.View, start: date | None = None, end: date | None = None,
+                   **keep: str) -> dict[date, str]:
+        """Where each day that can be chosen leads on the page Open & block dates: a
+        first click chooses the first night, a second one on that night or a later one
+        the last; any other click begins again. Only open and blocked nights from today
+        on can be chosen."""
+        if not availability.supported(state.backend):
+            return {}
+        links = {}
+        for shown in view.months:
+            for week in shown.weeks:
+                for day in week:
+                    if not day.in_month or day.state not in (months.OPEN, months.BLOCKED):
+                        continue
+                    if start is not None and end is None and day.day >= start:
+                        chosen = {"start": start.isoformat(), "end": day.day.isoformat()}
+                    else:
+                        chosen = {"start": day.day.isoformat()}
+                    query = {**chosen, "month": shown.first.strftime("%Y-%m"), **keep}
+                    links[day.day] = f"/calendar/closed?{urlencode(query)}#choose"
+        return links
+
     @app.get("/calendar", dependencies=auth)
     def calendar_page(request: Request, month: str = "", count: str = "",
                       store: Store = Depends(get_store)) -> Response:
@@ -1126,6 +1149,7 @@ def create_app(state: WebState) -> FastAPI:
         return render(request, "calendar.html", view=view, today=today, count=shown,
                       first=first, earlier=months.add_months(first, -1),
                       later=months.add_months(first, 1), this_month=today.replace(day=1),
+                      links=pick_links(view),
                       counts=reservations.stay_counts(store, stays, state.backend.name))
 
     @app.get("/prices/closed", dependencies=auth)
@@ -1135,19 +1159,33 @@ def create_app(state: WebState) -> FastAPI:
         return back("/calendar/closed" + (f"?{query}" if query else ""))
 
     @app.get("/calendar/closed", dependencies=auth)
-    def prices_closed(request: Request, days: str = "",
-                      store: Store = Depends(get_store)) -> Response:
-        """The nights that cannot be booked, as the calendar shows them now. Nothing is
-        written."""
+    def prices_closed(request: Request, days: str = "", month: str = "", start: str = "",
+                      end: str = "", store: Store = Depends(get_store)) -> Response:
+        """Open & block dates: a month to choose the nights on, and the nights that
+        cannot be booked, as the calendar shows them now. Nothing is written."""
         today = state.config.today()
         span = check_days(days) if days.strip() else CHECK_DAYS
         found = availability.read(state.backend, store, today,
                                   today + timedelta(days=span - 1))
+        first, last = _parse_day(start), _parse_day(end)
+        if first is None or (last is not None and last < first):
+            last = None
+        shown = (months.month_start(month, today) if month.strip()
+                 else (first or today).replace(day=1))
+        can_change = availability.supported(state.backend)
+        picker = months.month_view(state.backend, store, shown, today, 1) if can_change else None
+        keep = {"days": str(span)} if days.strip() else {}
+        blocked = {night for run in found if run.reason != availability.RESERVED
+                   for night in daterange(run.start, run.end)}
         return render(request, "prices_closed.html", runs=found, days=span, today=today,
-                      can_change=availability.supported(state.backend), plan=None,
-                      reserved=availability.RESERVED,
+                      can_change=can_change, plan=None, reserved=availability.RESERVED,
                       openable=sum(run.nights for run in found
-                                   if run.reason != availability.RESERVED))
+                                   if run.reason != availability.RESERVED),
+                      picker=picker, start=first, end=last, keep=keep,
+                      chosen=set(daterange(first, last or first)) if first else set(),
+                      suggested="open" if first in blocked else "block",
+                      earlier=months.add_months(shown, -1), later=months.add_months(shown, 1),
+                      links=pick_links(picker, first, last, **keep) if picker else {})
 
     @app.post("/calendar/closed/preview", dependencies=write)
     def prices_closed_preview(request: Request, start: str = Form(""), end: str = Form(""),

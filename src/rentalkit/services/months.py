@@ -8,6 +8,12 @@ it can be booked. The platform is asked about the nights from today on, at the m
 the page is shown: a night it does not return, or every night when it cannot be asked,
 is *not read*. A night before today is *past* unless a stay held it.
 
+An open night can still be impossible to book: a stay has to begin on an open night
+whose minimum stay fits in the open nights that follow it, up to the next closed one.
+Where no such arrival day lies before an open night of the same gap, that night is
+marked *short* (the minimum stay is longer than the gap), as a channel such as Airbnb
+greys it out. A gap that reaches past the nights that were read is not judged.
+
 Nothing is written. The reading of the calendar keeps its prices in the price history,
 as every reading of the calendar does.
 """
@@ -52,6 +58,9 @@ class Day:
     departure: bool = False  # a confirmed stay leaves on this day
     label: str = ""  # the stay's name, where it begins or begins a week
     price: Decimal | None = None  # what an open night costs, as the calendar holds it
+    min_stay: int | None = None  # the minimum stay of an arrival on an open night
+    short: bool = False  # open, but no stay can be booked over it (see the module)
+    gap: int = 0  # for a short night: the open nights of its gap
     today: bool = False
     past: bool = False
 
@@ -61,6 +70,9 @@ class Day:
         said = [name for name, on in (("departure", self.departure),
                                       ("arrival", self.arrival)) if on]
         said.append(WORDS[self.state])
+        if self.short:
+            said.append(f"cannot be booked: minimum stay {self.min_stay}, "
+                        f"{self.gap} night(s) free")
         if self.stay is not None:
             said.append(stay_name(self.stay))
         return ("today, " if self.today else "") + ", ".join(said)
@@ -72,6 +84,7 @@ class Month:
     weeks: list[list[Day]]
     stays: list[Reservation] = field(default_factory=list)  # active stays with a night in it
     counts: dict[str, int] = field(default_factory=dict)  # nights of the month by state
+    short: int = 0  # open nights of the month that cannot be booked
     arrivals: int = 0  # confirmed stays that arrive in the month
     guests: int = 0  # their guests (adults and children)
 
@@ -105,6 +118,34 @@ def month_start(text: str, today: date) -> date:
         return date(year, month, 1)
     except ValueError:
         raise RentalkitError(f"month: write it as YYYY-MM, not {text!r}") from None
+
+
+def short_nights(states: dict[date, tuple[str, CalendarDay]]) -> dict[date, int]:
+    """The open nights no stay can be booked over, with the length of their gap. A gap
+    is a run of open nights followed by a closed one; a stay may begin on a night of it
+    whose minimum stay fits in the nights from there to the end of the gap, and then
+    holds any night up to that end. A gap followed by a night that was not read is left
+    out: how long it is, is not known."""
+    gaps: list[list[date]] = []
+    for night in sorted(states):
+        if states[night][0] != availability.OPEN:
+            continue
+        if gaps and (night - gaps[-1][-1]).days == 1:
+            gaps[-1].append(night)
+        else:
+            gaps.append([night])
+    found: dict[date, int] = {}
+    for gap in gaps:
+        end = gap[-1]
+        after = states.get(end + timedelta(days=1))
+        if after is None:
+            continue
+        arrival = next((day for day in gap
+                        if (states[day][1].min_stay or 1) <= (end - day).days + 1), None)
+        for day in gap:
+            if arrival is None or day < arrival:
+                found[day] = len(gap)
+    return found
 
 
 def add_months(first: date, months: int) -> date:
@@ -142,6 +183,8 @@ def month_view(backend: RentalBackend, store: Store, first_month: date, today: d
         except RentalkitError as exc:
             problem = str(exc)
 
+    short = short_nights(live)
+
     def state_of(night: date) -> str:
         if night in sleeps:
             return RESERVED
@@ -172,18 +215,22 @@ def month_view(backend: RentalBackend, store: Store, first_month: date, today: d
             begins = stay is not None and (night == stay.arrival or night.weekday() == 0
                                            or night == month_first)
             said = live.get(night)
-            price = said[1].price if said is not None and state == OPEN else None
+            calendar_day = said[1] if said is not None and state == OPEN else None
             squares.append(Day(
                 day=night, in_month=True, state=state, stay=stay,
                 arrival=night in arrivals, departure=night in departures,
                 label=stay_name(stay) if begins and stay is not None else "",
-                price=price, today=night == today, past=night < today))
+                price=calendar_day.price if calendar_day else None,
+                min_stay=calendar_day.min_stay if calendar_day else None,
+                short=calendar_day is not None and night in short,
+                gap=short.get(night, 0), today=night == today, past=night < today))
         weeks = [squares[start:start + 7] for start in range(0, len(squares), 7)]
         in_month = [stay for stay in stays
                     if stay.arrival <= month_last and stay.departure > month_first]
         arriving = [stay for stay in in_month if stay.status is ReservationStatus.confirmed
                     and month_first <= stay.arrival <= month_last]
         months.append(Month(first=month_first, weeks=weeks, stays=in_month, counts=counts,
+                            short=sum(1 for day in squares if day.short),
                             arrivals=len(arriving),
                             guests=sum(stay.guests for stay in arriving)))
     return View(months=months, problem=problem)

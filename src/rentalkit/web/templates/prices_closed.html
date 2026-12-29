@@ -1,5 +1,6 @@
 {% extends "base.html" %}
-{% block title %}Closed nights · rentalkit{% endblock %}
+{% from "_month_grid.html" import month_grid %}
+{% block title %}Open & block dates · rentalkit{% endblock %}
 {% block content %}
 {% if plan %}
 <h1>{{ "Open" if plan.available else "Block" }} nights: nothing has been changed yet</h1>
@@ -35,37 +36,51 @@
   {% endif %}
 </div>
 {% else %}
-<h1>Closed nights</h1>
-<p class="muted">The nights that cannot be booked, as the calendar of {{ backend_name }} shows them now. Month by month: <a href="/calendar">Calendar</a>. Prices: <a href="/prices">Prices</a>.</p>
-<div class="grid">
-<div class="panel">
-  <h2>Nights</h2>
+<h1>Open &amp; block dates</h1>
+<p class="muted">Choose the nights on the month, then open or block them on {{ backend_name }}. Nothing is written before you confirm. All months at a glance: <a href="/calendar">Calendar</a>.</p>
+{% if can_change %}
+<div class="grid split">
+<section class="panel" id="choose">
+  <h2>{{ picker.months[0].first.strftime("%B %Y") }}</h2>
+  <p class="row month-nav">
+    <a href="/calendar/closed?month={{ earlier.strftime('%Y-%m') }}{% if start %}&amp;start={{ start }}{% endif %}{% if end %}&amp;end={{ end }}{% endif %}{% for k, v in keep.items() %}&amp;{{ k }}={{ v }}{% endfor %}#choose">‹ Earlier</a>
+    <a href="/calendar/closed?month={{ later.strftime('%Y-%m') }}{% if start %}&amp;start={{ start }}{% endif %}{% if end %}&amp;end={{ end }}{% endif %}{% for k, v in keep.items() %}&amp;{{ k }}={{ v }}{% endfor %}#choose">Later ›</a>
+  </p>
+  {% if picker.problem %}<p class="flash warn">The calendar of {{ backend_name }} could not be read: {{ picker.problem }}</p>{% endif %}
+  {{ month_grid(picker.months[0], links=links, chosen=chosen, picker=true) }}
+  <p class="legend"><span><span class="key is-taken"></span>reserved by a guest (cannot be chosen)</span> <span><span class="key is-blocked"></span>blocked</span> <span><span class="key is-open"></span>open</span> <span><span class="key chosen"></span>chosen</span></p>
+</section>
+<section class="panel">
+  <h2>Open or block</h2>
+  {% if start and end %}
+  <p><strong>Chosen: {{ start.strftime("%a %-d %b %Y") }} to {{ end.strftime("%a %-d %b %Y") }}</strong> ({{ chosen | length }} night(s)). <a href="/calendar/closed?month={{ picker.months[0].first.strftime('%Y-%m') }}#choose">Choose again</a></p>
+  {% elif start %}
+  <p><strong>First night: {{ start.strftime("%a %-d %b %Y") }}.</strong> Click the last night, or the same one for a single night.</p>
+  {% else %}
+  <p>Click the first night on the month, then the last one. Reserved nights cannot be chosen; a span that runs over one leaves it as it is.</p>
+  {% endif %}
+  <form class="row" method="post" action="/calendar/closed/preview">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div><label for="start">From</label><input id="start" type="date" name="start" min="{{ today }}" value="{{ start or '' }}" required></div>
+    <div><label for="end">To</label><input id="end" type="date" name="end" min="{{ today }}" value="{{ end or start or '' }}"></div>
+    <div><label for="action">What</label><select id="action" name="action"><option value="open"{% if suggested == "open" %} selected{% endif %}>Open</option><option value="block"{% if suggested == "block" %} selected{% endif %}>Block</option></select></div>
+    <button class="plain" type="submit">Show what would change</button>
+  </form>
+  <p class="muted">Blocking closes the nights that can be booked now. Opening leaves a reserved night and a night in a stay closed. A night that a setting of the platform or of a channel closes (a minimum stay, a check-in rule, an expired request on Airbnb) is changed there.</p>
+</section>
+</div>
+{% else %}
+<p class="flash warn">Blocking and opening nights is not supported by {{ backend_name }}.</p>
+{% endif %}
+{% if not runs %}
+<p class="flash ok">No closed night in the next {{ days }} nights. <a href="/calendar/closed?days=1100">Look further ahead</a></p>
+{% else %}
+<div class="panel scroll">
+  <h2>Closed in the next {{ days }} nights</h2>
   <form class="row" method="get" action="/calendar/closed">
     <div><label for="days">Nights from today on</label><input id="days" type="number" name="days" min="1" max="1100" value="{{ days }}"></div>
     <button class="plain" type="submit">Read from {{ backend_name }}</button>
   </form>
-</div>
-<div class="panel">
-  <h2>Block or open nights</h2>
-  {% if can_change %}
-  <form class="row" method="post" action="/calendar/closed/preview">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <div><label for="start">From</label><input id="start" type="date" name="start" min="{{ today }}" required></div>
-    <div><label for="end">To</label><input id="end" type="date" name="end" min="{{ today }}"></div>
-    <div><label for="action">What</label><select id="action" name="action"><option value="block">Block</option><option value="open">Open</option></select></div>
-    <button class="plain" type="submit">Show what would change</button>
-  </form>
-  <p class="muted">Blocking closes the nights that can be booked now. Opening leaves a reserved night and a night in a stay closed. Nothing is written before you confirm.</p>
-  {% else %}
-  <p class="flash warn">Blocking and opening nights is not supported by {{ backend_name }}.</p>
-  {% endif %}
-</div>
-</div>
-{% if not runs %}
-<p class="flash ok">No closed night in the next {{ days }} nights.</p>
-{% else %}
-<div class="panel scroll">
-  <h2>Closed in the next {{ days }} nights</h2>
   <p class="muted">{{ openable }} night(s) are blocked or closed and in no stay. <em>closed</em>: the night cannot be booked, the platform does not say why, and no stay is known for it.</p>
   <table>
     <thead><tr><th>From</th><th>To</th><th class="num">Nights</th><th>Why</th><th></th></tr></thead>

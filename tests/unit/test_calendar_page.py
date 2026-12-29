@@ -180,7 +180,9 @@ def test_the_page_shows_the_months_with_their_nights_and_stays(page) -> None:
     assert "Stays in December" in said and "HMSYNTH002" in said
     assert "No stay in January 2027." in said
     text = page.client.get("/calendar?month=2026-12&count=1").text
-    assert 'class="is-reserved arrival"' in text and 'class="is-blocked"' in text
+    assert 'class="is-reserved arrival"' in text and 'class="is-blocked can"' in text
+    # An open or blocked day leads to the page that opens and blocks it.
+    assert ('href="/calendar/closed?start=2026-12-10&amp;month=2026-12#choose"' in text)
     assert '<a class="who-stays" href="/guests/HMSYNTH002">Bea</a>' in text
     assert '<span class="price">100</span>' in text
     assert 'href="/calendar?month=2026-11&amp;count=1"' in text  # earlier
@@ -191,7 +193,7 @@ def test_the_page_is_its_own_place_in_the_menu(page) -> None:
     text = page.client.get("/calendar").text
     assert '<div class="nav-title">Calendar</div>' in text
     assert '<a href="/calendar" class="on" aria-current="page">Calendar</a>' in text
-    assert '<a href="/calendar/closed">Closed nights</a>' in text
+    assert '<a href="/calendar/closed">Open &amp; block dates</a>' in text
     assert "Calendar · December 2026 to February 2027" in page.said(page.client.get("/calendar"))
     # A page under an address of the menu marks that place only.
     prices = page.client.get("/prices/history").text
@@ -212,3 +214,53 @@ def test_a_wrong_month_is_refused_and_a_login_is_asked(page) -> None:
     assert page.client.get("/calendar?count=two").status_code == 400
     fresh = TestClient(page.client.app, follow_redirects=False)
     assert fresh.get("/calendar").status_code in (303, 401)
+
+
+# ------------------------------------------------------------- the minimum stay
+
+
+def states_of(nights: dict[str, tuple[str, int | None]]) -> dict:
+    return {day(text): (state, CalendarDay(day=day(text), available=state == "open",
+                                           min_stay=min_stay))
+            for text, (state, min_stay) in nights.items()}
+
+
+def test_an_open_night_no_stay_fits_in_is_short() -> None:
+    """Five free nights between two stays; arriving on the first three asks for seven."""
+    states = states_of({
+        "2027-01-05": ("reserved", 7), "2027-01-06": ("open", 7), "2027-01-07": ("open", 7),
+        "2027-01-08": ("open", 7), "2027-01-09": ("open", 2), "2027-01-10": ("open", 2),
+        "2027-01-11": ("reserved", 3),
+        # A gap that runs into the last night read is not judged.
+        "2027-01-12": ("open", 9), "2027-01-13": ("open", 9)})
+    assert months.short_nights(states) == {day("2027-01-06"): 5, day("2027-01-07"): 5,
+                                           day("2027-01-08"): 5}
+    # With a minimum stay of three the whole gap can be booked.
+    for night in ("2027-01-06", "2027-01-07", "2027-01-08"):
+        states[day(night)] = ("open", states[day(night)][1].model_copy(update={"min_stay": 3}))
+    assert months.short_nights(states) == {}
+    # Where no arrival fits at all, every night of the gap is short.
+    states[day("2027-01-09")] = ("open", states[day("2027-01-09")][1].model_copy(
+        update={"min_stay": 4}))
+    states[day("2027-01-10")] = ("open", states[day("2027-01-10")][1].model_copy(
+        update={"min_stay": 4}))
+    for night in ("2027-01-06", "2027-01-07", "2027-01-08"):
+        states[day(night)] = ("open", states[day(night)][1].model_copy(update={"min_stay": 7}))
+    assert set(months.short_nights(states)) == {day(f"2027-01-{n:02d}") for n in range(6, 11)}
+
+
+def test_the_calendar_marks_the_short_nights(page) -> None:
+    backend = page.state.backend
+    for night in ("2026-12-13", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17",
+                  "2026-12-18", "2026-12-19"):
+        backend.calendar[day(night)] = backend.calendar[day(night)].model_copy(
+            update={"min_stay": 9})
+    view = months.month_view(backend, page.store, day("2026-12-01"), TODAY, 1)
+    december = view.months[0]
+    # 13..19 lie between the blocked 10..12 and 20..21: seven nights, nine asked.
+    assert december.short == 7 and square(view, "2026-12-13").gap == 7
+    assert square(view, "2026-12-13").about == (
+        "open, cannot be booked: minimum stay 9, 7 night(s) free")
+    said = page.shown("/calendar?month=2026-12&count=1")
+    assert "7 open but cannot be booked (minimum stay longer than the free nights)" in said
+    assert "13 min 9" in said

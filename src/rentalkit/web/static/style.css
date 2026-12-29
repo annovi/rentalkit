@@ -792,6 +792,29 @@ table.cal td.today time { display: inline-flex; align-items: center; justify-con
 table.cal .who-stays { display: block; overflow: hidden; color: var(--ink); font-size: .74rem; font-weight: 600;
   text-overflow: ellipsis; }
 table.cal .price { position: absolute; right: .35rem; bottom: .2rem; font-size: .7rem; }
+table.cal td { position: relative; }
+/* A night that can be chosen: the whole square is the link. */
+table.cal a.pick { color: inherit; text-decoration: none; }
+table.cal a.pick::after { content: ""; position: absolute; inset: 0; }
+table.cal td.can:hover { box-shadow: inset 0 0 0 2px var(--accent); }
+table.cal a.pick:focus-visible { outline: none; }
+table.cal td.can:has(a.pick:focus-visible) { box-shadow: inset 0 0 0 3px var(--focus); }
+/* Open, but no stay fits: the minimum stay is longer than the free nights. */
+table.cal td.short { border: 1px dashed var(--warn-solid); }
+table.cal .min-stay { display: block; color: var(--warn); font-size: .68rem; font-weight: 700; }
+.warn-text { color: var(--warn); }
+/* The month to choose on (Open & block dates): smaller squares, reserved is grey. */
+table.cal.picker td { height: 2.9rem; }
+table.cal.picker .price { display: none; }  /* (the page Calendar shows the prices) */
+table.cal.picker td.is-reserved { border-color: var(--chip-line); background: var(--chip); color: var(--muted);
+  cursor: not-allowed; }
+table.cal.picker td.is-past, table.cal.picker td.is-unknown { opacity: .55; }
+table.cal td.chosen { border-color: var(--accent-solid); background: var(--accent-soft); color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-solid); }
+.month-nav { margin: -.3rem 0 .4rem; }
+.key.is-taken { background: var(--chip); box-shadow: inset 0 0 0 1px var(--chip-line); }
+.key.chosen { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-solid); }
+.key.is-short { background: var(--ok-bg); box-shadow: inset 0 0 0 1px var(--warn-solid); }
 .key.is-reserved { background: var(--taken); }
 .key.is-open { background: var(--ok-bg); box-shadow: inset 0 0 0 1px var(--ok-line); }
 .key.is-blocked { background: repeating-linear-gradient(135deg, var(--warn-solid) 0 2px, var(--warn-bg) 2px 4px); }

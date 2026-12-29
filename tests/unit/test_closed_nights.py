@@ -471,5 +471,35 @@ def test_the_earlier_address_of_the_page_leads_to_the_new_one(page) -> None:
     assert moved.status_code == 303 and moved.headers["location"] == "/calendar/closed?days=30"
     assert page.client.get("/prices/closed").headers["location"] == "/calendar/closed"
     menu = page.client.get("/calendar/closed").text
-    assert '<a href="/calendar/closed" class="on" aria-current="page">Closed nights</a>' in menu
+    assert ('<a href="/calendar/closed" class="on" aria-current="page">Open &amp; block dates</a>'
+            in menu)
     assert '<a href="/calendar">Calendar</a>' in menu and '<a href="/prices">Prices</a>' in menu
+
+
+
+def test_the_nights_are_chosen_on_a_month(page) -> None:
+    """A first click chooses the first night, a second the last; a reserved night cannot
+    be chosen, and the form is filled in with what was chosen."""
+    text = page.client.get("/calendar/closed?month=2027-07").text
+    said = page.said(page.client.get("/calendar/closed?month=2027-07"))
+    assert "Open & block dates" in said and "July 2027" in said
+    assert "Click the first night on the month, then the last one." in said
+    # 3..5 blocked, 8..10 reserved by the platform, 12 closed, 15..16 blocked, the rest open.
+    assert 'href="/calendar/closed?start=2027-07-03&amp;month=2027-07#choose"' in text
+    assert "start=2027-07-08" not in text and 'class="is-reserved"' in text
+    first = page.client.get("/calendar/closed?month=2027-07&start=2027-07-03").text
+    assert 'class="is-blocked chosen can"' in first
+    assert 'name="start" min="2026-12-03" value="2027-07-03"' in first
+    assert '<option value="open" selected>Open</option>' in first  # a blocked night first
+    second = 'href="/calendar/closed?start=2027-07-03&amp;end=2027-07-05&amp;month=2027-07#choose"'
+    anew = 'href="/calendar/closed?start=2027-07-01&amp;month=2027-07#choose"'  # an earlier night
+    assert second in first and anew in first
+    both = page.said(page.client.get("/calendar/closed?start=2027-07-01&end=2027-07-04"))
+    assert "Chosen: Thu 1 Jul 2027 to Sun 4 Jul 2027 (4 night(s))." in both
+    chosen = page.client.get("/calendar/closed?start=2027-07-01&end=2027-07-04").text
+    assert chosen.count('chosen can"') == 4
+    assert '<option value="block" selected>Block</option>' in chosen
+    # An end before the start is left out.
+    odd = page.said(page.client.get("/calendar/closed?start=2027-07-04&end=2027-07-01"))
+    assert "First night: Sun 4 Jul 2027." in odd
+    assert page.client.get("/calendar/closed?start=July").status_code == 400

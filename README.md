@@ -25,8 +25,8 @@ What it does:
 - **Prices from CSV**: diff against the live calendar, write on confirmation, verify, audit.
 - **Price periods**: the named periods of a price file are kept, compared with the live calendar, written again for the year after, and taken out of the calendar again.
 - **Price history**: every price that is written or read is kept with what the night cost before: the changes, numbers for each month and each period, earlier prices as a price file again.
-- **Calendar**: month by month, which nights are reserved, blocked or open (with the price of an open night), a summary of each month and its stays.
-- **Closed nights**: the nights that cannot be booked, blocked or reserved; blocking nights and opening them again, after a dry run and a typed confirmation.
+- **Calendar**: month by month, which nights are reserved, blocked or open (with the price of an open night), the open nights no stay fits in because of the minimum stay, a summary of each month and its stays.
+- **Open & block dates**: the nights that cannot be booked, blocked or reserved; choosing nights on a month (reserved ones are grey and cannot be chosen) and blocking or opening them, after a dry run and a typed confirmation.
 - **Update button**: with the published image and a small updater next to it, *Update now* on the Overview pulls the newest version and starts it.
 - **Messages**: sync threads, inbox, reply with free text or a template.
 - **Guest documents**: every attachment guests send (typically ID photos) is saved encrypted on local disk.
@@ -131,7 +131,7 @@ Do these in order. Every step is explained further down.
 | Once a month, when the cleaner hands in the statement | Read the picture or paste the lines, look them over, save; then read the check: a fee that differs, a stay without a line, a line without a stay | Web: *Cleaning*; `rentalkit cleaning read`, `rentalkit cleaning import` |
 | When prices change | Edit the CSV, dry run, apply | `rentalkit prices push`; Web: *Prices* |
 | Once a year | Make the price file of the next year from the saved periods, look at it, dry run, apply | `rentalkit prices periods reuse`, `rentalkit prices push`; Web: *Prices* |
-| A night should not be bookable, or a blocked one should be again | List the closed nights; block or open the nights of a span | `rentalkit calendar closed`, `rentalkit calendar block --from ... --to ...`, `rentalkit calendar open --from ... --to ...`; Web: *Calendar*, *Closed nights* |
+| A night should not be bookable, or a blocked one should be again | List the closed nights; block or open the nights of a span | `rentalkit calendar closed`, `rentalkit calendar block --from ... --to ...`, `rentalkit calendar open --from ... --to ...`; Web: *Calendar*, *Open & block dates* |
 | A new version is out (container) | Pull the newest image and start it | Web: *Overview*, *Update now* (see [Update button](#update-button)) |
 | After changing a price on the platform itself | Read the calendar, so that the change gets into the price history | `rentalkit prices history record`; Web: *Prices*, *Price history* |
 | Now and then | `rentalkit auth status`; back up the data folder and the key; purge old documents | |
@@ -656,8 +656,9 @@ In short:
   dry run; add `--apply` and type `block` to write.
 - **Open** nights: `rentalkit calendar open --from ... --to ...` works the same way,
   with the word `open`.
-- **Web:** *Calendar*, *Closed nights* has the list and a form to block or open any span.
-  *Calendar*, *Calendar* shows the months: reserved, blocked and open nights.
+- **Web:** *Calendar*, *Open & block dates*: click the first and the last night on the month,
+  then *Show what would change*. *Calendar*, *Calendar* shows the months: reserved, blocked
+  and open nights; a click on an open or blocked day leads to the same page.
 - On Hostex the block is written to the calendar of the property, and Hostex passes it
   on to Airbnb and every other connected channel. The Hostex token needs its write
   permission switched on.
@@ -723,10 +724,21 @@ Both follow the published API descriptions and have not been run against a real
 account: block or open one night first and look at the calendar on the platform and on
 the channel.
 
-The *Closed nights* page of the web interface (in the menu under *Calendar*, and linked
-at the top of *Prices*; its address was `/prices/closed` and is `/calendar/closed`) has the
-same: the list, a button *Open…* on each run that is not reserved, and a form to block
-or open any span, then the preview and the word `block` or `open`.
+The *Open & block dates* page of the web interface (in the menu under *Calendar*, and
+linked at the top of *Prices*; its address was `/prices/closed` and is `/calendar/closed`)
+has the same: a month to choose the nights on (a reserved night is grey and cannot be
+chosen; the first click is the first night, the second the last), the form with the
+nights chosen filled in, the list with a button *Open…* on each run that is not
+reserved, then the preview and the word `block` or `open`.
+
+A night can be open and still impossible to book: a stay has to begin on a night whose
+minimum stay fits in the open nights up to the next closed one. Five free nights between
+two stays with a minimum stay of seven cannot be booked at all, and a channel such as
+Airbnb shows them greyed out. The *Calendar* page marks such nights (*min 7*, a dashed
+edge) and counts them per month; the fix is a shorter minimum stay for those nights
+(*Prices*, or `rentalkit prices push` with a `min_stay` column). A rule that lives on
+the channel itself (a custom setting or a check-in rule on Airbnb, a night Airbnb
+blocked after a booking request expired) is not seen here and is changed there.
 
 ### Messages
 
@@ -1639,7 +1651,7 @@ FastAPI with server-rendered pages:
 |------|-------------------|
 | Overview | Stays in house, next arrivals with their register status, unread threads, missed and waiting attachments, the nights taken in the next six weeks, last sync and why it failed when it did, *Sync now*. The version that runs and, with the updater next to the container, *Update now*. |
 | Reservations | The list, filtered. Each stay has three buttons, *Messages*, *Documents* and *Guests*, with how many messages and documents are stored and how many guests are registered; the *Messages* button is marked when a guest message is unread. |
-| Calendar | Month by month (one to twelve months, from any month): every night reserved, blocked, open with its price, or not read; the name of the stay where it begins; per month the nights in each state, how much of it is taken, the arrivals and their guests, and the table of its stays. Reserved nights come from the stays stored here; the others are read from the platform when the page is shown, and a page that cannot read them says why. *Closed nights*: the nights that cannot be booked with the reason; blocking nights and opening them again (preview, then the confirmation). |
+| Calendar | Month by month (one to twelve months, from any month): every night reserved, blocked, open with its price, or not read; the name of the stay where it begins; per month the nights in each state, how much of it is taken, the arrivals and their guests, and the table of its stays. Reserved nights come from the stays stored here; the others are read from the platform when the page is shown, and a page that cannot read them says why. Open and blocked days lead to *Open & block dates*; open nights no stay fits in because of the minimum stay are marked. *Open & block dates*: a month to choose the nights on (reserved nights grey), the nights that cannot be booked with the reason; blocking nights and opening them again (preview, then the confirmation). |
 | Messages | Inbox and threads; what became of each attachment and a button to download the ones not stored; similar past questions; *Suggest a reply*; preview, then send; a reply that is still being delivered, or that the conversation never showed. |
 | Guests | Per month: booked, registered, to review. Per reservation: check, edit, add, upload a document, read again. |
 | Exports | Install a profile bundle, fill in the values that are yours; each profile has its own form with the month or the day filled in; check what would be left out, download. |
