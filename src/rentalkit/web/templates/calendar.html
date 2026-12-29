@@ -14,17 +14,24 @@
     <div><label for="count">Months</label><select id="count" name="count">{% for n in (1, 2, 3, 6, 12) %}<option value="{{ n }}"{% if n == count %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></div>
     <button class="plain" type="submit">Show</button>
   </form>
-  <p class="legend"><span><span class="key is-reserved"></span>reserved</span> <span><span class="key is-blocked"></span>blocked</span> <span><span class="key is-open"></span>open (with its price)</span> <span><span class="key is-short"></span>open, but the minimum stay does not fit</span> <span><span class="key is-unknown"></span>not read</span> <span><span class="key today"></span>today</span></p>
-  <p class="muted">A day stands for the night that follows it. Reserved nights come from the stays stored here and from {{ backend_name }}; open and blocked ones are read from {{ backend_name }} now. Click an open or blocked day to open or block it: <a href="/calendar/closed">Open &amp; block dates</a>.</p>
+  <p class="legend"><span><span class="key is-booked"></span><span class="key is-booked tone-1"></span>booked (a bar a stay, with the guest's name)</span> <span><span class="key is-open"></span>free: can be booked (with its price, where the calendar has one)</span> <span><span class="key is-blocked"></span>blocked</span> <span><span class="key is-short"></span>free, but the minimum stay does not fit</span> <span><span class="key is-unknown"></span>not read</span> <span><span class="key today"></span>today</span></p>
+  <p class="muted">A day stands for the night that follows it: a stay from the 6th to the 9th is a bar over the 6th, 7th and 8th. Booked nights come from the stays stored here and from {{ backend_name }}; free and blocked ones are read from {{ backend_name }} now. Click a free or blocked day to block or open it: <a href="/calendar/closed">Open &amp; block dates</a>.</p>
 </div>
 {% for m in view.months %}
 <section class="panel cal-month">
   <h2>{{ m.first.strftime("%B %Y") }}</h2>
-  <p class="month-sum"><strong>{{ m.counts.reserved }}</strong> reserved · <strong>{{ m.counts.blocked }}</strong> blocked · <strong>{{ m.counts.open }}</strong> open{% if m.counts.unknown %} · {{ m.counts.unknown }} not read{% endif %}{% if m.counts.past %} · {{ m.counts.past }} past{% endif %}{% if m.short %} · <strong class="warn-text">{{ m.short }} open but cannot be booked</strong> (minimum stay longer than the free nights){% endif %} · {{ m.occupancy_pct }} % of {{ m.days }} nights taken · {{ m.arrivals }} arrival(s), {{ m.guests }} guest(s)</p>
+  <p class="month-sum"><strong>{{ m.counts.reserved }}</strong> booked · <strong>{{ m.counts.open }}</strong> free · <strong>{{ m.counts.blocked }}</strong> blocked{% if m.counts.unknown %} · {{ m.counts.unknown }} not read{% endif %}{% if m.counts.past %} · {{ m.counts.past }} past{% endif %}{% if m.short %} · <strong class="warn-text">{{ m.short }} free but cannot be booked</strong> (minimum stay longer than the free nights){% endif %} · {{ m.occupancy_pct }} % of {{ m.days }} nights booked · {{ m.arrivals }} arrival(s), {{ m.guests }} guest(s)</p>
+  {% if m.free %}
+  <p class="free-runs"><strong>Free:</strong> {% for r in m.free %}<span class="{{ 'warn-text' if r.short else 'ok-text' }}">{{ r.first.strftime("%a") }} {{ r.first.day }}{% if r.nights > 1 %} – {{ r.last.strftime("%a") }} {{ r.last.day }}{% endif %} {{ r.last.strftime("%b") }} ({{ r.nights }} night{{ 's' if r.nights > 1 }}{% if r.short %}, cannot be booked: minimum stay {{ r.min_stay }}{% endif %})</span>{{ " · " if not loop.last }}{% endfor %}</p>
+  {% elif not m.counts.unknown and m.counts.past < m.days %}
+  <p class="free-runs"><strong>Free:</strong> no night left.</p>
+  {% endif %}
   {{ month_grid(m, links=links) }}
   {% if m.stays %}
-  <h3>Stays in {{ m.first.strftime("%B") }}</h3>
-  {% with rows = m.stays %}{% include "_reservations_table.html" %}{% endwith %}
+  <details class="month-stays">
+    <summary>Stays in {{ m.first.strftime("%B") }} ({{ m.stays | length }})</summary>
+    {% with rows = m.stays %}{% include "_reservations_table.html" %}{% endwith %}
+  </details>
   {% else %}
   <p class="muted">No stay in {{ m.first.strftime("%B %Y") }}.</p>
   {% endif %}

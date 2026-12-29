@@ -50,6 +50,7 @@
   --accent-line: #c6c3f4;
   --focus: #4f46e5;
   --taken: #d6d3f8;        /* a night a stay sleeps here, in the small calendar */
+  --stay-0: #4338ca; --stay-1: #8a2a9e;   /* the bars of the stays on the page Calendar, in turn */
 
   --ok: #17663a;   --ok-bg: #e7f6ed;   --ok-line: #b6e0c6;   --ok-solid: #1c8a4c;
   --warn: #7a4400; --warn-bg: #fdf5e1; --warn-line: #ecd193; --warn-solid: #b97400;
@@ -92,6 +93,7 @@
     --accent-line: #454b8f;
     --focus: #9aa2ff;
     --taken: #2d3366;
+    --stay-0: #5157e0; --stay-1: #9a3aae;
 
     --ok: #86dba6;   --ok-bg: #14291d;   --ok-line: #265a3e;   --ok-solid: #3fb872;
     --warn: #e9bd6a; --warn-bg: #2a2212; --warn-line: #63501f; --warn-solid: #d9a13a;
@@ -786,7 +788,6 @@ table.cal td.is-blocked { border-color: var(--warn-line); color: var(--warn);
 table.cal td.is-unknown, table.cal td.is-past { background: var(--subtle); }
 table.cal td.is-past { opacity: .7; }
 table.cal td.out { border-color: transparent; background: none; }
-table.cal td.arrival { box-shadow: inset 3px 0 0 var(--accent-solid); }
 table.cal td.today time { display: inline-flex; align-items: center; justify-content: center; min-width: 1.5rem;
   height: 1.5rem; border-radius: 999px; box-shadow: inset 0 0 0 2px var(--accent); color: var(--accent); }
 table.cal .who-stays { display: block; overflow: hidden; color: var(--ink); font-size: .74rem; font-weight: 600;
@@ -819,6 +820,48 @@ table.cal td.chosen { border-color: var(--accent-solid); background: var(--accen
 .key.is-open { background: var(--ok-bg); box-shadow: inset 0 0 0 1px var(--ok-line); }
 .key.is-blocked { background: repeating-linear-gradient(135deg, var(--warn-solid) 0 2px, var(--warn-bg) 2px 4px); }
 .key.is-unknown { background: var(--subtle); box-shadow: inset 0 0 0 1px var(--line-strong); }
+.key.is-booked { background: var(--stay-0); }
+.key.is-booked.tone-1 { margin-left: -.15rem; background: var(--stay-1); }
+
+/* The page Calendar: a stay is a bar over its nights. The square of a night is the
+   ::before of its cell, a little inside it, under all the text of the table (the table
+   is where it is stacked); a bar reaches the edge of the cell where the same stay sleeps
+   the night next to it, and the name of the stay runs along the bar. */
+table.cal.bars { position: relative; z-index: 0; border-spacing: 0; }
+table.cal.bars > tbody > tr > td { height: 3.9rem; padding: .35rem .5rem; border: 0; border-radius: 0;
+  background: none; box-shadow: none; overflow: visible; }
+table.cal.bars > tbody > tr > td::before { content: ""; position: absolute; z-index: -1; inset: 3px 2px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--subtle); }
+table.cal.bars > tbody > tr > td.out::before { content: none; }
+table.cal.bars > tbody > tr > td.is-open::before { border-color: var(--ok-line); background: var(--ok-bg); }
+table.cal.bars > tbody > tr > td.is-open .price { color: var(--ok); font-size: .74rem; font-weight: 700; }
+table.cal.bars > tbody > tr > td.is-blocked::before { border-color: var(--warn-line);
+  background: repeating-linear-gradient(135deg, var(--warn-bg) 0 6px, transparent 6px 11px), var(--surface); }
+table.cal.bars > tbody > tr > td.short::before { border: 1px dashed var(--warn-solid); }
+table.cal.bars > tbody > tr > td.is-past::before { border-color: transparent; }
+table.cal.bars > tbody > tr > td.is-reserved { color: #fff; }
+table.cal.bars > tbody > tr > td.is-reserved::before { border-color: transparent; background: var(--stay-0); }
+table.cal.bars > tbody > tr > td.tone-1::before { background: var(--stay-1); }
+/* (A stay that is over: paler, without opacity, which would stack the cell on its own.) */
+table.cal.bars > tbody > tr > td.was::before { background: color-mix(in srgb, var(--stay-0) 55%, var(--surface)); }
+table.cal.bars > tbody > tr > td.was.tone-1::before {
+  background: color-mix(in srgb, var(--stay-1) 55%, var(--surface)); }
+table.cal.bars > tbody > tr > td.joins-prev::before { left: 0; border-top-left-radius: 0;
+  border-bottom-left-radius: 0; }
+table.cal.bars > tbody > tr > td.joins-next::before { right: 0; border-top-right-radius: 0;
+  border-bottom-right-radius: 0; }
+table.cal.bars > tbody > tr > td.is-reserved.today time { box-shadow: inset 0 0 0 2px currentColor; color: inherit; }
+table.cal.bars .who-stays { width: calc(var(--span, 1) * 100% + (var(--span, 1) - 1) * 1rem); margin-top: .15rem;
+  color: inherit; font-size: .78rem; white-space: nowrap; }
+table.cal.bars .who-stays:hover { text-decoration: underline; }
+.who-stays.span-2 { --span: 2; } .who-stays.span-3 { --span: 3; } .who-stays.span-4 { --span: 4; }
+.who-stays.span-5 { --span: 5; } .who-stays.span-6 { --span: 6; } .who-stays.span-7 { --span: 7; }
+table.cal.bars > tbody > tr > td.can:hover::before { box-shadow: inset 0 0 0 2px var(--accent); }
+table.cal.bars > tbody > tr > td.can:has(a.pick:focus-visible)::before { box-shadow: inset 0 0 0 3px var(--focus); }
+.free-runs { margin: -.3rem 0 .5rem; font-size: .86rem; line-height: 1.6; }
+.ok-text { color: var(--ok); }
+.month-stays { margin-top: .8rem; }
+.month-stays > summary { cursor: pointer; font-size: .9rem; font-weight: 600; }
 
 /* ------------------------------------------------------------ 13 conversation */
 

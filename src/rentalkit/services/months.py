@@ -42,7 +42,7 @@ PAST = "past"  # before today, and no stay held it
 DEFAULT_MONTHS = 3
 MAX_MONTHS = 12
 
-WORDS = {RESERVED: "reserved", BLOCKED: "blocked", OPEN: "open", UNKNOWN: "not read",
+WORDS = {RESERVED: "booked", BLOCKED: "blocked", OPEN: "free", UNKNOWN: "not read",
          PAST: "past"}
 
 
@@ -63,6 +63,11 @@ class Day:
     gap: int = 0  # for a short night: the open nights of its gap
     today: bool = False
     past: bool = False
+    # How the stay is drawn: as a bar over its nights, one tone after the other.
+    tone: int = 0  # 0 or 1, in turn from one stay to the next
+    joins_prev: bool = False  # the same stay sleeps the night before
+    joins_next: bool = False  # and the night after
+    span: int = 0  # where the name is: the nights of the stay from here to the end of the week
 
     @property
     def about(self) -> str:
@@ -78,6 +83,20 @@ class Day:
         return ("today, " if self.today else "") + ", ".join(said)
 
 
+@dataclass(frozen=True)
+class Run:
+    """Free nights one after the other, `first` to `last`."""
+
+    first: date
+    last: date
+    short: bool = False  # none of them can be booked: the minimum stay does not fit
+    min_stay: int | None = None
+
+    @property
+    def nights(self) -> int:
+        return (self.last - self.first).days + 1
+
+
 @dataclass
 class Month:
     first: date
@@ -87,6 +106,7 @@ class Month:
     short: int = 0  # open nights of the month that cannot be booked
     arrivals: int = 0  # confirmed stays that arrive in the month
     guests: int = 0  # their guests (adults and children)
+    free: list[Run] = field(default_factory=list)  # the free nights of the month, in runs
 
     @property
     def days(self) -> int:
@@ -163,15 +183,18 @@ def month_view(backend: RentalBackend, store: Store, first_month: date, today: d
     last = add_months(first, count) - timedelta(days=1)
     stays = store.reservations(start=first, end=last, by="overlap", statuses=ACTIVE)
     sleeps: dict[date, Reservation] = {}
+    tones: dict[str, int] = {}
     arrivals: set[date] = set()
     departures: set[date] = set()
     for stay in sorted(stays, key=lambda s: (s.arrival, s.key)):
         if stay.status is not ReservationStatus.confirmed or stay.departure <= stay.arrival:
             continue
+        tones[stay.key] = len(tones) % 2
         arrivals.add(stay.arrival)
         departures.add(stay.departure)
-        for night in daterange(max(stay.arrival, first), min(stay.departure - timedelta(days=1),
-                                                             last)):
+        # (A night either side of the months too: a bar goes on from or into it.)
+        for night in daterange(max(stay.arrival, first - timedelta(days=1)),
+                               min(stay.departure - timedelta(days=1), last + timedelta(days=1))):
             sleeps.setdefault(night, stay)
 
     live: dict[date, tuple[str, CalendarDay]] = {}
@@ -223,7 +246,11 @@ def month_view(backend: RentalBackend, store: Store, first_month: date, today: d
                 price=calendar_day.price if calendar_day else None,
                 min_stay=calendar_day.min_stay if calendar_day else None,
                 short=calendar_day is not None and night in short,
-                gap=short.get(night, 0), today=night == today, past=night < today))
+                gap=short.get(night, 0), today=night == today, past=night < today,
+                tone=tones.get(stay.key, 0) if stay is not None else 0,
+                joins_prev=_same(stay, sleeps.get(night - timedelta(days=1))),
+                joins_next=_same(stay, sleeps.get(night + timedelta(days=1))),
+                span=_span(stay, sleeps, night, month_last) if begins else 0))
         weeks = [squares[start:start + 7] for start in range(0, len(squares), 7)]
         in_month = [stay for stay in stays
                     if stay.arrival <= month_last and stay.departure > month_first]
@@ -232,5 +259,36 @@ def month_view(backend: RentalBackend, store: Store, first_month: date, today: d
         months.append(Month(first=month_first, weeks=weeks, stays=in_month, counts=counts,
                             short=sum(1 for day in squares if day.short),
                             arrivals=len(arriving),
-                            guests=sum(stay.guests for stay in arriving)))
+                            guests=sum(stay.guests for stay in arriving),
+                            free=free_runs(squares)))
     return View(months=months, problem=problem)
+
+
+def _same(stay: Reservation | None, other: Reservation | None) -> bool:
+    return stay is not None and other is not None and other.key == stay.key
+
+
+def _span(stay: Reservation | None, sleeps: dict[date, Reservation], night: date,
+          month_last: date) -> int:
+    """The nights the stay holds from `night` to the end of its week and of the month."""
+    span = 0
+    while (_same(stay, sleeps.get(night)) and night <= month_last
+           and (span == 0 or night.weekday() != 0)):
+        span += 1
+        night += timedelta(days=1)
+    return span
+
+
+def free_runs(squares: list[Day]) -> list[Run]:
+    """The free nights of a month, as runs of nights one after the other."""
+    runs: list[list[Day]] = []
+    for square in squares:
+        if not square.in_month or square.state != OPEN:
+            continue
+        if runs and runs[-1][-1].day == square.day - timedelta(days=1):
+            runs[-1].append(square)
+        else:
+            runs.append([square])
+    return [Run(first=run[0].day, last=run[-1].day, short=all(day.short for day in run),
+                min_stay=max((day.min_stay or 0 for day in run), default=0) or None)
+            for run in runs]

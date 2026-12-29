@@ -112,7 +112,7 @@ def test_a_square_says_who_sleeps_there_and_what_an_open_night_costs() -> None:
     assert leaving.departure and leaving.state == "open" and leaving.price == Decimal("100")
     assert square(view, "2026-12-03").today
     assert "today" in square(view, "2026-12-03").about
-    assert square(view, "2026-12-24").about == "arrival, reserved, Bea"
+    assert square(view, "2026-12-24").about == "arrival, booked, Bea"
     # Weeks of seven days, Monday first; the days of other months are empty squares.
     weeks = view.months[0].weeks
     assert len(weeks) == 5 and all(len(week) == 7 for week in weeks)
@@ -174,16 +174,20 @@ def page(tmp_path, monkeypatch) -> Page:
 def test_the_page_shows_the_months_with_their_nights_and_stays(page) -> None:
     said = page.shown("/calendar?month=2026-12&count=2")
     assert "Calendar · December 2026 to January 2027" in said
-    assert ("4 reserved · 5 blocked · 21 open · 1 past · 12.9 % of 31 nights taken · "
+    assert ("4 booked · 21 free · 5 blocked · 1 past · 12.9 % of 31 nights booked · "
             "1 arrival(s), 3 guest(s)") in said
-    assert "0 reserved · 0 blocked · 20 open · 11 not read" in said
-    assert "Stays in December" in said and "HMSYNTH002" in said
+    assert "0 booked · 20 free · 0 blocked · 11 not read" in said
+    assert "Stays in December (3)" in said and "HMSYNTH002" in said
+    # The free nights in words: where the month can still be booked.
+    assert ("Free: Thu 3 – Wed 9 Dec (7 nights) · Sun 13 – Sat 19 Dec (7 nights) · "
+            "Tue 22 – Wed 23 Dec (2 nights) · Sun 27 – Thu 31 Dec (5 nights)") in said
     assert "No stay in January 2027." in said
     text = page.client.get("/calendar?month=2026-12&count=1").text
-    assert 'class="is-reserved arrival"' in text and 'class="is-blocked can"' in text
+    assert 'class="is-reserved stay tone-1 joins-next"' in text  # Bea arrives
+    assert 'class="is-blocked can"' in text
     # An open or blocked day leads to the page that opens and blocks it.
     assert ('href="/calendar/closed?start=2026-12-10&amp;month=2026-12#choose"' in text)
-    assert '<a class="who-stays" href="/guests/HMSYNTH002">Bea</a>' in text
+    assert '<a class="who-stays span-3" href="/guests/HMSYNTH002">Bea</a>' in text
     assert '<span class="price">100</span>' in text
     assert 'href="/calendar?month=2026-11&amp;count=1"' in text  # earlier
     assert 'href="/calendar?month=2027-01&amp;count=1"' in text  # later
@@ -205,7 +209,7 @@ def test_the_page_says_when_the_platform_cannot_be_read(page) -> None:
     page.state.backend.refuse = BackendError("hostex API error: HTTP 420")
     said = page.shown("/calendar?month=2026-12&count=1")
     assert "The calendar of fake could not be read: hostex API error: HTTP 420" in said
-    assert "4 reserved · 0 blocked · 0 open · 26 not read · 1 past" in said
+    assert "4 booked · 0 free · 0 blocked · 26 not read · 1 past" in said
 
 
 def test_a_wrong_month_is_refused_and_a_login_is_asked(page) -> None:
@@ -260,7 +264,35 @@ def test_the_calendar_marks_the_short_nights(page) -> None:
     # 13..19 lie between the blocked 10..12 and 20..21: seven nights, nine asked.
     assert december.short == 7 and square(view, "2026-12-13").gap == 7
     assert square(view, "2026-12-13").about == (
-        "open, cannot be booked: minimum stay 9, 7 night(s) free")
+        "free, cannot be booked: minimum stay 9, 7 night(s) free")
     said = page.shown("/calendar?month=2026-12&count=1")
-    assert "7 open but cannot be booked (minimum stay longer than the free nights)" in said
+    assert "7 free but cannot be booked (minimum stay longer than the free nights)" in said
+    assert "Sun 13 – Sat 19 Dec (7 nights, cannot be booked: minimum stay 9)" in said
     assert "13 min 9" in said
+
+
+def test_a_stay_is_a_bar_over_its_nights_in_turns_of_two_tones() -> None:
+    view = months.month_view(Calendar(), stored(), day("2026-12-01"), TODAY, 1)
+    # Ada came on 29 November: on the 1st her bar goes on from the month before.
+    first = square(view, "2026-12-01")
+    assert first.joins_prev and not first.joins_next and first.label == "Ada" and first.span == 1
+    assert square(view, "2026-12-01").tone == 0 and square(view, "2026-12-24").tone == 1
+    bea = [square(view, f"2026-12-{n}") for n in (24, 25, 26)]
+    assert [(d.joins_prev, d.joins_next) for d in bea] == [(False, True), (True, True),
+                                                           (True, False)]
+    assert bea[0].span == 3 and square(view, "2026-12-02").stay is None
+    # A run of free nights is one entry; one that no stay fits in says so.
+    december = view.months[0]
+    assert [(r.first.day, r.last.day, r.nights) for r in december.free] == [
+        (3, 9, 7), (13, 19, 7), (22, 23, 2), (27, 31, 5)]
+    assert not any(r.short for r in december.free)
+
+
+def test_a_week_ends_the_name_of_a_stay_and_it_is_said_again() -> None:
+    stays = stored()
+    stays.upsert_reservations([make_reservation("4", "HMSYNTH004", arrival=day("2027-01-01"),
+                                                departure=day("2027-01-08"), name="Dora Long")])
+    view = months.month_view(Calendar(), stays, day("2027-01-01"), TODAY, 1)
+    # Fri 1 to Thu 7: Fri, Sat, Sun in a week, then Mon to Thu in the next.
+    assert square(view, "2027-01-01").span == 3 and square(view, "2027-01-04").span == 4
+    assert square(view, "2027-01-04").label == "Dora" and square(view, "2027-01-05").label == ""
